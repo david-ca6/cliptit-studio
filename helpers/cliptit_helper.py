@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 from collections import deque
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from urllib.parse import parse_qs, urlsplit
 FORMAT_VERSION = 1
 SAMPLE_RATE = 16000
 MAX_REQUEST_BYTES = 1024 * 1024
+PROXY_STALL_SECONDS = 120
 MODEL_IDS = {
     "parakeet-v3": "nvidia/parakeet-tdt-0.6b-v3",
     "cohere-transcribe-2": "CohereLabs/cohere-transcribe-2.0",
@@ -355,9 +357,10 @@ class BoundedDiagnostics:
         return b"".join(self.blocks).decode("utf-8", errors="replace")
 
 
-def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_RATE) -> str:
+def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_RATE, *, pad_start: bool = True) -> str:
+    first_pts = ":first_pts=0" if pad_start else ""
     return (f"asetpts=PTS-({format(origin, 'f')})/TB,"
-            f"aresample={sample_rate}:async=1:first_pts=0:min_hard_comp=0,"
+            f"aresample={sample_rate}:async=1{first_pts}:min_hard_comp=0,"
             f"apad,atrim=end_sample={duration_ms * sample_rate // 1000}")
 
 
@@ -668,24 +671,59 @@ def create_playback_proxy(source: Path, output: Path, metadata: dict, origin: De
             "-vf", video_filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-fps_mode", "vfr"]
     if any(value.get("codec_type") == "audio" for value in streams):
-        args += ["-af", audio_filters(origin, duration_ms, 48000), "-c:a", "aac", "-b:a", "192k"]
+        # Keep a late audio stream's start timestamp in the MP4 edit list.
+        # In FFmpeg 9.1, filling its leading silence inside a shared video
+        # conversion can deadlock the scheduler. PCM analysis still pads from
+        # zero; async resampling here still preserves internal audio gaps.
+        args += ["-af", audio_filters(origin, duration_ms, 48000, pad_start=False), "-c:a", "aac", "-b:a", "192k"]
     args += ["-t", duration, "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
     emit("progress", phase="playback_proxy", duration_ms=duration_ms)
     process = start_process(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert process.stdout is not None and process.stderr is not None
     diagnostics = BoundedDiagnostics(process.stderr)
+    finished = threading.Event()
+    progress_lock = threading.Lock()
+    last_advance = time.monotonic()
+    outcome: list[int | Exception] = []
+
+    def monitor():
+        nonlocal last_advance
+        counters = {"out_time_us": 0, "frame": 0}
+        try:
+            while line := process.stdout.readline(8192):
+                key, separator, value = line.decode("utf-8", errors="replace").strip().partition("=")
+                if separator and key in counters:
+                    with contextlib.suppress(ValueError):
+                        counter = int(value)
+                        if counter > counters[key]:
+                            counters[key] = counter
+                            with progress_lock:
+                                last_advance = time.monotonic()
+                        if key == "out_time_us":
+                            emit("progress", phase="playback_proxy", processed_ms=min(duration_ms, max(0, counter // 1000)), duration_ms=duration_ms)
+            outcome.append(process.wait())
+        except Exception as exc:
+            outcome.append(exc)
+        finally:
+            finished.set()
+
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    monitor_thread.start()
     try:
-        while line := process.stdout.readline(8192):
-            key, separator, value = line.decode("utf-8", errors="replace").strip().partition("=")
-            if separator and key == "out_time_us":
-                with contextlib.suppress(ValueError):
-                    emit("progress", phase="playback_proxy", processed_ms=max(0, int(value) // 1000), duration_ms=duration_ms)
-        return_code = process.wait()
+        while not finished.wait(min(0.25, PROXY_STALL_SECONDS)):
+            with progress_lock:
+                stalled = time.monotonic() - last_advance >= PROXY_STALL_SECONDS
+            if stalled:
+                raise HelperError("proxy_stalled", f"ffmpeg playback conversion made no progress for {PROXY_STALL_SECONDS} seconds.", diagnostics.text())
+        if isinstance(outcome[0], Exception):
+            raise HelperError("proxy_failed", f"Could not read ffmpeg playback progress: {outcome[0]}", diagnostics.text())
+        return_code = outcome[0]
         if return_code:
             raise HelperError("proxy_failed", f"ffmpeg playback conversion exited with code {return_code}.", diagnostics.text())
     finally:
-        process.stdout.close()
         stop_process(process)
+        monitor_thread.join(timeout=1)
+        process.stdout.close()
         diagnostics.thread.join(timeout=0.2)
 
 

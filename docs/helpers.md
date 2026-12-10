@@ -168,7 +168,16 @@ when fallback codecs cannot be muxed to MP4. The helper probes actual stream cod
 format after download. If the fallback is not native H.264/AAC MP4, it runs a
 managed ffmpeg conversion with `libx264`, 8-bit `yuv420p`, and AAC. Conversion
 reports `playback_proxy` progress. It preserves source timestamps through the
-shared normalization policy and pads or trims to the source duration.
+shared normalization policy and pads or trims to the source duration. A late
+audio stream keeps its start timestamp in the MP4 edit list. This avoids an
+FFmpeg 9.1 scheduler stall when audio resampling fills leading silence during
+video conversion. Internal audio gaps still use asynchronous resampling.
+PCM analysis fills leading silence from zero.
+
+A conversion that advances neither encoded frames nor output time for 120
+seconds fails with `proxy_stalled`. The helper stops the conversion process
+and its descendants. Repeated zero-time progress records do not reset this
+deadline. There is no fixed limit on the total conversion time.
 
 The completed playable file goes to `output_dir/media/source.mp4`. If conversion
 was needed, the original remains at `output_dir/media/original.<extension>`.
@@ -178,7 +187,7 @@ must use a fresh directory. The result adds `provider_id` and `provider_url`
 to the media fields above. The actual downloaded file is probed for its source
 duration and start timestamp; `provider_duration_ms` keeps the provider's
 duration separately. The playable file's probed duration is authoritative.
-Video frame rounding can change its end by up to 100 ms; a larger duration
+Video frame and AAC packet rounding can change its end by up to 100 ms; a larger duration
 change fails conversion. `proxy_duration_adjustment_ms` records this delta.
 No timestamp interpolation is used. The helper never
 passes user cookies or helper arguments.
