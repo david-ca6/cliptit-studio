@@ -99,6 +99,7 @@ struct State {
     search: TextEdit,
     results: Vec<Value>,
     searched: String,
+    search_page: sources::SearchPager,
     source_filter: &'static str,
     source_table: source_table::SourceTable,
     dialog: Option<Dialog>,
@@ -134,6 +135,7 @@ impl State {
             search: TextEdit::new(""),
             results: Vec::new(),
             searched: String::new(),
+            search_page: sources::SearchPager::default(),
             source_filter: "all",
             source_table,
             dialog: None,
@@ -327,25 +329,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    let query_key = format!(
-        "{}:{}:{}:{}",
-        s.source_filter,
-        s.search.text,
-        s.snapshot.project_revision,
-        s.snapshot.settings.chat_delay_ms
-    );
-    if s.searched != query_key {
-        s.searched = query_key;
-        if s.search.text.trim().is_empty() {
-            s.results.clear();
-        } else {
-            match s.engine.execute_json(json!({"command":"search", "query":s.search.text, "source":s.source_filter, "limit":200,"offset":0})) {
-                Ok(result) => { s.results = result.get("hits").and_then(Value::as_array).cloned().unwrap_or_default(); }
-                Err(error) => s.error = Some(error.to_string()),
-            }
-        }
-        changed = true;
-    }
+    changed |= sources::sync_search(s, tx);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
             s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
@@ -534,7 +518,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliptit_core::{ChatMessage, Project, TranscriptSpan, Word};
+    use cliptit_core::{ChatMessage, Project, SearchSource, TranscriptSpan, Word};
     use rune::{Env, Mods, Runtime};
 
     fn runtime(width: f32, height: f32) -> Runtime<State> {
@@ -977,6 +961,188 @@ mod tests {
         );
         click(&mut rt, "filter-all");
         assert_eq!(rt.state.results.len(), all);
+    }
+
+    fn paged_project(id: &str, chats: u64, spans: u64) -> Project {
+        let mut project = test_project(id, 3_600_000);
+        project.chat = (0..chats)
+            .map(|index| {
+                chat(
+                    &format!("c{index:04}"),
+                    1_000 + index * 1_000,
+                    &format!("needle chat {index}"),
+                )
+            })
+            .collect();
+        project.transcript = (0..spans)
+            .map(|index| {
+                let start_ms = 1_500 + index * 1_000;
+                TranscriptSpan {
+                    id: format!("t{index:04}"),
+                    start_ms,
+                    end_ms: start_ms + 900,
+                    text: "plain needle".into(),
+                    words: vec![
+                        Word {
+                            text: "plain".into(),
+                            start_ms,
+                            end_ms: start_ms + 200,
+                        },
+                        Word {
+                            text: "needle".into(),
+                            start_ms: start_ms + 333,
+                            end_ms: start_ms + 600,
+                        },
+                    ],
+                }
+            })
+            .collect();
+        project
+    }
+    fn element_disabled(runtime: &Runtime<State>, key: &str) -> bool {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.disabled)
+            .unwrap_or_else(|| panic!("Missing element {key}"))
+    }
+    fn result_ids(runtime: &Runtime<State>) -> Vec<String> {
+        runtime
+            .state
+            .results
+            .iter()
+            .map(|hit| hit["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn core_page_ids(runtime: &Runtime<State>, source: SearchSource, offset: usize) -> Vec<String> {
+        let page = runtime
+            .state
+            .engine
+            .search("needle", source, sources::SEARCH_PAGE, offset)
+            .unwrap();
+        page.hits.into_iter().map(|hit| hit.id).collect()
+    }
+
+    #[test]
+    fn search_pages_reach_last_chat_and_transcript_matches_and_seek_exactly() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 260, 250)}),
+        );
+        settle(&mut rt);
+        rt.state.search = TextEdit::new("needle");
+        rt.frame(0.016);
+        assert_eq!(rt.state.search_page.total, 510);
+        assert_eq!(rt.state.results.len(), 200);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 1 of 3");
+        assert!(element_disabled(&rt, "search-prev"));
+        assert!(!element_disabled(&rt, "search-next"));
+
+        let list = rect(&rt, "search-results");
+        let (x, y) = (list[0] + list[2] * 0.5, list[1] + list[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -600.0).at(x, y));
+        settle(&mut rt);
+        assert!(rt.scroll_offset_f64("search-results").unwrap().1 > 0.0);
+        click(&mut rt, "search-next");
+        settle(&mut rt);
+        assert_eq!(rt.scroll_offset_f64("search-results").unwrap().1, 0.0);
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 200));
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+        assert_eq!(rt.state.results.len(), 110);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 3 of 3");
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 400));
+        let ids = result_ids(&rt);
+        assert!(ids.iter().any(|id| id == "c0259"));
+        assert!(ids.iter().any(|id| id == "t0249"));
+        assert!(element_disabled(&rt, "search-next"));
+        assert!(!element_disabled(&rt, "search-prev"));
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+
+        // Hit 401 is span t0200. Its seek uses the matching word, not the span start.
+        assert_eq!(rt.state.results[1]["id"], "t0200");
+        click(&mut rt, "result-1");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_833);
+        click(&mut rt, "result-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_000);
+
+        click(&mut rt, "search-prev");
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 2 of 3");
+    }
+
+    #[test]
+    fn search_page_resets_for_new_scope_and_clamps_after_project_changes() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 260, 250)}),
+        );
+        settle(&mut rt);
+        rt.state.search = TextEdit::new("needle");
+        rt.frame(0.016);
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+
+        click(&mut rt, "filter-chat");
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(rt.state.search_page.total, 260);
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.results.len(), 60);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::Chat, 200));
+        assert!(rt.state.results.iter().all(|hit| hit["source"] == "chat"));
+
+        rt.state.search = TextEdit::new("needle chat");
+        rt.frame(0.016);
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(rt.state.search_page.total, 260);
+
+        rt.state.search = TextEdit::new("needle");
+        click(&mut rt, "filter-all");
+        assert_eq!(rt.state.search_page.total, 510);
+        click(&mut rt, "search-next");
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+
+        // A chat offset keeps the page and fetches the moved chat times again.
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":250}));
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+        assert_eq!(rt.state.results[0]["id"], "c0200");
+        assert_eq!(rt.state.results[0]["time_ms"], 201_250);
+        click(&mut rt, "result-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_250);
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":0}));
+        settle(&mut rt);
+
+        // Fewer hits in the same project clamp the page to the new last page.
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 150, 150)}),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.total, 300);
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(rt.state.results.len(), 100);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 2 of 2");
+
+        // A different project starts again at the first page.
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("other", 260, 250)}),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.total, 510);
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 0));
+
+        rt.state.search = TextEdit::new("");
+        rt.frame(0.016);
+        assert!(rt.state.results.is_empty());
+        assert!(rt.find("search-pager").is_none());
     }
 
     #[test]
