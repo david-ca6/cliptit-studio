@@ -1,0 +1,1024 @@
+mod dialogs;
+mod source_table;
+mod sources;
+mod timeline;
+mod workspace;
+
+use cliptit_core::{ApiServer, Engine, Snapshot, format_time};
+use rune::{
+    AppSpec, Color, Cx, El, Key, KeyEvent, Player, PlayerState, TextEdit, TextStyle, Tx, Waker,
+    col, el, row, text,
+};
+use serde_json::{Value, json};
+use std::{cell::RefCell, path::PathBuf, time::Duration};
+
+const FONT: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexSans.ttf");
+const BG: &str = "#101215";
+const PANEL: &str = "#16191e";
+const SURFACE: &str = "#1c2026";
+const LINE: &str = "#2a3038";
+const INK: &str = "#e4e9ee";
+const MUTED: &str = "#8995a5";
+const CYAN: &str = "#71ded5";
+const AMBER: &str = "#eec780";
+
+fn c(value: &str) -> Color {
+    rune::color::hex(value).expect("valid theme color")
+}
+fn label(value: impl Into<String>, size: f32, color: &str) -> El {
+    text(value)
+        .font(TextStyle::new(size, 450.0))
+        .color(c(color))
+}
+fn mono(value: impl Into<String>, size: f32, color: &str) -> El {
+    text(value)
+        .font(TextStyle::new(size, 450.0).mono())
+        .color(c(color))
+}
+fn button(
+    key: impl Into<String>,
+    title: &str,
+    active: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .fill(c(if active { "#24413f" } else { SURFACE }))
+        .border(1.0, c(if active { "#3f706c" } else { LINE }))
+        .hover(c(INK).alpha(0.06))
+        .press_scale(0.97)
+        .on_press(action)
+        .child(label(title, 11.0, if active { CYAN } else { INK }))
+}
+fn divider() -> El {
+    el().w_full().h(1.0).fill(c(LINE))
+}
+fn section(title: &str, detail: &str) -> El {
+    row()
+        .w_full()
+        .h(34.0)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .child(label(title, 10.0, MUTED).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
+        .child(mono(detail, 10.0, MUTED))
+}
+
+struct Boot {
+    engine: Engine,
+    server: Option<ApiServer>,
+    settings_path: PathBuf,
+    startup_error: Option<String>,
+}
+thread_local! { static BOOT: RefCell<Option<Boot>> = const { RefCell::new(None) }; }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    Import,
+    Settings,
+}
+
+struct State {
+    engine: Engine,
+    snapshot: Snapshot,
+    server: Option<ApiServer>,
+    settings_path: PathBuf,
+    saved_settings: cliptit_core::Settings,
+    player: Option<Player>,
+    player_path: Option<String>,
+    last_seek_revision: u64,
+    pending_seek: Option<u64>,
+    waker: Option<Waker>,
+    search: TextEdit,
+    results: Vec<Value>,
+    searched: String,
+    source_filter: &'static str,
+    source_table: source_table::SourceTable,
+    dialog: Option<Dialog>,
+    input: TextEdit,
+    model_path: TextEdit,
+    import_action: &'static str,
+    asr_model: &'static str,
+    error: Option<String>,
+    notice: String,
+    last_follow_key: String,
+    last_project: String,
+    marker_in: Option<u64>,
+}
+
+impl State {
+    fn from_boot(boot: Boot) -> Self {
+        let snapshot = boot.engine.snapshot();
+        let source_table = source_table::SourceTable::new(&snapshot);
+        Self {
+            saved_settings: snapshot.settings.clone(),
+            last_project: snapshot.project.id.clone(),
+            engine: boot.engine,
+            snapshot,
+            server: boot.server,
+            settings_path: boot.settings_path,
+            player: None,
+            player_path: None,
+            last_seek_revision: u64::MAX,
+            pending_seek: None,
+            waker: None,
+            search: TextEdit::new(""),
+            results: Vec::new(),
+            searched: String::new(),
+            source_filter: "all",
+            source_table,
+            dialog: None,
+            input: TextEdit::new(""),
+            model_path: TextEdit::new(""),
+            import_action: "Local media",
+            asr_model: "cohere-transcribe-2.0-nano",
+            error: boot.startup_error,
+            notice: "SOURCE WORKSPACE / All times are source-relative".into(),
+            last_follow_key: String::new(),
+            marker_in: None,
+        }
+    }
+    fn dispatch(&mut self, command: Value) {
+        match self.engine.execute_json(command) {
+            Ok(_) => {
+                self.refresh();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+    fn refresh(&mut self) {
+        let status = self.engine.status();
+        if status.project_revision != self.snapshot.project_revision {
+            self.snapshot = self.engine.snapshot();
+        } else {
+            self.snapshot.transport = status.transport;
+            self.snapshot.timeline = status.timeline;
+            self.snapshot.selection = status.selection;
+            self.snapshot.settings = status.settings;
+            self.snapshot.jobs = status.jobs;
+            self.snapshot.revision = status.revision;
+            self.snapshot.project_path = status.project_path;
+        }
+        if self.source_table.sync(&self.snapshot) {
+            self.last_follow_key.clear();
+        }
+    }
+    fn seek(&mut self, position_ms: u64) {
+        self.dispatch(json!({"command":"seek", "position_ms":position_ms.min(self.snapshot.project.duration_ms)}));
+    }
+    fn toggle_api(&mut self) {
+        if self.server.take().is_some() {
+            self.notice = "Scripting API stopped for this session".into();
+        } else {
+            match ApiServer::start(
+                self.engine.clone(),
+                self.snapshot.settings.scripting_api_port,
+            ) {
+                Ok(server) => {
+                    if let Ok(record) = serde_json::to_string(server.discovery()) {
+                        println!("{record}");
+                    }
+                    self.notice = format!("Scripting API listening on {}", server.discovery().url);
+                    self.server = Some(server);
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+    fn toggle_follow(&mut self) {
+        self.dispatch(
+            json!({"command":"set_follow", "enabled":!self.snapshot.settings.follow_playhead}),
+        );
+        self.last_follow_key.clear();
+    }
+    fn mark(&mut self) {
+        let now = self.snapshot.transport.position_ms;
+        if let Some(start) = self.marker_in.take() {
+            let (start, end) = (
+                start.min(now),
+                start.max(now).min(self.snapshot.project.duration_ms),
+            );
+            if start < end {
+                self.dispatch(json!({"command":"select_range","start_ms":start,"end_ms":end}));
+                self.dispatch(json!({"command":"add_marker", "start_ms":start, "end_ms":end, "label":"Clip candidate"}));
+            }
+        } else {
+            let end = now
+                .saturating_add(15_000)
+                .min(self.snapshot.project.duration_ms);
+            if end > now {
+                self.dispatch(json!({"command":"add_marker", "start_ms":now,"end_ms":end,"label":"Clip candidate"}));
+            }
+        }
+    }
+}
+
+fn init() -> State {
+    BOOT.with(|boot| State::from_boot(boot.borrow_mut().take().expect("UI boot state")))
+}
+fn setup(s: &mut State, wake: Waker) {
+    s.waker = Some(wake);
+}
+
+fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+    tx.wake_after(Duration::from_millis(if s.snapshot.transport.playing {
+        33
+    } else {
+        120
+    }));
+    let previous_revision = s.snapshot.revision;
+    let previous_time = s.snapshot.transport.position_ms;
+    s.refresh();
+    let mut changed = previous_revision != s.snapshot.revision
+        || previous_time != s.snapshot.transport.position_ms;
+    if s.last_project != s.snapshot.project.id {
+        s.last_project = s.snapshot.project.id.clone();
+        s.marker_in = None;
+        s.searched.clear();
+        s.last_follow_key.clear();
+    }
+    if s.player_path != s.snapshot.project.media_path {
+        s.player_path = s.snapshot.project.media_path.clone();
+        s.player = s.player_path.as_ref().map(Player::file);
+        if let Some(player) = &s.player {
+            player.set_muted(false);
+            player.set_looping(false);
+        }
+        if let (Some(player), Some(wake)) = (&s.player, &s.waker) {
+            player.set_waker(wake.clone());
+        }
+        s.last_seek_revision = u64::MAX;
+        s.pending_seek = None;
+        changed = true;
+    }
+    let external_clock = s.player.is_some();
+    if s.snapshot.transport.external_clock != external_clock {
+        s.dispatch(json!({"command":"set_transport_clock","external":external_clock}));
+        changed = true;
+    }
+    if let Some(player) = &s.player {
+        if let PlayerState::Failed(error) = player.state() {
+            s.error = Some(format!("Video preview: {error}"));
+            if s.snapshot.transport.playing {
+                let _ = s.engine.execute_json(json!({"command":"pause"}));
+            }
+        } else {
+            let new_seek = s.last_seek_revision != s.snapshot.transport.seek_revision;
+            if new_seek {
+                let target = s.snapshot.transport.position_ms;
+                player.seek(target as f64 / 1000.0);
+                s.last_seek_revision = s.snapshot.transport.seek_revision;
+                s.pending_seek = Some(target);
+            }
+            if !new_seek
+                && !player.is_seeking()
+                && s.pending_seek.is_some_and(|target| {
+                    ((player.time().max(0.0) * 1000.0) as u64).abs_diff(target) <= 150
+                })
+            {
+                s.pending_seek = None;
+            }
+            player.set_rate(s.snapshot.transport.rate as f32);
+            let ended = matches!(player.state(), PlayerState::Ended)
+                && !new_seek
+                && s.pending_seek.is_none();
+            if ended && s.snapshot.transport.playing {
+                let _ = s.engine.execute_json(json!({"command":"pause"}));
+                let _=s.engine.execute_json(json!({"command":"sync_position","position_ms":s.snapshot.project.duration_ms,"seek_revision":s.snapshot.transport.seek_revision}));
+            }
+            if s.snapshot.transport.playing
+                && !player.is_playing()
+                && !ended
+                && s.pending_seek.is_none()
+            {
+                player.play();
+            }
+            if !s.snapshot.transport.playing && player.is_playing() {
+                player.pause();
+            }
+            if player.is_playing() && !player.is_seeking() && !new_seek && s.pending_seek.is_none()
+            {
+                let ms = (player.time().max(0.0) * 1000.0).round() as u64;
+                let _ = s.engine.execute_json(json!({"command":"sync_position", "position_ms":ms.min(s.snapshot.project.duration_ms),"seek_revision":s.snapshot.transport.seek_revision}));
+            }
+        }
+    }
+    let query_key = format!(
+        "{}:{}:{}:{}",
+        s.source_filter,
+        s.search.text,
+        s.snapshot.project_revision,
+        s.snapshot.settings.chat_delay_ms
+    );
+    if s.searched != query_key {
+        s.searched = query_key;
+        if s.search.text.trim().is_empty() {
+            s.results.clear();
+        } else {
+            match s.engine.execute_json(json!({"command":"search", "query":s.search.text, "source":s.source_filter, "limit":200,"offset":0})) {
+                Ok(result) => { s.results = result.get("hits").and_then(Value::as_array).cloned().unwrap_or_default(); }
+                Err(error) => s.error = Some(error.to_string()),
+            }
+        }
+        changed = true;
+    }
+    if s.snapshot.settings != s.saved_settings {
+        let permanent_changed =
+            s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
+        match s.snapshot.settings.save(&s.settings_path) {
+            Ok(()) => {
+                s.saved_settings = s.snapshot.settings.clone();
+            }
+            Err(error) => s.error = Some(format!("Settings were not saved: {error}")),
+        }
+        // Apply a settings change once even when the disk write fails.
+        s.saved_settings = s.snapshot.settings.clone();
+        if permanent_changed && s.snapshot.settings.scripting_api_enabled != s.server.is_some() {
+            s.toggle_api();
+        }
+        changed = true;
+    }
+    if s.snapshot.settings.follow_playhead && s.search.text.trim().is_empty() {
+        let time = s.snapshot.transport.position_ms;
+        let active_word = s.source_table.active_word(time);
+        let row_index = active_word
+            .map(|word| word.row_index)
+            .or_else(|| s.source_table.follow_index(time));
+        if let Some(row_index) = row_index {
+            let row = &s.source_table.rows[row_index];
+            let row_key = format!("source-row-{}", row.bucket_ms);
+            let word_key = active_word.map(|word| {
+                let span = &s.snapshot.project.transcript[word.span_index];
+                format!("word-highlight-{}-{}", span.id, word.word_index)
+            });
+            let key = format!("{row_key}/{word_key:?}");
+            if s.last_follow_key != key {
+                if let Some(word_key) = word_key {
+                    tx.scroll_center_highlight_unless_visible_in_instant(
+                        "source-table",
+                        row_key,
+                        word_key,
+                    );
+                } else {
+                    tx.scroll_center_in_instant("source-table", row_key);
+                }
+                s.last_follow_key = key;
+            }
+        } else {
+            s.last_follow_key.clear();
+        }
+    }
+    changed
+}
+
+fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.is_command('f') {
+        tx.focus("source-search", true);
+        return true;
+    }
+    if event.is_command('o') {
+        s.dialog = Some(Dialog::Import);
+        return true;
+    }
+    if event.is_command('s') {
+        s.import_action = "Save project";
+        s.input = TextEdit::new(s.snapshot.project_path.as_deref().unwrap_or(""));
+        s.dialog = Some(Dialog::Import);
+        return true;
+    }
+    if s.dialog.is_some() {
+        return false;
+    }
+    if tx
+        .focused()
+        .is_some_and(|key| matches!(key, "source-search" | "import-input" | "model-path"))
+    {
+        return false;
+    }
+    match &event.key {
+        Key::Text(value) if value == " " => s.dispatch(json!({"command":"toggle_play"})),
+        Key::Left => s.seek(
+            s.snapshot
+                .transport
+                .position_ms
+                .saturating_sub(if event.mods.shift { 30_000 } else { 5_000 }),
+        ),
+        Key::Right => s.seek(
+            s.snapshot
+                .transport
+                .position_ms
+                .saturating_add(if event.mods.shift { 30_000 } else { 5_000 }),
+        ),
+        Key::Home => s.seek(0),
+        Key::End => s.seek(s.snapshot.project.duration_ms),
+        Key::Text(value) if value.eq_ignore_ascii_case("m") => s.mark(),
+        Key::Text(value) if value.eq_ignore_ascii_case("i") => {
+            s.marker_in = Some(s.snapshot.transport.position_ms);
+            s.notice = "In point set. Press O to mark the range.".into();
+        }
+        Key::Text(value) if value.eq_ignore_ascii_case("o") => s.mark(),
+        Key::Text(value) if value == "+" || value == "=" => timeline::zoom(s, 0.5),
+        Key::Text(value) if value == "-" => timeline::zoom(s, 2.0),
+        Key::Escape => {
+            s.dialog = None;
+            s.error = None;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.foreground(c(INK));
+    cx.focus_ring(1.5, 1.5, c(CYAN));
+    let (width, height) = cx.window_size();
+    let right = if width > 1300.0 { 236.0 } else { 208.0 };
+    // Give source text about half the wide layout while preserving a usable monitor.
+    let left = (width * 0.47).min(width - right - 480.0).max(360.0);
+    let main_h = (height - 52.0 - 310.0 - 26.0).max(250.0);
+    let mut root = col()
+        .key("workspace")
+        .w_full()
+        .h_full()
+        .fill(c(BG))
+        .child(workspace::topbar(s, width))
+        .child(
+            row()
+                .w_full()
+                .h(main_h)
+                .min_h(0.0)
+                .child(sources::panel(s, left, main_h))
+                .child(workspace::viewer(s, width - left - right, main_h))
+                .child(workspace::inspector(s, right, main_h)),
+        )
+        .child(timeline::view(s, width))
+        .child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(14.0)
+                .center_y()
+                .justify_between()
+                .fill(c(PANEL))
+                .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
+                .child(
+                    label(
+                        s.error.as_ref().unwrap_or(&s.notice),
+                        10.0,
+                        if s.error.is_some() { "#f09b95" } else { MUTED },
+                    )
+                    .truncate()
+                    .grow(1.0),
+                )
+                .child(mono(
+                    "SPACE play   I / O range   M mark   +/- zoom",
+                    9.0,
+                    MUTED,
+                )),
+        );
+    if let Some(dialog) = s.dialog {
+        root = root.child(dialogs::view(s, dialog, width, height));
+    }
+    root
+}
+
+pub fn run(
+    engine: Engine,
+    server: Option<ApiServer>,
+    settings_path: PathBuf,
+    startup_error: Option<String>,
+) {
+    BOOT.with(|boot| {
+        *boot.borrow_mut() = Some(Boot {
+            engine,
+            server,
+            settings_path,
+            startup_error,
+        })
+    });
+    rune::run(AppSpec {
+        min_size: Some((1120.0, 760.0)),
+        fonts: &[FONT],
+        families: ("IBM Plex Sans", "Menlo"),
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("CliptIt Studio", (1480.0, 940.0), init, view)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliptit_core::{ChatMessage, Project, TranscriptSpan, Word};
+    use rune::{Env, Mods, Runtime};
+
+    fn runtime(width: f32, height: f32) -> Runtime<State> {
+        let state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: std::env::temp_dir()
+                .join(format!("cliptit-ui-test-{}.json", std::process::id())),
+            startup_error: None,
+        });
+        let mut runtime = Runtime::new(state, view, (width, height), Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        runtime.frame(0.0);
+        runtime
+    }
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        let (x, y) = runtime
+            .find(key)
+            .unwrap_or_else(|| panic!("Missing element {key}"));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.016);
+    }
+    fn settle(runtime: &mut Runtime<State>) {
+        for _ in 0..12 {
+            runtime.frame(0.016);
+        }
+    }
+    fn rect(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
+        runtime
+            .presented(key)
+            .unwrap_or_else(|| panic!("Missing presented element {key}"))
+            .0
+    }
+    fn element_text(runtime: &Runtime<State>, key: &str) -> String {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+            .unwrap_or_else(|| panic!("Missing text element {key}"))
+    }
+    fn test_project(id: &str, duration_ms: u64) -> Project {
+        Project {
+            id: id.into(),
+            title: format!("Source test {id}"),
+            duration_ms,
+            ..Project::default()
+        }
+    }
+    fn chat(id: &str, time_ms: u64, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            author: "account-name".into(),
+            author_id: Some("stable-author".into()),
+            author_name: Some("Display Name".into()),
+            text: text.into(),
+            time_ms,
+        }
+    }
+    #[test]
+    fn timeline_scrub_and_api_seek_share_the_playhead() {
+        let mut rt = runtime(1480.0, 940.0);
+        click(&mut rt, "waveform");
+        let expected = rt.state.snapshot.project.duration_ms / 2;
+        assert!(
+            rt.state
+                .engine
+                .snapshot()
+                .transport
+                .position_ms
+                .abs_diff(expected)
+                < 1_000
+        );
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":123_456}))
+            .unwrap();
+        rt.frame(0.016);
+        assert_eq!(rt.state.snapshot.transport.position_ms, 123_456);
+    }
+    #[test]
+    fn text_search_results_seek_and_markers_use_core_commands() {
+        let mut rt = runtime(1480.0, 940.0);
+        let word = rt.state.snapshot.project.transcript[0].words[0]
+            .text
+            .clone();
+        rt.state.search = TextEdit::new(&word);
+        rt.frame(0.016);
+        assert!(!rt.state.results.is_empty());
+        let expected = rt.state.results[0]["time_ms"].as_u64().unwrap();
+        click(&mut rt, "result-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, expected);
+        let before = rt.state.snapshot.project.markers.len();
+        click(&mut rt, "add-marker");
+        assert_eq!(rt.state.engine.snapshot().project.markers.len(), before + 1);
+    }
+    #[test]
+    fn dialogs_block_background_shortcuts_and_dismiss() {
+        let mut rt = runtime(1120.0, 760.0);
+        click(&mut rt, "import");
+        assert!(rt.state.dialog == Some(Dialog::Import));
+        rt.key(KeyEvent {
+            key: Key::Text("m".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(!rt.state.engine.snapshot().transport.playing);
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.dialog.is_none());
+    }
+
+    #[test]
+    fn source_table_aligns_columns_and_seeks_exact_source_times() {
+        let mut rt = runtime(1480.0, 940.0);
+        let mut project = test_project("aligned", 3_600_000);
+        project.transcript = vec![
+            TranscriptSpan {
+                id: "timed".into(),
+                start_ms: 10_100,
+                end_ms: 11_000,
+                text: "exact word".into(),
+                words: vec![
+                    Word {
+                        text: "exact".into(),
+                        start_ms: 10_125,
+                        end_ms: 10_250,
+                    },
+                    Word {
+                        text: "word".into(),
+                        start_ms: 10_400,
+                        end_ms: 10_500,
+                    },
+                ],
+            },
+            TranscriptSpan {
+                id: "fallback".into(),
+                start_ms: 200_000,
+                end_ms: 201_000,
+                text: "Segment-only fallback keeps this full passage.".into(),
+                words: Vec::new(),
+            },
+        ];
+        project.chat = vec![chat("aligned-chat", 10_400, "Aligned chat")];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+
+        assert_eq!(rt.state.source_table.rows.len(), 2);
+        let panel_width = rect(&rt, "source-panel")[2];
+        assert!((0.45..=0.50).contains(&(panel_width / 1480.0)));
+        let time_header = rect(&rt, "source-time-header");
+        let transcript_header = rect(&rt, "source-transcript-header");
+        let chat_header = rect(&rt, "source-chat-header");
+        assert!(time_header[0] < transcript_header[0]);
+        assert!(transcript_header[0] < chat_header[0]);
+        let time = rect(&rt, "source-time-10000");
+        let transcript = rect(&rt, "source-transcript-10000");
+        let chat_rect = rect(&rt, "source-chat-10000");
+        assert!(time[0] < transcript[0] && transcript[0] < chat_rect[0]);
+        assert!((time[1] - transcript[1]).abs() < 0.5);
+        assert!((transcript[1] - chat_rect[1]).abs() < 0.5);
+        assert!((transcript[2] - chat_rect[2]).abs() < 1.0);
+        assert_eq!(
+            element_text(&rt, "chat-author-aligned-chat"),
+            "Display Name"
+        );
+
+        click(&mut rt, "word-timed-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 10_125);
+        click(&mut rt, "chat-aligned-chat");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 10_400);
+
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":200_000}))
+            .unwrap();
+        settle(&mut rt);
+        click(&mut rt, "span-text-fallback");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 200_000);
+    }
+
+    #[test]
+    fn long_span_shares_later_word_rows_with_chat_and_api_seek_follows() {
+        let mut rt = runtime(1480.0, 940.0);
+        let mut project = test_project("long-aligned", 60_000);
+        project.transcript = vec![TranscriptSpan {
+            id: "long".into(),
+            start_ms: 0,
+            end_ms: 30_000,
+            text: "thirty seconds".into(),
+            words: (0..30)
+                .map(|index| Word {
+                    text: format!("word-{index}"),
+                    start_ms: index * 1_000,
+                    end_ms: index * 1_000 + 800,
+                })
+                .collect(),
+        }];
+        project.chat = vec![chat("ten", 10_400, "Chat at ten seconds")];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+        assert_eq!(rt.state.source_table.rows.len(), 30);
+        assert_eq!(
+            rt.state
+                .source_table
+                .rows
+                .iter()
+                .flat_map(|row| &row.transcript)
+                .map(|chunk| chunk.word_end - chunk.word_start)
+                .sum::<usize>(),
+            30
+        );
+
+        let initial_offset = rt.scroll_offset_f64("source-table").unwrap().1;
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":10_500}))
+            .unwrap();
+        settle(&mut rt);
+        assert!(rt.scroll_offset_f64("source-table").unwrap().1 > initial_offset);
+        assert!(rt.find("word-long-10").is_some());
+        assert!(rt.find("chat-ten").is_some());
+        let transcript = rect(&rt, "source-transcript-10000");
+        let chat_rect = rect(&rt, "source-chat-10000");
+        assert!((transcript[1] - chat_rect[1]).abs() < 0.5);
+        click(&mut rt, "word-long-10");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 10_000);
+        click(&mut rt, "chat-ten");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 10_400);
+
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":29_100}))
+            .unwrap();
+        settle(&mut rt);
+        click(&mut rt, "word-long-29");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 29_000);
+    }
+
+    #[test]
+    fn follow_centers_a_cross_second_word_inside_the_viewport() {
+        let mut rt = runtime(1480.0, 940.0);
+        let mut project = test_project("cross-second", 20_000);
+        project.transcript = vec![TranscriptSpan {
+            id: "held".into(),
+            start_ms: 9_000,
+            end_ms: 12_000,
+            text: "held".into(),
+            words: vec![Word {
+                text: "held".into(),
+                start_ms: 9_900,
+                end_ms: 11_200,
+            }],
+        }];
+        project.chat = vec![chat("tall-chat", 10_400, &"chat ".repeat(300))];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":10_500}))
+            .unwrap();
+        settle(&mut rt);
+
+        assert!(rt.state.last_follow_key.starts_with("source-row-9000/"));
+        let viewport = rect(&rt, "source-table");
+        let word = rect(&rt, "word-held-0");
+        assert!(
+            word[1] >= viewport[1] - 0.5 && word[1] + word[3] <= viewport[1] + viewport[3] + 0.5,
+            "active word {word:?} must be inside source viewport {viewport:?}"
+        );
+        click(&mut rt, "word-held-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 9_900);
+    }
+
+    #[test]
+    fn long_source_text_grows_naturally_without_losing_content() {
+        let mut rt = runtime(1120.0, 760.0);
+        let mut project = test_project("long-text", 5_000);
+        project.transcript = vec![TranscriptSpan {
+            id: "dense".into(),
+            start_ms: 0,
+            end_ms: 4_000,
+            text: vec!["word"; 60].join(" "),
+            words: (0..60)
+                .map(|index| Word {
+                    text: format!("word{index}"),
+                    start_ms: index * 10,
+                    end_ms: index * 10 + 8,
+                })
+                .collect(),
+        }];
+        let long_chat = "xy".repeat(300);
+        project.chat = vec![chat("long-chat", 100, &long_chat)];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+
+        assert!(rect(&rt, "source-row-0")[3] > 72.0);
+        assert!(rect(&rt, "source-words-0-0")[3] > 84.0);
+        assert!(rect(&rt, "chat-long-chat")[3] > 72.0);
+        assert!(rt.presented("word-dense-59").is_some());
+        assert_eq!(element_text(&rt, "chat-text-long-chat"), long_chat);
+        assert!(rect(&rt, "video-viewer")[2] >= 470.0);
+        assert!(rect(&rt, "inspector")[2] >= 200.0);
+    }
+
+    #[test]
+    fn chat_offset_and_project_replacement_rebuild_source_rows() {
+        let mut rt = runtime(1120.0, 760.0);
+        let mut project = test_project("offset", 3_600_000);
+        project.transcript = vec![TranscriptSpan {
+            id: "timed".into(),
+            start_ms: 10_100,
+            end_ms: 11_000,
+            text: "timed".into(),
+            words: vec![Word {
+                text: "timed".into(),
+                start_ms: 10_100,
+                end_ms: 10_200,
+            }],
+        }];
+        project.chat = vec![chat("offset-chat", 10_400, "Offset chat")];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+        assert_eq!(rt.state.source_table.rows.len(), 1);
+        let generation = rt.state.source_table.generation;
+
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":-1_500}));
+        settle(&mut rt);
+        assert!(rt.state.source_table.generation > generation);
+        assert_eq!(rt.state.source_table.rows.len(), 2);
+        assert_eq!(rt.state.source_table.rows[0].bucket_ms, 8_000);
+        click(&mut rt, "chat-offset-chat");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 8_900);
+
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":0}));
+        let mut replacement = test_project("replacement", 5_000);
+        replacement.chat = vec![chat("new-chat", 1_000, "Replacement")];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":replacement}));
+        settle(&mut rt);
+        assert_eq!(rt.state.source_table.rows.len(), 1);
+        assert_eq!(rt.state.source_table.rows[0].bucket_ms, 1_000);
+        assert!(rt.find("chat-new-chat").is_some());
+        assert!(rt.find("chat-offset-chat").is_none());
+    }
+
+    #[test]
+    fn manual_source_wheel_pauses_follow_and_resume_restores_it() {
+        let mut rt = runtime(1480.0, 940.0);
+        let mut project = test_project("follow", 60_000);
+        project.transcript = vec![TranscriptSpan {
+            id: "long".into(),
+            start_ms: 0,
+            end_ms: 30_000,
+            text: "thirty seconds".into(),
+            words: (0..30)
+                .map(|index| Word {
+                    text: format!("word-{index}"),
+                    start_ms: index * 1_000,
+                    end_ms: index * 1_000 + 800,
+                })
+                .collect(),
+        }];
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        settle(&mut rt);
+        let viewport = rect(&rt, "source-table");
+        let before = rt.scroll_offset_f64("source-table");
+        let x = viewport[0] + viewport[2] * 0.5;
+        let y = viewport[1] + viewport[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(0.016);
+        assert!(rt.scroll_offset_f64("source-table").unwrap().1 > before.unwrap().1);
+        assert!(!rt.state.snapshot.settings.follow_playhead);
+        click(&mut rt, "follow");
+        assert!(rt.state.snapshot.settings.follow_playhead);
+        rt.state
+            .engine
+            .execute_json(json!({"command":"seek","position_ms":20_100}))
+            .unwrap();
+        settle(&mut rt);
+        assert!(rt.find("word-long-20").is_some());
+    }
+
+    #[test]
+    fn source_filters_still_apply_to_shared_search() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.search = TextEdit::new("duck");
+        rt.frame(0.016);
+        let all = rt.state.results.len();
+        assert!(all > 1);
+        assert!(rt.state.results.iter().any(|hit| hit["source"] == "chat"));
+        assert!(
+            rt.state
+                .results
+                .iter()
+                .any(|hit| hit["source"] == "transcript")
+        );
+        click(&mut rt, "filter-chat");
+        assert!(!rt.state.results.is_empty());
+        assert!(rt.state.results.iter().all(|hit| hit["source"] == "chat"));
+        click(&mut rt, "filter-transcript");
+        assert!(!rt.state.results.is_empty());
+        assert!(
+            rt.state
+                .results
+                .iter()
+                .all(|hit| hit["source"] == "transcript")
+        );
+        click(&mut rt, "filter-all");
+        assert_eq!(rt.state.results.len(), all);
+    }
+
+    #[test]
+    fn save_shortcut_prefills_project_path_instead_of_stale_import_url() {
+        let mut rt = runtime(1120.0, 760.0);
+        rt.update(|s, tx| {
+            s.input = TextEdit::new("https://example.invalid/stale-vod");
+            s.snapshot.project_path = Some("/project/current.cliptit.json".into());
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('s'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx
+            ));
+        });
+        assert_eq!(rt.state.input.text, "/project/current.cliptit.json");
+        rt.frame(0.016);
+        click(&mut rt, "close-dialog");
+
+        rt.update(|s, tx| {
+            s.input = TextEdit::new("https://example.invalid/stale-vod");
+            s.snapshot.project_path = None;
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('s'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx
+            ));
+        });
+        assert!(rt.state.input.text.is_empty());
+    }
+
+    #[test]
+    fn same_path_project_replacement_restores_decoder_clock() {
+        let mut rt = runtime(1120.0, 760.0);
+        let path = std::env::temp_dir().join(format!(
+            "cliptit-ui-clock-{}-{}.media",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, b"not real media").unwrap();
+        let mut project = test_project("clock", 60_000);
+        project.media_path = Some(path.to_string_lossy().into_owned());
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project.clone()}));
+        rt.frame(0.016);
+        assert!(rt.state.player.is_some());
+        assert!(rt.state.snapshot.transport.external_clock);
+
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project}));
+        assert!(!rt.state.snapshot.transport.external_clock);
+        rt.frame(0.016);
+        assert!(rt.state.player.is_some());
+        assert!(rt.state.snapshot.transport.external_clock);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn reverse_in_out_marks_the_selected_range() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.marker_in = Some(60_000);
+        rt.state.seek(30_000);
+        rt.state.mark();
+        assert_eq!(
+            rt.state.snapshot.selection,
+            Some(cliptit_core::TimeRange {
+                start_ms: 30_000,
+                end_ms: 60_000
+            })
+        );
+    }
+}

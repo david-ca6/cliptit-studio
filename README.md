@@ -1,5 +1,122 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# CliptIt-Studio
+# CliptIt Studio
 
-Created in [T3 Code](https://t3.codes).
+A native Rust workspace for VTuber clippers. Review a VOD, its chat, timed words, and audio evidence on one source timeline. Control the same editor through an authenticated local API.
+
+![Native workspace with synthetic demo data](assets/workspace.png)
+
+## Run
+
+Install Rust through rustup. The repository pins Rust 1.100.1. Native transcription also needs CMake and a C/C++ toolchain. Media jobs need Python 3.11+, FFmpeg, and ffprobe on PATH.
+
+```sh
+cargo build --workspace
+cargo run -p cliptit-studio -- --demo
+```
+
+The demo contains clearly labeled synthetic chat, transcript, waveform, and event data. It starts near the duck boss reveal. It does not contain a video recording or run a model.
+
+Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. After the probe job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
+
+The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Live platform acquisition and actual model inference still need verification with provider access, optional dependencies, and local weights.
+
+## Workspace
+
+- Left: a shared timestamp column, transcript column, and chat column. Click a word or message to seek. Follow mode tracks the playhead; manual scrolling pauses it.
+- Center: native video preview and transport. Audio is enabled for attached media.
+- Right: source details, clip candidate ranges, and job progress/errors. This area reserves space for future editing controls.
+- Bottom: waveform with class-colored audio bands, message activity, unique-chatter engagement, and clip candidates. Zoom and the navigator share one source-time viewport.
+
+Activity means messages per bucket. Engagement means distinct author IDs per bucket. Chat offset applies to text, search, and both graphs. Audio classes are model evidence, not a score for clip quality.
+
+| Key | Action |
+| --- | --- |
+| Space | Play or pause |
+| Left / Right | Seek 5 seconds |
+| Shift + Left / Right | Seek 30 seconds |
+| I, then O | Mark a source range |
+| M | Mark the next 15 seconds |
+| + / - | Zoom the timeline |
+| Cmd/Ctrl + F | Search chat and transcript |
+| Cmd/Ctrl + O | Import or analyze a source |
+| Cmd/Ctrl + S | Save a project |
+
+## Scripting and headless mode
+
+The API is off by default. The top bar enables it for this session. Settings can enable it for future launches. CLI activation prints one JSON discovery record containing the URL, port, and process token to stdout. Logs go to stderr.
+
+```sh
+cargo run -p cliptit-studio -- --headless --scripting-api
+```
+
+Use the returned URL and token:
+
+```sh
+curl -H "Authorization: Bearer $CLIPTIT_TOKEN" "$CLIPTIT_URL/commands"
+curl -H "Authorization: Bearer $CLIPTIT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"seek","position_ms":340200}' "$CLIPTIT_URL/command"
+```
+
+`GET /status` is cheap to poll. `GET /state` includes the full project. Commands cover project IO, import jobs, cancellation, seek/play/rate, zoom, search, selection, markers, and settings. The listener uses `127.0.0.1`, a random port by default, a 256-bit process token, strict Host validation, and no browser origins or CORS.
+
+For a server build without Rune or the window stack:
+
+```sh
+cargo build -p cliptit-studio --no-default-features
+./target/debug/cliptit-studio --headless --scripting-api
+```
+
+For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+
+## Media adapters
+
+Use a Python environment for only the adapters you need:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e './helpers[downloads,yamnet]'
+export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
+```
+
+VOD acquisition uses yt-dlp. Replay chat uses chat-downloader. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
+
+Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.
+
+Native transcription runs `cliptit-asr` with a local GGUF file. It supports Parakeet, Cohere Transcribe 2, and Transcribe 2 Nano through HEX's pinned transcribe.cpp runtime. Select the model family and enter its GGUF path in the Transcribe dialog. Word times come from the model. The adapter preserves overlapping and zero-width words, clamps padding at chunk boundaries, and fails on incomplete or untimed speech output.
+
+The optional Python adapters also support NeMo Parakeet and the current Transformers Cohere models. They require separate extras and large local model dependencies. [Helper setup](docs/helpers.md), [native ASR and model references](docs/native-asr.md).
+
+Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `CLIPTIT_JOB_DIR`. These select installed programs and durable job storage. No commands execute through a shell.
+
+## Check
+
+```sh
+cargo fmt --all --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+python3 -m unittest discover -s helpers -p 'test_*.py'
+python3 scripts/smoke_api.py
+```
+
+The smoke script needs freshly built binaries and FFmpeg/ffprobe. It exercises the real headless HTTP server and real media jobs. Native UI checks use Rune's own renderer:
+
+```sh
+./target/debug/cliptit-studio --demo --snap artifacts/workspace.png
+./target/debug/cliptit-studio --demo --tree
+```
+
+Tests cover timing, source offsets and gaps, project rollback, word seeking, analytics, cancellation including descendants, API security/lifecycle, and native UI input. Model tests use a controlled backend. They do not establish recognition accuracy. No production Parakeet/Cohere/YAMNet weights or live YouTube/Twitch recordings were used during this build.
+
+## Design and next steps
+
+[Product definitions](docs/product.md), [architecture](docs/architecture.md), [upstream research](docs/research.md), and [visual design](docs/ui-design.md) describe the contracts and decisions.
+
+[Validation results](docs/validation.md) record the checks, review corrections, and remaining test limits. [Timeline measurements](docs/performance.md) cover a synthetic four-hour source.
+
+This release is a source-review and clip-discovery workspace. Full multitrack editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
+
+The native UI was built and checked on Apple silicon. Other platform runtimes need their own validation. See [third-party notices](THIRD_PARTY_NOTICES.md) before distributing the application or model weights.
+
+ELI5 TL;DR: The app puts the video, spoken words, chat, and sound on one clock. Click an item to jump to that moment. Scripts can use the same controls, and local models need their packages and weights first.

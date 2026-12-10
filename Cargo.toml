@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cliptit-core", "crates/cliptit-studio"]
+members = ["crates/cliptit-core", "crates/cliptit-studio", "crates/cliptit-asr"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,191 @@
+#![forbid(unsafe_code)]
+
+mod cli;
+#[cfg(feature = "gui")]
+mod ui;
+
+use anyhow::{Context, Result, bail};
+use cliptit_core::{
+    ApiServer, Engine, HelperConfig, JobStatus, Project, Settings, default_settings_path,
+};
+use std::time::Duration;
+
+struct ShutdownJobs(Engine);
+impl Drop for ShutdownJobs {
+    fn drop(&mut self) {
+        if !self.0.shutdown_jobs() {
+            eprintln!("Some analysis jobs did not stop within the shutdown deadline.");
+        }
+    }
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("cliptit-studio: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let options = cli::Options::parse(std::env::args().skip(1))?;
+    if options.help {
+        println!("{}", cli::HELP);
+        return Ok(());
+    }
+    let settings_path = options
+        .settings
+        .clone()
+        .unwrap_or_else(default_settings_path);
+    let settings = Settings::load(&settings_path).context("load settings")?;
+    let project = if options.demo {
+        Engine::demo().snapshot().project
+    } else {
+        Project::default()
+    };
+    let mut helpers = HelperConfig::default();
+    if let Some(path) = std::env::var_os("CLIPTIT_PYTHON") {
+        helpers.python_program = path.into();
+    }
+    if let Some(path) = std::env::var_os("CLIPTIT_HELPER") {
+        helpers.script_path = path.into();
+    }
+    if let Some(path) = std::env::var_os("CLIPTIT_ASR") {
+        helpers.native_asr_program = path.into();
+    }
+    if let Some(path) = std::env::var_os("CLIPTIT_JOB_DIR") {
+        helpers.work_dir = path.into();
+    }
+    let engine = Engine::with_settings(project, settings).with_helper_config(helpers);
+    let _shutdown = ShutdownJobs(engine.clone());
+    let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+    if options.headless || options.wait {
+        ctrlc::set_handler(move || {
+            let _ = signal_tx.send(());
+        })?;
+    }
+    if options.demo {
+        engine.execute_json(serde_json::json!({"command":"seek","position_ms":342_000}))?;
+    }
+    if let Some(path) = &options.project {
+        engine.execute_json(serde_json::json!({"command":"load_project", "path":path}))?;
+    }
+    if let Some(command) = &options.command {
+        let value: serde_json::Value =
+            serde_json::from_str(command).context("--command must contain a JSON command")?;
+        if options.wait
+            && value.get("command").and_then(serde_json::Value::as_str) != Some("start_job")
+        {
+            bail!("--wait requires a start_job command");
+        }
+        if value.get("command").and_then(serde_json::Value::as_str) == Some("start_job")
+            && !options.wait
+            && !options.scripting_api
+        {
+            bail!(
+                "a one-shot start_job requires --wait, or --scripting-api to keep the process running"
+            );
+        }
+        let mut result = engine.execute_json(value)?;
+        if options.wait {
+            let id = result["job_id"]
+                .as_str()
+                .context("--wait requires a start_job command")?
+                .to_string();
+            loop {
+                let job = engine
+                    .status()
+                    .jobs
+                    .into_iter()
+                    .find(|job| job.id == id)
+                    .context("job disappeared")?;
+                if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+                    if job.status != JobStatus::Succeeded {
+                        bail!(
+                            "job {}: {}",
+                            id,
+                            job.error
+                                .map(|error| error.to_string())
+                                .unwrap_or_else(|| format!("{:?}", job.status))
+                        );
+                    }
+                    result = serde_json::to_value(job)?;
+                    break;
+                }
+                if signal_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+                    bail!("interrupted");
+                }
+            }
+        }
+        if engine.status().settings != Settings::load(&settings_path)? {
+            engine.status().settings.save(&settings_path)?;
+        }
+        println!("{}", serde_json::to_string(&result)?);
+        if !options.scripting_api {
+            return Ok(());
+        }
+    }
+    let api_enabled = options.scripting_api || engine.snapshot().settings.scripting_api_enabled;
+    if options.headless && !api_enabled {
+        bail!("--headless requires --scripting-api, an enabled API setting, or --command");
+    }
+    let mut startup_error = None;
+    let server = if api_enabled {
+        let port = options
+            .api_port
+            .unwrap_or(engine.snapshot().settings.scripting_api_port);
+        match ApiServer::start(engine.clone(), port) {
+            Ok(server) => {
+                println!("{}", serde_json::to_string(server.discovery())?);
+                Some(server)
+            }
+            Err(error) if !options.headless && !options.scripting_api => {
+                let message = format!("Scripting API did not start: {error}");
+                eprintln!("{message}");
+                startup_error = Some(message);
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+
+    if options.headless {
+        eprintln!("CliptIt Studio headless. Press Ctrl+C to stop.");
+        let mut saved = engine.status().settings;
+        let mut server = server;
+        loop {
+            if signal_rx.recv_timeout(Duration::from_millis(120)).is_ok() {
+                break;
+            }
+            let settings = engine.status().settings;
+            if settings != saved {
+                settings.save(&settings_path)?;
+                if settings.scripting_api_enabled != saved.scripting_api_enabled
+                    && settings.scripting_api_enabled != server.is_some()
+                {
+                    server = None;
+                    if settings.scripting_api_enabled {
+                        let started =
+                            ApiServer::start(engine.clone(), settings.scripting_api_port)?;
+                        println!("{}", serde_json::to_string(started.discovery())?);
+                        server = Some(started);
+                    }
+                }
+                saved = settings;
+            }
+        }
+        drop(server);
+        return Ok(());
+    }
+    #[cfg(feature = "gui")]
+    {
+        ui::run(engine.clone(), server, settings_path, startup_error);
+        Ok(())
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = startup_error;
+        bail!("this build has no UI; use --headless --scripting-api or --command");
+    }
+}

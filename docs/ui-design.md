@@ -1,0 +1,56 @@
+# Workspace visual design
+
+## Direction
+
+The workspace is a dense native editing surface, not a dashboard. Graphite panels and thin separators define the structure. Cyan identifies transport, playback, and source activity. Amber identifies clip candidates and synthetic demo states. Red is reserved for errors.
+
+The visual hierarchy uses small uppercase metadata, compact body text, and a small number of larger headings. The source monitor is the primary composition. The transcript, chat, timeline, and inspector support it.
+
+## Source text
+
+The source panel uses one virtualized table: time, transcript, then chat. A fixed timestamp gutter keeps times readable. Transcript and chat columns share sparse one-second rows. Their content wraps and sets the row height. Original word and message times remain the seek targets.
+
+Follow mode finds the active word, mounts its row, and reveals its text bounds. A wheel scroll pauses follow so the user can inspect another part of the source. The resume control returns to the playhead. The source panel takes more width on a wide window, while the narrow layout retains space for the monitor.
+
+## Source monitor
+
+The monitor has three vertical regions: a 36 px status header, a flexible picture area, and a 56 px transport bar. The empty picture area uses native Rune vector crop marks and a restrained play and marker glyph. No image assets or external artwork are required.
+
+The default state asks for a local recording or a YouTube or Twitch link. The demo state labels its analysis as synthetic and states that video is offline. Neither state invents source media or analysis data. The monitor metadata uses source-relative timecode language to match the rest of the workspace.
+
+The transport bar gives the current playhead the strongest text treatment. Duration remains secondary. Seek, play, and rate controls retain their existing keys and core command behavior.
+
+## Inspector
+
+The inspector uses three explicit sections:
+
+1. Source: media state, duration, transcript passages, chat messages, and audio event intervals.
+2. Clip candidates: the mark action, range hints, and existing markers.
+3. Jobs: active job count, operation status, diagnostics, and errors.
+
+Job errors take priority over diagnostic output. Cancel actions appear only for queued or running jobs. Long inspector content remains scrollable.
+
+## Top bar
+
+The top bar uses a small native vector brand mark, a compact project label, and clear session controls. The synthetic demo badge uses amber text and an outlined treatment. Import is the primary action. The API control continues to show session state.
+
+## Implementation constraints
+
+- Keep the existing Rune interfaces and shared core command layer.
+- Keep stable automation keys, including `video-viewer`, `viewer-import`, `play`, `seek-back`, `seek-forward`, `playback-rate`, `add-marker`, marker deletion keys, and job cancellation keys.
+- Use the existing IBM Plex Sans and mono font families. Do not add font dependencies.
+- Keep class colors paired with text labels in the timeline.
+- Do not add card grids, decorative dashboard metrics, fake video, or fake analysis.
+- Keep all UI text and documentation ASCII.
+
+## Validation
+
+- `cargo fmt -p cliptit-studio`
+- `cargo check -p cliptit-studio`
+- `cargo build -p cliptit-studio`
+- `./target/debug/cliptit-studio --demo --snap artifacts/design.png`
+- Empty workspace inspected at 1120 x 760 through the native `--snap` option.
+
+Final source-table captures were inspected at 1480 x 940 and 1120 x 760. See [validation.md](validation.md) for the full check results.
+
+ELI5 TL;DR: Read the spoken words and chat beside the same time. Click an item to seek. Scroll to inspect another moment, then resume follow when ready.

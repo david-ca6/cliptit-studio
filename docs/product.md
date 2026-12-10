@@ -4,9 +4,9 @@ CliptIt Studio helps VTuber clippers find useful moments in long recordings. It 
 
 ## Workspace
 
-The workspace uses a dense NLE layout. A searchable source panel sits on the left. The video viewer sits above the timeline in the center. An inspector on the right reserves space for future editing controls. A bottom timeline shows the waveform, audio event bands, chat activity, and chat engagement.
+The workspace uses a dense NLE layout. A searchable source table sits on the left with columns in this order: timestamp, transcript, chat. Transcript and chat appear side by side on one source clock. The video viewer sits above the timeline in the center. An inspector on the right reserves space for future editing controls. A bottom timeline shows the waveform, audio event bands, chat activity, and chat engagement.
 
-The playhead is the single source of time. Seeking from a transcript word, chat message, graph, keyboard shortcut, or script updates the viewer and both source lists. Follow mode keeps the current transcript and nearby chat visible. Manual scrolling pauses follow mode until the user resumes it.
+The playhead is the single source of time. Seeking from a transcript word, chat message, graph, keyboard shortcut, or script updates the viewer and source table. Follow mode keeps the current transcript and nearby chat visible. Manual scrolling pauses follow mode until the user resumes it. Presentation rows can group nearby source events, but word and chat clicks retain their exact millisecond times.
 
 Use a dark graphite surface, clear type, thin separators, cyan transport and waveform accents, and amber highlights for promising moments. Class colors must have text labels. The timeline is a work surface, not a dashboard of cards.
 
