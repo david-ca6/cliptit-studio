@@ -226,6 +226,7 @@ with helper.library_diagnostics():
             self.assertEqual(Path(result["original_media_path"]).read_bytes(), b"mock original")
             self.assertEqual(args_seen[args_seen.index("-c:v") + 1], "libx264")
             self.assertEqual(args_seen[args_seen.index("-c:a") + 1], "aac")
+            self.assertEqual(args_seen[args_seen.index("-aac_coder") + 1], "fast")
             self.assertIn("setpts=PTS-(5)/TB", args_seen[args_seen.index("-vf") + 1])
             self.assertIn("atrim=end_sample=192000", args_seen[args_seen.index("-af") + 1])
             self.assertEqual(args_seen[args_seen.index("-t") + 1], "4")
@@ -535,14 +536,35 @@ class FfmpegSmokeTests(unittest.TestCase):
                 helper.create_playback_proxy(source, proxy, metadata, origin, duration_ms)
             proxy_metadata = helper.probe_metadata(proxy)
             self.assertTrue(helper.native_playable(proxy, proxy_metadata))
-            # A late AAC track can extend the MP4 end by one encoder frame.
-            # The source offset and its audible intervals must stay intact.
-            self.assertLessEqual(abs(helper.source_timeline(proxy_metadata)[1] - duration_ms), 22)
+            self.assertEqual(helper.source_timeline(proxy_metadata)[1], duration_ms)
             result = helper.waveform({"input_path": str(proxy)}, root, stack)
             peaks = list(result["peaks"])
             self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))
             self.assertTrue(all(peak["rms"] > 0.05 for peak in peaks[11:29]))
             self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[32:]))
+
+    def test_real_proxy_encodes_mono_silence_and_noise_without_aac_rate_control_loop(self):
+        signals = {
+            "silent-intro": r"aevalsrc=if(between(t\,1\,3)\,0.125*sin(2*PI*440*t)\,0):s=48000:d=4",
+            "pink-noise": "anoisesrc=color=pink:seed=1:sample_rate=48000:duration=4",
+        }
+        for name, audio in signals.items():
+            with self.subTest(signal=name), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                root = Path(directory)
+                source, proxy = root / "source.mkv", root / "proxy.mp4"
+                subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                "color=c=black:s=16x16:r=10:d=4", "-f", "lavfi", "-i", audio,
+                                "-c:v", "libx264", "-c:a", "pcm_s16le", "-ac", "1", str(source)], check=True, timeout=10)
+                metadata = helper.probe_metadata(source)
+                origin, duration_ms = helper.source_timeline(metadata)
+                with patch.object(helper, "PROXY_STALL_SECONDS", 10):
+                    helper.create_playback_proxy(source, proxy, metadata, origin, duration_ms)
+                self.assertTrue(helper.native_playable(proxy, helper.probe_metadata(proxy)))
+                peaks = list(helper.waveform({"input_path": str(proxy)}, root, stack)["peaks"])
+                self.assertTrue(all(peak["rms"] > 0.01 for peak in peaks[11:29]))
+                if name == "silent-intro":
+                    self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))
+                    self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[32:]))
 
     def test_source_clock_keeps_audio_offset_and_normalizes_container_origin(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
