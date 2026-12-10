@@ -17,7 +17,7 @@ cargo run -p cliptit-studio -- --demo
 
 The demo contains clearly labeled synthetic chat, transcript, waveform, and event data. It starts near the duck boss reveal. It does not contain a video recording or run a model.
 
-Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. After the probe job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
+Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. MKV, WebM, and other incompatible video formats get a durable H.264/AAC playback proxy; the original recording stays unchanged. Compatible MP4 files load directly. After the import job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
 
 The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Short local runs with real Parakeet, Cohere, and YAMNet weights passed. Live platform acquisition and long-source model behavior still need separate verification.
 
@@ -68,7 +68,15 @@ cargo build -p cliptit-studio --no-default-features
 ./target/debug/cliptit-studio --headless --scripting-api
 ```
 
-For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+The core tracks unsaved work and refuses to replace it without an explicit policy. The window asks first. Scripts pass `"discard_unsaved": true` to replace unsaved work on purpose. Both modes keep crash recovery snapshots. [Project safety and recovery](docs/recovery.md).
+
+For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Add `--save PATH` to keep its project results before the process exits. The save runs only after the command and job succeed; a failed job leaves the destination untouched. With `--save`, stdout is one JSON record with `result` and `saved_project`. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+
+```sh
+./target/debug/cliptit-studio --project source.cliptit.json \
+  --command '{"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}' \
+  --wait --save analyzed.cliptit.json
+```
 
 ## Media adapters
 
@@ -83,7 +91,7 @@ cargo run -p cliptit-studio -- --doctor
 
 `--doctor`, the Settings **Check local setup** button, and API command `check_setup` inspect the same selected helper environment. They report missing tools and packages without loading or downloading models. [Complete setup, pinned downloads, and checksum checks](docs/setup.md).
 
-VOD acquisition uses yt-dlp. Replay chat uses chat-downloader. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
+VOD acquisition uses yt-dlp. YouTube replay chat uses the yt-dlp `live_chat` downloader. Twitch replay chat uses chat-downloader with the query hash that yt-dlp maintains. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
 
 Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.
 

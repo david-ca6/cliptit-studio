@@ -112,14 +112,29 @@ impl FfmpegPcmStream {
 
     /// Spawns `ffmpeg` to decode `input_path` into 16 kHz mono `f32le` PCM.
     pub fn spawn(ffmpeg_program: &str, input_path: &Path) -> Result<Self, AsrError> {
+        Self::spawn_with_duration(ffmpeg_program, input_path, None)
+    }
+
+    /// Decode on an explicit editor clock, or use the probed container length.
+    pub fn spawn_with_duration(
+        ffmpeg_program: &str,
+        input_path: &Path,
+        source_duration_ms: Option<u64>,
+    ) -> Result<Self, AsrError> {
         if !input_path.is_file() {
             return Err(AsrError::InputNotFound(input_path.to_path_buf()));
         }
         let timing = crate::media_timing::probe(ffmpeg_program, input_path)?;
+        let duration_ms = source_duration_ms.unwrap_or(timing.duration_ms);
+        if duration_ms == 0 || duration_ms > i64::MAX as u64 / 16 {
+            return Err(AsrError::InvalidArgument(
+                "source duration must be positive and fit the 16 kHz sample clock".into(),
+            ));
+        }
         let filter = format!(
             "asetpts=PTS-({:.9})/TB,aresample=16000:async=1:first_pts=0:min_hard_comp=0,apad,atrim=end_sample={}",
             timing.origin_seconds,
-            timing.duration_ms.saturating_mul(16)
+            duration_ms * 16
         );
         let mut child = Self::command_with_filter(ffmpeg_program, input_path, &filter)
             .spawn()
@@ -645,6 +660,26 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].start_sample, 0);
         assert_eq!(chunks[1].start_sample, 16_000);
+
+        // A caller can use an exact editor clock that differs from container
+        // metadata. Both crop and pad must keep the requested sample count.
+        for (duration_ms, expected_samples) in [(1_501, 24_016), (2_501, 40_016)] {
+            let stream =
+                FfmpegPcmStream::spawn_with_duration("ffmpeg", &wav_path, Some(duration_ms))
+                    .unwrap();
+            let mut chunker = PcmChunker::new(stream, 16_000)
+                .unwrap()
+                .with_quiet_cut(false);
+            let mut decoded = Vec::new();
+            while let Some(chunk) = chunker.next_chunk(None).unwrap() {
+                decoded.extend(chunk.samples);
+            }
+            assert_eq!(chunker.finish().unwrap(), expected_samples);
+            assert_eq!(decoded.len() as u64, expected_samples);
+            if duration_ms > 2000 {
+                assert!(decoded[32_000..].iter().all(|sample| sample.abs() < 0.0001));
+            }
+        }
 
         // Early drop path verifies Drop kills and reaps ffmpeg cleanly without hanging.
         let mut stream = FfmpegPcmStream::spawn("ffmpeg", &wav_path).unwrap();

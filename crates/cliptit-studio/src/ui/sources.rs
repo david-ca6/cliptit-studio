@@ -4,6 +4,177 @@ use rune::{ScrollSpec, text_input};
 
 const TIME_COLUMN: f32 = 96.0;
 const CHAT_COLORS: [&str; 4] = [CYAN, AMBER, "#a6b9ed", "#d9a0ac"];
+pub(super) const SEARCH_PAGE: usize = 200;
+
+/// The page of the shared `search` command that the panel shows.
+#[derive(Default)]
+pub(super) struct SearchPager {
+    scope: String,
+    /// The requested first hit. The page controls set it and `sync_search` clamps it.
+    pub(super) offset: usize,
+    /// The first hit of the page in `State::results`.
+    pub(super) shown_offset: usize,
+    pub(super) total: usize,
+}
+
+impl SearchPager {
+    fn has_previous(&self) -> bool {
+        self.shown_offset > 0
+    }
+    fn has_next(&self) -> bool {
+        self.shown_offset.saturating_add(SEARCH_PAGE) < self.total
+    }
+    fn range(&self, shown: usize) -> String {
+        if shown == 0 {
+            format!("0 OF {}", self.total)
+        } else {
+            format!(
+                "{}-{} OF {}",
+                self.shown_offset + 1,
+                self.shown_offset + shown,
+                self.total
+            )
+        }
+    }
+}
+
+/// Fetch the visible page again when the query, filter, project, project revision, chat
+/// offset, or requested page changes. A new query, filter, or project starts at the first
+/// page. Other changes keep the page and clamp it to the last page that still has hits.
+pub(super) fn sync_search(s: &mut State, tx: &mut Tx) -> bool {
+    let scope = format!(
+        "{}:{}:{}",
+        s.source_filter, s.snapshot.project.id, s.search.text
+    );
+    let new_scope = s.search_page.scope != scope;
+    if new_scope {
+        s.search_page.scope = scope;
+        s.search_page.offset = 0;
+    }
+    let key = |s: &State| {
+        format!(
+            "{}:{}:{}:{}",
+            s.search_page.scope,
+            s.snapshot.project_revision,
+            s.snapshot.settings.chat_delay_ms,
+            s.search_page.offset
+        )
+    };
+    if s.searched == key(s) {
+        return false;
+    }
+    let moved = new_scope || s.search_page.offset != s.search_page.shown_offset;
+    if s.search.text.trim().is_empty() {
+        s.results.clear();
+        s.search_page = SearchPager {
+            scope: std::mem::take(&mut s.search_page.scope),
+            ..SearchPager::default()
+        };
+    } else {
+        fetch_search_page(s);
+    }
+    s.searched = key(s);
+    if moved {
+        tx.scroll_to_y("search-results", 0.0);
+    }
+    true
+}
+
+fn fetch_search_page(s: &mut State) {
+    // A second request reads the last page when fewer hits remain than the requested offset.
+    for _ in 0..2 {
+        let request = json!({"command":"search", "query":s.search.text, "source":s.source_filter,
+            "limit":SEARCH_PAGE, "offset":s.search_page.offset});
+        let page = match s.engine.execute_json(request) {
+            Ok(page) => page,
+            Err(error) => {
+                s.error = Some(error.to_string());
+                return;
+            }
+        };
+        let total = page["total"]
+            .as_u64()
+            .and_then(|total| usize::try_from(total).ok())
+            .unwrap_or(0);
+        if total > 0 && s.search_page.offset >= total {
+            s.search_page.offset = (total - 1) / SEARCH_PAGE * SEARCH_PAGE;
+            continue;
+        }
+        if total == 0 {
+            s.search_page.offset = 0;
+        }
+        s.search_page.total = total;
+        s.search_page.shown_offset = s.search_page.offset;
+        s.results = page
+            .get("hits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        return;
+    }
+}
+
+fn page_button(key: &str, title: &str, a11y_label: &str, target: Option<usize>) -> El {
+    let enabled = target.is_some();
+    let mut control = el()
+        .key(key)
+        .role("button")
+        .label(a11y_label)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .fill(c(SURFACE))
+        .border(1.0, c(LINE))
+        .child(label(title, 11.0, if enabled { INK } else { MUTED }));
+    if let Some(offset) = target {
+        control = control
+            .hover(c(INK).alpha(0.06))
+            .press_scale(0.97)
+            .on_press(move |s: &mut State| s.search_page.offset = offset);
+    }
+    control
+}
+
+fn search_pager(s: &State) -> El {
+    let pager = &s.search_page;
+    let page = pager.shown_offset / SEARCH_PAGE + 1;
+    let pages = pager.total.div_ceil(SEARCH_PAGE);
+    let status = format!("Page {page} of {pages}");
+    row()
+        .key("search-pager")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .center_y()
+        .justify_between()
+        .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
+        .child(page_button(
+            "search-prev",
+            "Previous",
+            "Previous page of search results",
+            pager
+                .has_previous()
+                .then(|| pager.shown_offset.saturating_sub(SEARCH_PAGE)),
+        ))
+        .child(
+            label(status.clone(), 10.0, MUTED)
+                .key("search-page-status")
+                .role("status")
+                .label(format!(
+                    "{status}, results {}",
+                    pager.range(s.results.len()).to_ascii_lowercase()
+                )),
+        )
+        .child(page_button(
+            "search-next",
+            "Next",
+            "Next page of search results",
+            pager.has_next().then(|| pager.shown_offset + SEARCH_PAGE),
+        ))
+}
 
 fn table_header() -> El {
     row()
@@ -342,9 +513,12 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
         body = body
             .child(section(
                 "SEARCH RESULTS",
-                &format!("{} / MAX 200", s.results.len()),
+                &s.search_page.range(s.results.len()),
             ))
             .child(results.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+        if s.search_page.total > SEARCH_PAGE {
+            body = body.child(search_pager(s));
+        }
     } else {
         body = body.child(table_header());
         if s.source_table.rows.is_empty() {

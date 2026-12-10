@@ -236,7 +236,8 @@ fn invalid_import_rolls_back_project_and_editor_state() {
     assert!(
         engine
             .execute(Command::ImportProject {
-                project: Box::new(bad)
+                project: Box::new(bad),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -267,7 +268,8 @@ fn project_roundtrip_is_lossless_and_malformed_load_is_atomic() {
     assert!(
         engine
             .execute(Command::LoadProject {
-                path: invalid.to_string_lossy().into_owned()
+                path: invalid.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -275,6 +277,7 @@ fn project_roundtrip_is_lossless_and_malformed_load_is_atomic() {
     engine
         .execute(Command::LoadProject {
             path: path.to_string_lossy().into_owned(),
+            discard_unsaved: false,
         })
         .unwrap();
     engine.execute(Command::SaveProject { path: None }).unwrap();
@@ -325,6 +328,257 @@ fn analytics_use_half_open_buckets_and_unique_stable_authors() {
             .end_ms,
         10_000
     );
+}
+
+#[test]
+fn windowed_chat_analytics_and_index_match_full_vod_across_offsets_boundaries_and_authors() {
+    let mut project = Project {
+        id: "window-equiv".into(),
+        title: "Window equivalence".into(),
+        duration_ms: 10_000,
+        chat: vec![
+            ChatMessage {
+                id: "m0".into(),
+                author: "old-name".into(),
+                author_id: Some("stable-a".into()),
+                author_name: Some("Alpha".into()),
+                text: "zero".into(),
+                time_ms: 0,
+            },
+            ChatMessage {
+                id: "m1".into(),
+                author: "renamed-alpha".into(),
+                author_id: Some("stable-a".into()),
+                author_name: Some("AlphaRenamed".into()),
+                text: "end of first bucket".into(),
+                time_ms: 999,
+            },
+            ChatMessage {
+                id: "m2".into(),
+                author: "fallback-author".into(),
+                author_id: Some(String::new()),
+                author_name: None,
+                text: "exact boundary".into(),
+                time_ms: 1_000,
+            },
+            ChatMessage {
+                id: "m3".into(),
+                author: "fallback-author".into(),
+                author_id: None,
+                author_name: None,
+                text: "same fallback author".into(),
+                time_ms: 1_500,
+            },
+            ChatMessage {
+                id: "m4".into(),
+                author: "charlie".into(),
+                author_id: Some("stable-c".into()),
+                author_name: None,
+                text: "mid".into(),
+                time_ms: 2_999,
+            },
+            ChatMessage {
+                id: "m5".into(),
+                author: "dana".into(),
+                author_id: Some("stable-d".into()),
+                author_name: None,
+                text: "bucket boundary 3s".into(),
+                time_ms: 3_000,
+            },
+            ChatMessage {
+                id: "m6".into(),
+                author: "erin".into(),
+                author_id: Some("stable-e".into()),
+                author_name: None,
+                text: "late".into(),
+                time_ms: 9_999,
+            },
+        ],
+        ..Project::default()
+    };
+    project.validate().unwrap();
+    let index = ChatAnalyticsIndex::new(&project);
+    assert_eq!(index.duration_ms(), 10_000);
+    assert_eq!(index.message_count(), 7);
+    assert_eq!(index.unique_author_count(), 5);
+
+    let delays = [
+        i64::MIN,
+        -20_000,
+        -1_500,
+        -1,
+        0,
+        1,
+        500,
+        1_500,
+        20_000,
+        i64::MAX,
+    ];
+    let bucket_sizes = [1_u64, 1_000, 3_000, 7_000, 10_000, 50_000];
+    let ranges = [
+        (0, 10_000),
+        (0, 1_000),
+        (1_000, 4_000),
+        (500, 2_500),
+        (1_500, 4_500),
+        (999, 1_000),
+        (1_000, 1_001),
+        (9_500, 10_000),
+        (8_000, 25_000),
+        (5_000, 5_000),
+        (6_000, 4_000),
+        (10_000, 12_000),
+    ];
+
+    for bucket_ms in bucket_sizes {
+        for delay_ms in delays {
+            let full = chat_buckets(&project, bucket_ms, delay_ms).unwrap();
+            assert_eq!(
+                index.buckets(bucket_ms, delay_ms).unwrap(),
+                full,
+                "full index mismatch for bucket_ms={bucket_ms} delay_ms={delay_ms}"
+            );
+            for (start_ms, end_ms) in ranges {
+                let expected: Vec<ChatBucket> = if start_ms >= end_ms {
+                    Vec::new()
+                } else {
+                    full.iter()
+                        .filter(|b| b.end_ms > start_ms && b.start_ms < end_ms)
+                        .cloned()
+                        .collect()
+                };
+                let windowed =
+                    chat_buckets_in_range(&project, bucket_ms, delay_ms, start_ms, end_ms).unwrap();
+                let indexed = index
+                    .buckets_in_range(bucket_ms, delay_ms, start_ms, end_ms)
+                    .unwrap();
+                assert_eq!(
+                    windowed, expected,
+                    "windowed mismatch bucket_ms={bucket_ms} delay_ms={delay_ms} range=[{start_ms},{end_ms})"
+                );
+                assert_eq!(
+                    indexed, expected,
+                    "indexed mismatch bucket_ms={bucket_ms} delay_ms={delay_ms} range=[{start_ms},{end_ms})"
+                );
+            }
+        }
+    }
+
+    // Zero bucket_ms validation matches across all entry points.
+    assert_eq!(
+        chat_buckets_in_range(&project, 0, 0, 0, 1_000)
+            .unwrap_err()
+            .code,
+        ErrorCode::Validation
+    );
+    assert_eq!(
+        index.buckets_in_range(0, 0, 0, 1_000).unwrap_err().code,
+        ErrorCode::Validation
+    );
+
+    // Command::ChatAnalytics keeps identical full-VOD API semantics.
+    let engine = Engine::new(project.clone());
+    engine
+        .execute(Command::SetChatDelay { delay_ms: 1_500 })
+        .unwrap();
+    let api_json = engine
+        .execute(Command::ChatAnalytics { bucket_ms: 3_000 })
+        .unwrap();
+    let api_buckets: Vec<ChatBucket> = serde_json::from_value(api_json).unwrap();
+    assert_eq!(api_buckets, chat_buckets(&project, 3_000, 1_500).unwrap());
+
+    // Empty project returns empty buckets everywhere.
+    let empty = Project::default();
+    assert!(
+        chat_buckets_in_range(&empty, 1_000, 0, 0, 1_000)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ChatAnalyticsIndex::new(&empty)
+            .buckets_in_range(1_000, 0, 0, 1_000)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unvalidated unsorted chat still produces exact results for both chat_buckets and index.
+    project.chat.reverse();
+    let unsorted_full = chat_buckets(&project, 1_000, 500).unwrap();
+    let unsorted_index = ChatAnalyticsIndex::new(&project);
+    assert_eq!(unsorted_index.buckets(1_000, 500).unwrap(), unsorted_full);
+    assert_eq!(
+        unsorted_index
+            .buckets_in_range(1_000, 500, 1_500, 4_500)
+            .unwrap(),
+        unsorted_full
+            .into_iter()
+            .filter(|b| b.end_ms > 1_500 && b.start_ms < 4_500)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn windowed_chat_analytics_bounds_buckets_and_matches_both_author_counting_paths() {
+    // 24-hour source: full-VOD 10 ms buckets exceed MAX_CHAT_BUCKETS (8.64M > 1M),
+    // while a 10-second viewport needs only 1,000 buckets and succeeds.
+    let duration_ms = 24 * 3_600 * 1_000;
+    let mut project = Project {
+        id: "long-24h".into(),
+        title: "Long source".into(),
+        duration_ms,
+        ..Project::default()
+    };
+    for i in 0..5_000_u64 {
+        let time_ms = 43_200_000 + i * 2;
+        let author = i % 120;
+        project.chat.push(ChatMessage {
+            id: format!("c-{i}"),
+            author: format!("a-{author}"),
+            author_id: Some(format!("id-{author}")),
+            author_name: None,
+            text: "msg".into(),
+            time_ms,
+        });
+    }
+    project.validate().unwrap();
+    let index = ChatAnalyticsIndex::new(&project);
+
+    assert_eq!(
+        chat_buckets(&project, 10, 0).unwrap_err().code,
+        ErrorCode::Validation
+    );
+    assert_eq!(
+        chat_buckets_in_range(&project, 1, 0, 0, 2_000_000)
+            .unwrap_err()
+            .code,
+        ErrorCode::Validation
+    );
+
+    let win = chat_buckets_in_range(&project, 10, 0, 43_200_000, 43_210_000).unwrap();
+    let idx = index
+        .buckets_in_range(10, 0, 43_200_000, 43_210_000)
+        .unwrap();
+    assert_eq!(win.len(), 1_000);
+    assert_eq!(idx, win);
+    assert_eq!(win.iter().map(|b| b.message_count).sum::<usize>(), 5_000);
+    assert_eq!(win[0].message_count, 5);
+    assert_eq!(win[0].unique_authors, 5);
+
+    // Exercise both ChatAnalyticsIndex scratch paths:
+    // - visible_messages (5000) >= unique_authors (120) -> stamp table
+    // - visible_messages (25) < unique_authors (120) -> compact per-bucket sort buffer
+    let full_1s = chat_buckets(&project, 1_000, 0).unwrap();
+    let narrow_win = chat_buckets_in_range(&project, 1_000, 0, 43_200_000, 43_200_050).unwrap();
+    let narrow_idx = index
+        .buckets_in_range(1_000, 0, 43_200_000, 43_200_050)
+        .unwrap();
+    let expected_narrow: Vec<ChatBucket> = full_1s
+        .into_iter()
+        .filter(|b| b.end_ms > 43_200_000 && b.start_ms < 43_200_050)
+        .collect();
+    assert_eq!(narrow_win.len(), 1);
+    assert_eq!(narrow_win, expected_narrow);
+    assert_eq!(narrow_idx, expected_narrow);
 }
 
 #[test]
@@ -607,6 +861,7 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     engine
         .execute(Command::ImportArtifact {
             path: path.to_string_lossy().into_owned(),
+            discard_unsaved: false,
         })
         .unwrap();
     assert_eq!(engine.snapshot().project.chat[0].id, "new");
@@ -617,7 +872,8 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     assert_eq!(
         engine
             .execute(Command::ImportArtifact {
-                path: path.to_string_lossy().into_owned()
+                path: path.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .unwrap_err()
             .code,
@@ -630,7 +886,8 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     assert!(
         engine
             .execute(Command::ImportArtifact {
-                path: path.to_string_lossy().into_owned()
+                path: path.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -721,6 +978,7 @@ pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'chat','
     engine
         .execute(Command::ImportProject {
             project: Box::new(small_project()),
+            discard_unsaved: true,
         })
         .unwrap();
     let job = wait_job(&engine, &id);
@@ -904,8 +1162,8 @@ fn gguf_transcription_runs_native_binary_and_preserves_native_word_times() {
     fs::write(&script,r#"#!/usr/bin/env python3
 import argparse,json,pathlib
 p=argparse.ArgumentParser()
-for k in ['input','model','family','output','source-id','language','chunk-ms']:p.add_argument('--'+k)
-a=p.parse_args();assert a.family=='parakeet';assert a.model.endswith('.gguf')
+for k in ['input','model','family','output','source-id','language','chunk-ms','source-duration-ms']:p.add_argument('--'+k)
+a=p.parse_args();assert a.family=='parakeet';assert a.model.endswith('.gguf');assert a.source_duration_ms=='10000'
 pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'transcript','source_id':a.source_id,'data':{'spans':[{'id':'native-span','start_ms':111,'end_ms':765,'text':'Native timing','words':[{'text':'Native','start_ms':111,'end_ms':287},{'text':'timing','start_ms':410,'end_ms':765}]}],'provenance':{'model_id':'native-fixture','runtime':'fixture','timestamp_granularity':'word'}}}))
 "#).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

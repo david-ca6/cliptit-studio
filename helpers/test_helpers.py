@@ -146,21 +146,52 @@ with helper.library_diagnostics():
             {"message_id": "at-end", "time_in_seconds": 3},
             {"message_id": "after-end", "time_in_seconds": 4},
         ]
-        options = {}
-
-        def get_chat(**kwargs):
-            options.update(kwargs)
-            return iter(upstream)
-
-        downloader = SimpleNamespace(get_chat=get_chat, close=lambda: None)
+        def adapter(_url, store, _directory, _stack):
+            for index, message in enumerate(upstream):
+                store.add(helper.normalize_chat(message, index))
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack, \
-                patch.object(helper, "optional_import", return_value=SimpleNamespace(ChatDownloader=lambda: downloader)):
+                patch.dict(helper.CHAT_ADAPTERS, {"twitch": adapter}):
             result = helper.download_chat({"url": "https://www.twitch.tv/videos/123", "limit": 6, "duration_ms": 3000}, Path(directory), stack)
             self.assertEqual([row["id"] for row in result["chat"]], ["earlier", "later"])
             self.assertEqual((result["duplicate_messages"], result["skipped_without_source_time"]), (1, 1))
             self.assertTrue(result["limited"])
-            self.assertEqual(options["max_messages"], 6)
             self.assertEqual(result["skipped_outside_source"], 2)
+
+    def test_empty_replay_results_keep_availability_and_skip_counts(self):
+        for upstream, availability in [([], "empty_or_unavailable"),
+                                       ([{"time_in_seconds": 4}], "outside_source"),
+                                       ([{"message": "no source time"}], "no_source_time")]:
+            with self.subTest(availability=availability), tempfile.TemporaryDirectory() as directory, \
+                    contextlib.ExitStack() as stack:
+                def adapter(_url, store, _directory, _stack):
+                    for index, message in enumerate(upstream):
+                        store.add(helper.normalize_chat(message, index))
+                with patch.dict(helper.CHAT_ADAPTERS, {"twitch": adapter}):
+                    result = helper.download_chat({"url": "https://www.twitch.tv/videos/123", "duration_ms": 3000},
+                                                  Path(directory), stack)
+                self.assertEqual(result["message_count"], 0)
+                self.assertEqual(result["availability"], availability)
+                self.assertEqual(result["skipped_outside_source"], int(availability == "outside_source"))
+                self.assertEqual(result["skipped_without_source_time"], int(availability == "no_source_time"))
+
+    def test_replay_complete_record_keeps_terminal_metadata(self):
+        data = dict(chat=[], availability="outside_source", message_count=0, skipped_outside_source=12,
+                    skipped_without_source_time=3, duplicate_messages=2, limited=True)
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            request = directory / "request.json"
+            request.write_text(json.dumps(dict(format_version=1, source_id="fixture", output_dir=str(directory))))
+            diagnostics = io.StringIO()
+            with patch.dict(helper.OPERATIONS, {"download-chat": lambda *_: data}), \
+                    patch.object(helper, "library_diagnostics", contextlib.nullcontext), \
+                    patch.object(helper, "DIAGNOSTIC_STREAM", diagnostics), patch.object(signal, "signal"):
+                self.assertEqual(helper.main(["download-chat", "--request", str(request), "--output", str(directory / "result.json")]), 0)
+            terminal = json.loads(diagnostics.getvalue().splitlines()[-1])
+            self.assertEqual(terminal["event"], "complete")
+            self.assertEqual(terminal["availability"], "outside_source")
+            self.assertEqual(terminal["skipped_outside_source"], 12)
+            self.assertIn("12 outside the source", terminal["message"])
+            self.assertTrue(terminal["limited"])
 
     def test_vod_adapter_uses_fixed_output_and_argument_arrays(self):
         args_seen = []
@@ -518,6 +549,66 @@ class ProxyProgressTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
 class FfmpegSmokeTests(unittest.TestCase):
+    def test_local_mkv_and_webm_imports_prepare_durable_playback_proxies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for suffix, video, audio in (("mkv", "libx264", "aac"), ("webm", "libvpx-vp9", "libopus")):
+                with self.subTest(container=suffix), contextlib.ExitStack() as stack:
+                    source = root / f"local recording.{suffix}"
+                    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=s=32x32:r=10:d=4", "-itsoffset", "1", "-f", "lavfi", "-i",
+                            "sine=frequency=440:sample_rate=48000:duration=2", "-map", "0:v", "-map", "1:a",
+                            "-c:v", video, "-c:a", audio, "-output_ts_offset", "5", str(source)]
+                    subprocess.run(args, check=True)
+                    original = source.read_bytes()
+                    job = root / f"job-{suffix}"
+                    job.mkdir()
+                    result = helper.probe_media({"input_path": str(source)}, job, stack)
+                    proxy = Path(result["media_path"])
+                    self.assertTrue(result["playback_proxy"])
+                    self.assertEqual(result["original_media_path"], str(source.resolve()))
+                    self.assertEqual(source.read_bytes(), original)
+                    self.assertTrue(helper.native_playable(proxy, helper.probe_metadata(proxy)))
+                    self.assertLessEqual(abs(result["duration_ms"] - result["original_duration_ms"]), 100)
+                    self.assertEqual(float(result["source_start_seconds"]), 0)
+                    peaks = list(helper.waveform({"input_path": str(proxy)}, job, stack)["peaks"])
+                    self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))
+                    self.assertTrue(all(peak["rms"] > 0.05 for peak in peaks[11:29]))
+                # The proxy survives temporary conversion cleanup and project save/reload.
+                self.assertTrue(proxy.is_file())
+                self.assertFalse(any(job.glob(".playback-*")))
+
+    def test_compatible_local_mp4_uses_the_original_file(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            source = root / "compatible.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=s=32x32:r=10:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+            with patch.object(helper, "create_playback_proxy", side_effect=AssertionError("must not convert")):
+                result = helper.probe_media({"input_path": str(source)}, root, stack)
+            self.assertEqual(result["media_path"], str(source.resolve()))
+            self.assertFalse(result["playback_proxy"])
+
+    def test_failed_local_conversion_keeps_original_and_publishes_no_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "recording.mkv"
+            source.write_bytes(b"original recording")
+            metadata = {"format": {"format_name": "matroska", "duration": "4"},
+                        "streams": [{"codec_type": "video", "codec_name": "h264"}]}
+
+            def fail(_source, output, *_args):
+                output.write_bytes(b"incomplete proxy")
+                raise helper.HelperError("proxy_failed", "conversion failed")
+
+            with contextlib.ExitStack() as stack, patch.object(helper, "probe_metadata", return_value=metadata), \
+                    patch.object(helper, "create_playback_proxy", side_effect=fail):
+                with self.assertRaises(helper.HelperError):
+                    helper.probe_media({"input_path": str(source)}, root, stack)
+            self.assertEqual(source.read_bytes(), b"original recording")
+            self.assertFalse((root / "media/playback-proxy.mp4").exists())
+            self.assertFalse(any(root.glob(".playback-*")))
+
     def test_real_playback_proxy_is_h264_aac_and_keeps_source_clock(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory)
@@ -578,7 +669,9 @@ class FfmpegSmokeTests(unittest.TestCase):
                                         "sine=frequency=440:sample_rate=16000:duration=2", "-map", "0:v", "-map", "1:a",
                                         "-c:v", "libx264", "-c:a", "aac", "-output_ts_offset", str(container_shift), str(source)], check=True)
                         request = {"input_path": str(source), "bucket_ms": 100}
-                        media = helper.probe_media(request, root, stack)
+                        job = root / f"probe-{suffix}-{container_shift}"
+                        job.mkdir()
+                        media = helper.probe_media(request, job, stack)
                         result = helper.waveform(request, root, stack)
                         peaks = list(result["peaks"])
                         self.assertEqual((media["duration_ms"], result["duration_ms"]), (4000, 4000))
@@ -587,7 +680,7 @@ class FfmpegSmokeTests(unittest.TestCase):
                         self.assertTrue(all(peak["rms"] > 0.05 for peak in peaks[11:29]))
                         self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[32:]))
                         if suffix == "ts" or container_shift:
-                            self.assertGreater(float(media["source_start_seconds"]), 0)
+                            self.assertGreater(float(media["original_source_start_seconds"]), 0)
 
     def test_source_clock_preserves_an_internal_timestamp_gap(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:

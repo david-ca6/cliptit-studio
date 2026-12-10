@@ -1,8 +1,10 @@
 #[path = "timeline_perf.rs"]
 mod perf;
 
+pub(super) use perf::TimelineIndex;
+
 use super::*;
-use cliptit_core::chat_buckets;
+use cliptit_core::chat_buckets_in_range;
 use rune::{Drag, Phase, Shape, memo};
 
 const GUTTER: f32 = 160.0;
@@ -198,7 +200,12 @@ fn build_waveform_lane_visual(s: &State, start: u64, end: u64, graph_w: f32) -> 
     WAVEFORM_BUILDS.with(|count| count.set(count.get() + 1));
 
     let project = &s.snapshot.project;
-    let classes = perf::summarize_visible_classes(&project.classifications, start, end, graph_w);
+    let classes = if s.timeline_index.matches(&s.snapshot) {
+        s.timeline_index
+            .summarize_visible_classes(start, end, graph_w)
+    } else {
+        perf::summarize_visible_classes(&project.classifications, start, end, graph_w)
+    };
     let mut waveform = Shape::new().stroke(vec![[0.0, 43.0], [graph_w, 43.0]], 0.5, c(LINE));
 
     for run in &classes.runs {
@@ -262,13 +269,20 @@ fn build_chat_lanes_visual(s: &State, start: u64, end: u64, span: f64, graph_w: 
 
     let x = |time: u64| ((time as f64 - start as f64) / span * graph_w as f64) as f32;
     let bucket_ms = ((span / 160.0) as u64).max(1_000);
-    let buckets = chat_buckets(
-        &s.snapshot.project,
-        bucket_ms,
-        s.snapshot.settings.chat_delay_ms,
-    )
-    .unwrap_or_default();
-    let visible = perf::visible_chat_buckets(&buckets, start, end);
+    let visible = if s.timeline_index.matches(&s.snapshot) {
+        s.timeline_index
+            .chat_buckets_in_range(bucket_ms, s.snapshot.settings.chat_delay_ms, start, end)
+            .unwrap_or_default()
+    } else {
+        chat_buckets_in_range(
+            &s.snapshot.project,
+            bucket_ms,
+            s.snapshot.settings.chat_delay_ms,
+            start,
+            end,
+        )
+        .unwrap_or_default()
+    };
 
     let mut container = col().w_full().h(96.0);
     for (title, color, unique) in [
@@ -289,7 +303,7 @@ fn build_chat_lanes_visual(s: &State, start: u64, end: u64, span: f64, graph_w: 
             .max(1);
         let mut graph = Shape::new();
         let bar_color = c(color).alpha(0.6);
-        for b in visible {
+        for b in &visible {
             let count = if unique {
                 b.unique_authors
             } else {
@@ -449,7 +463,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
     let navigator = memo("timeline-navigator", lane_key, || {
         build_navigator(duration, start, end, graph_w)
     });
-    let grid = memo("timeline-grid", lane_key, || build_grid(graph_w));
+    let grid = memo("timeline-grid", width.to_bits(), || build_grid(graph_w));
 
     col()
         .key("timeline")

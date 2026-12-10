@@ -4,58 +4,130 @@ Checked on 2026-12-10 on Apple silicon macOS with Rust 1.100.1 and the pinned Ru
 
 ## Final gate
 
-`./scripts/check.sh` completed successfully after the source-table and review fixes:
+The combined integration tree passed these local checks:
 
 - `cargo fmt --all --check`
-- `cargo test --workspace`: 80 passed, 0 failed, 2 ignored
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `python3 -m unittest discover -s helpers -p 'test_*.py'`: 24 passed
-- `cargo build --workspace`
-- `python3 scripts/smoke_api.py`
+- `cargo test --locked --workspace`: 123 passed, 0 failed, 3 ignored
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`
+- `python3 -m unittest discover -s helpers -p 'test_*.py'`: 53 passed, 11 skipped
+- The same Python suite in the configured Python 3.12 environment: 58 passed,
+  6 skipped. This run includes five installed-provider-library fixture tests.
+  The six skipped tests require an explicit live-provider opt-in.
+- `cargo build --locked --workspace`: native Rune application and ASR helper
+- `python3 scripts/smoke_api.py`: passed against the native build
+- `cargo test --locked -p cliptit-core --test helper_integration -- --ignored`:
+  1 real-helper test passed
+- `cargo test --locked --workspace --no-default-features`: 87 passed,
+  0 failed, 1 ignored
+- `cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings`
+- `cargo build --locked --workspace --no-default-features`
+- `python3 scripts/smoke_api.py`: passed against the headless build
 
-The two ignored Rust tests are the real-helper integration test and the four-hour timeline benchmark. Both were also run explicitly during implementation. The benchmark ran in debug and release profiles; its data and limits are in [performance.md](performance.md).
+The three normally ignored Rust tests are the real-helper integration test and
+the warm-frame and cold-pan/zoom four-hour timeline benchmarks. The real-helper
+test ran explicitly in this integration. The benchmark results came from the
+reviewed performance branch; this integration did not rerun them. Their data and
+limits are in [performance.md](performance.md).
 
-The smoke test starts the compiled headless server with isolated settings. It verifies API opt-in, one discovery record, bearer authentication, Host and Origin checks, shared seek and search, real probe and waveform jobs, source-relative audio timing, project save/load, permanent settings, and clean shutdown. Its local four-second video has a delayed audio start, so the timing check does not rely on audio starting at zero.
+The smoke test starts the compiled headless server with isolated settings. It
+verifies API opt-in, discovery, bearer authentication, Host and Origin checks,
+shared seek and search, real probe and waveform jobs, source-relative audio
+timing, local MKV proxy conversion, project save/load, successful batch save,
+failed batch destination preservation, permanent settings, and clean shutdown.
+Its local four-second video has a delayed audio start. The batch test derives
+its expected waveform count from the saved proxy's source duration.
 
-The no-default-features build was also checked. Its dependency tree excludes Rune, winit, and wgpu, so headless use does not need the GUI stack.
+The headless dependency tree excludes Rune, winit, and wgpu. Local test logs
+and the preserved native binary are under `artifacts/integration-validation/`
+in the integration checkout. The optional ripwire structural audit reports
+complexity and size growth across the integrated features; it is advisory and
+is not recorded as a passing quality gate.
 
 ## Native UI
 
-Final captures use Rune's own `--snap` renderer. The synthetic workspace was inspected at 1480 x 940 and 1120 x 760. A separate H.264/AAC test recording was loaded into the native player and its decoded test pattern was inspected. This confirms local source loading and video rendering; it is not an audible playback or platform-codec test suite.
+Earlier native captures used Rune's own `--snap` renderer. The synthetic workspace was inspected at 1480 x 940 and 1120 x 760. A separate H.264/AAC test recording was loaded into the native player and its decoded test pattern was inspected. This confirms local source loading and video rendering; it is not an audible playback or platform-codec test suite.
 
 Runtime tests cover shared API and timeline seeks, exact word and message clicks, search filters, source-table geometry, long content, sparse rows, overlapping words, chat offsets, project replacement, follow visibility, wheel pause/resume, dialogs, keyboard input, and cache invalidation. The table retains source indices and original timing values.
 
 Codex GPT-6.1-sol xhigh and Gemini 4 Neon high performed independent reviews. Kimi K3.1 Pro implemented the visual design and aligned source table. Review findings and their corrections are recorded in [review-resolution.md](review-resolution.md). The focused follow re-check found no P1 or P2 issue in the corrected behavior.
 
-## Additional local model and setup checks
+## Real local model and setup checks
 
-After the initial gate above, the approved Parakeet v3 and Cohere 2 Nano GGUF
-files were downloaded at their pinned revisions. SHA-256 checks matched the
-catalog. The Hugging Face CLI also verified the downloaded Parakeet file
-against the pinned Hub revision. Existing Cohere 2 weights were used locally.
+The approved Parakeet v3 and Cohere 2 Nano GGUF files passed their pinned
+SHA-256 checks. The Hugging Face CLI also verified Parakeet against its pinned
+Hub revision. Existing Cohere 2 weights were used locally. No integration check
+required another model download or a recording upload.
 
-Real Parakeet v3, Cohere 2, and Cohere 2 Nano completed native Metal inference
-on one 13.6-second source with generated English speech. Each returned 28
-native timed words and the expected spoken text, with punctuation differences.
-Real TensorFlow YAMNet generated 28 bands from the same source. A clean Python
-3.12 install exposed the missing `pkg_resources` dependency, which the updated
-YAMNet extra now supplies through its setuptools constraint. [Setup details](setup.md).
+Separate real inference checks ran all three native Metal speech models through
+the authenticated API on a 600000 ms generated English speech fixture. Each
+returned 22 spans and 1963 native timed words. Imported spans and words matched
+the helper artifacts exactly. Each model's word text and integer millisecond
+times also matched its prior direct CLI run. These checks validate timestamp
+preservation and import; they do not measure recognition accuracy on VTuber speech.
+
+Real TensorFlow YAMNet returned 1255 bands on the same source, including an
+`Unknown` band. All times stayed inside the source clock. Confidence values
+passed their bounds and matched the helper artifact within f32 precision.
+The test checked stored labels and the UI color mapping in source code; it did
+not inspect rendered classifier pixels.
+
+All four API jobs showed live progress. Model loading stayed indeterminate.
+Measured progress did not change `project_revision`; a successful result changed
+it once. Cancelling actual Cohere inference after one chunk stopped both the
+native helper and its FFmpeg child within 0.821 seconds. The project stayed
+unchanged, and a later poll found no late import. The app then stopped cleanly
+in 0.005 seconds without tracked owned processes.
+
+Local evidence is in `artifacts/inference-api-validation/REPORT.md` and
+`summary.json` in the primary checkout. `real-inference.cliptit.json` preserves
+the saved project. The model measurements exclude total Metal, GPU, and
+memory-map use; they do not establish total memory consumption.
 
 The setup check works through the CLI, shared API command, and native Settings
 control. Its tests verify missing-dependency reports without loading models,
-preserved editor state, and inference download consent off by default.
+preserved editor state, bounded diagnostic reads, and inference download consent
+off by default. [Setup details](setup.md).
+
+## Provider checks
+
+Separate live tests downloaded a small YouTube recording and a small Twitch
+recording. Both returned H.264/AAC MP4 media and passed a complete FFmpeg decode.
+The YouTube source was 19064 ms; the Twitch source was 30789 ms. These checks
+establish access to those fixtures, not general replay availability.
+
+Baseline replay-chat adapters failed on available YouTube and Twitch fixtures.
+The production repair in replay-chat commit `d5a69c3` then passed six opt-in live
+cases for available, empty, and unavailable replays. YouTube uses yt-dlp replay
+pages; Twitch uses the metadata query hash maintained by yt-dlp. Exact source
+offsets, author IDs, text, and emoji survived normalization. A full Twitch replay
+returned 54575 messages. A separate bounded YouTube run reached about 60000
+messages with a zero-byte raw chat file. Actual cancellation during metadata
+extraction and replay download exited with code 130 in under two seconds.
+
+The integration gate also runs captured-provider fixtures with the installed
+libraries offline. Captured fixtures are labelled provider data. No fixture is
+model inference. Live checks establish behavior for the selected fixtures on
+2026-12-10; provider behavior and replay availability can change. The primary
+checkout records baseline commands and failures in
+`artifacts/provider-validation/REPORT.md`; PR #10 records the production repair
+and its live checks.
 
 ## Test limits
 
-Model unit tests use controlled backend responses. The separate short local
-runs above establish integration with real weights. Recognition quality on
-VTuber speech, long-source model memory use, and inference speed remain
+Model unit tests use controlled backend responses. The separate real runs above
+establish local model execution, long-source chunking, progress, exact word-time
+import, cancellation, and cleanup. Recognition quality on real streams, total
+model memory consumption, and a general inference speed comparison remain
 unverified.
 
-Live YouTube and Twitch downloads were not run. Acquisition adapters have tests with controlled provider responses, and proxy conversion has a real local media fixture. Provider access, replay availability, and current service behavior still need live checks.
+GitHub Actions could not start the native or headless jobs because the account
+had a billing or spending-capacity block. Local checks do not replace those
+required GitHub checks. The integration PR must stay unmerged until the actual
+GitHub native and headless checks pass. No CI code change bypasses this block.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 
-ELI5 TL;DR: The editor, local media jobs, and script controls passed their checks.
-The real speech models and audio classifier also ran on a short test source.
-Long recordings and live video sites still need separate tests.
+ELI5 TL;DR: The editor and its local tools have automated checks. The real
+models also processed a ten-minute test recording and kept every word time.
+Small live videos and repaired replay chat passed separate checks. The blocked
+GitHub checks must still pass before merge.

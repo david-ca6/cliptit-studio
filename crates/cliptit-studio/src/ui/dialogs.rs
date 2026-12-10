@@ -148,6 +148,8 @@ fn import(s: &State) -> El {
             .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local YAMNet SavedModel path").single_line()
                 .placeholder("Local SavedModel path, or enable download below",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
             .child(label("Runs Google YAMNet locally. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",12.0,MUTED));
+    } else if s.import_action == "Local media" {
+        content=content.child(label("Local video imports create an H.264/AAC playback proxy when needed. The original recording stays unchanged. Conversion runs as a cancellable background job.",12.0,MUTED));
     } else if matches!(s.import_action, "YouTube / Twitch VOD" | "Replay chat") {
         content=content.child(label("Downloads use optional yt-dlp or chat-downloader tools. Replay availability depends on the source. Downloads run as cancellable background jobs.",12.0,MUTED));
     }
@@ -221,10 +223,249 @@ fn run_action(s: &mut State) {
                 "allow_model_download":matches!(operation,"transcribe"|"classify") && s.allow_model_download}})
         }
     };
-    s.dispatch(command);
-    if s.error.is_none() {
+    if s.try_dispatch(command) {
         s.dialog = None;
-        s.notice = "Action accepted. Save the project to keep imported analysis.".into();
+        s.notice = if s.import_action == "Save project" {
+            "Project saved.".into()
+        } else {
+            "Action accepted. Unsaved analysis is kept for crash recovery until you save.".into()
+        };
+    } else if s.confirm.is_some() {
+        // The core asked for a decision about unsaved work.
+        s.dialog = None;
+    }
+}
+
+fn work_summary(unsaved: bool, active_jobs: u64) -> String {
+    match (unsaved, active_jobs) {
+        (true, 0) => "This project has unsaved changes.".into(),
+        (false, jobs) => format!("{jobs} analysis job(s) are still running and will be cancelled."),
+        (true, jobs) => format!(
+            "This project has unsaved changes, and {jobs} analysis job(s) are still running and will be cancelled."
+        ),
+    }
+}
+
+fn confirm_frame(title: &str, body: El, actions: El, s: &State, width: f32, height: f32) -> El {
+    el().key("confirm-overlay")
+        .absolute(0.0, 0.0)
+        .size(width, height)
+        .fill(c("#000000").alpha(0.7))
+        .center()
+        .child(
+            col()
+                .key("confirm-dialog")
+                .role("alertdialog")
+                .modal(false, |s: &mut State| s.confirm = None)
+                .label(title)
+                .w(560.0)
+                .padding(24.0)
+                .gap(16.0)
+                .radius(8.0)
+                .fill(c(PANEL))
+                .border(1.0, c(AMBER))
+                .child(label(title, 20.0, INK).font(TextStyle::new(20.0, 550.0)))
+                .child(body)
+                .child(if let Some(error) = &s.error {
+                    label(error, 11.0, "#f09b95")
+                } else {
+                    el()
+                })
+                .child(actions),
+        )
+}
+
+pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> El {
+    let path = s.snapshot.project_path.clone();
+    let save_hint = match &path {
+        Some(path) => format!("Save writes {path}."),
+        None => "This project has no file yet. Save as opens the save dialog.".into(),
+    };
+    let save_title = if path.is_some() { "Save" } else { "Save as..." };
+    match confirm {
+        Confirm::Replace {
+            unsaved,
+            active_jobs,
+            ..
+        } => {
+            let (unsaved, active_jobs) = (*unsaved, *active_jobs);
+            let body = col()
+                .gap(8.0)
+                .child(label(work_summary(unsaved, active_jobs), 13.0, INK))
+                .child(label(
+                    "Continuing replaces the open project. Discarded work is not kept for recovery.",
+                    12.0,
+                    MUTED,
+                ))
+                .child(label(save_hint, 11.0, MUTED));
+            let mut actions = row().w_full().gap(8.0).justify_end();
+            if unsaved {
+                actions = actions.child(button("confirm-save", save_title, true, |s| {
+                    let Some(Confirm::Replace { command, .. }) = s.confirm.take() else {
+                        return;
+                    };
+                    if s.snapshot.project_path.is_none() {
+                        s.open_save_dialog();
+                        s.notice = "Save the project, then repeat the action.".into();
+                    } else if s.save_current() {
+                        s.dispatch(command);
+                    }
+                }));
+            }
+            let actions = actions
+                .child(button(
+                    "confirm-discard",
+                    "Discard and continue",
+                    false,
+                    |s| {
+                        if let Some(Confirm::Replace { command, .. }) = s.confirm.take() {
+                            s.dispatch(with_discard(command));
+                        }
+                    },
+                ))
+                .child(button("confirm-cancel", "Cancel", false, |s| {
+                    s.confirm = None
+                }));
+            confirm_frame("Replace the open project?", body, actions, s, width, height)
+        }
+        Confirm::Quit {
+            unsaved,
+            active_jobs,
+        } => {
+            let (unsaved, active_jobs) = (*unsaved, *active_jobs);
+            let body = col()
+                .gap(8.0)
+                .child(label(work_summary(unsaved, active_jobs), 13.0, INK))
+                .child(label(save_hint, 11.0, MUTED));
+            let mut actions = row().w_full().gap(8.0).justify_end();
+            if unsaved {
+                actions = actions.child(button_tx(
+                    "confirm-save",
+                    if path.is_some() {
+                        "Save and quit"
+                    } else {
+                        "Save as..."
+                    },
+                    true,
+                    |s, tx| {
+                        if s.snapshot.project_path.is_none() {
+                            s.open_save_dialog();
+                            s.notice = "Save the project, then quit again.".into();
+                        } else if s.save_current() {
+                            s.confirm = None;
+                            tx.quit();
+                        }
+                    },
+                ));
+            }
+            let actions = actions
+                .child(button_tx(
+                    "confirm-discard",
+                    if unsaved {
+                        "Quit without saving"
+                    } else {
+                        "Cancel jobs and quit"
+                    },
+                    false,
+                    |s, tx| {
+                        s.confirm = None;
+                        s.discard_on_quit = true;
+                        tx.quit();
+                    },
+                ))
+                .child(button("confirm-cancel", "Cancel", false, |s| {
+                    s.confirm = None
+                }));
+            confirm_frame("Quit CliptIt Studio?", body, actions, s, width, height)
+        }
+        Confirm::Recover(entries) => {
+            let mut list = col().w_full().gap(8.0);
+            for (index, entry) in entries.iter().take(4).enumerate() {
+                let session = entry.session_id.clone();
+                let discard = entry.session_id.clone();
+                let detail = match &entry.error {
+                    Some(error) => format!("Unreadable snapshot: {error}"),
+                    None => format!(
+                        "{} analysis result(s). {}",
+                        entry.artifacts.len(),
+                        entry
+                            .project_path
+                            .as_deref()
+                            .map(|path| format!("From {path}"))
+                            .unwrap_or_else(|| "Never saved".into())
+                    ),
+                };
+                let mut item = row()
+                    .key(format!("recovery-entry-{index}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(
+                                label(
+                                    if entry.title.is_empty() {
+                                        "Unknown project"
+                                    } else {
+                                        &entry.title
+                                    },
+                                    13.0,
+                                    INK,
+                                )
+                                .truncate(),
+                            )
+                            .child(label(detail, 11.0, MUTED).truncate()),
+                    );
+                if entry.error.is_none() {
+                    item = item.child(button(
+                        format!("recover-{index}"),
+                        "Recover",
+                        true,
+                        move |s| {
+                            let command = json!({"command":"recover_project","session_id":session});
+                            if s.try_dispatch(command) {
+                                s.confirm = None;
+                                s.notice = "Recovered project. Save it to keep the result.".into();
+                            }
+                        },
+                    ));
+                }
+                list = list.child(item.child(button(
+                    format!("discard-recovery-{index}"),
+                    "Discard",
+                    false,
+                    move |s| {
+                        let command = json!({"command":"discard_recovery","session_id":discard});
+                        if s.try_dispatch(command)
+                            && let Some(Confirm::Recover(entries)) = &mut s.confirm
+                        {
+                            entries.retain(|entry| entry.session_id != discard);
+                            if entries.is_empty() {
+                                s.confirm = None;
+                            }
+                        }
+                    },
+                )));
+            }
+            let body = col()
+                .gap(10.0)
+                .child(label(
+                    "CliptIt Studio stopped before this work was saved. Recovered projects open unsaved. Saved project files were not changed.",
+                    12.0,
+                    MUTED,
+                ))
+                .child(list);
+            let actions =
+                row()
+                    .w_full()
+                    .justify_end()
+                    .child(button("recover-later", "Later", false, |s| {
+                        s.confirm = None
+                    }));
+            confirm_frame("Recover unsaved work?", body, actions, s, width, height)
+        }
     }
 }
 

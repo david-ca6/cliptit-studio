@@ -84,7 +84,7 @@ def main():
                 assert command("get_status")["transport"]["position_ms"] == 123456
                 hits = command("search", query="duck", source="all")
                 assert hits["total"] > 0
-                job("probe_media", input_path=str(source))
+                job("probe_media", input_path=str(source), discard_unsaved=True)
                 job("waveform", bucket_ms=100)
                 state = command("get_state")
                 assert state["project"]["duration_ms"] == 4000
@@ -96,6 +96,19 @@ def main():
                 command("new_project")
                 command("load_project", path=str(project_path))
                 assert len(command("get_state")["project"]["waveform"]) == 40
+                local_mkv = root / "OBS recording.mkv"
+                subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source),
+                                "-c", "copy", str(local_mkv)], check=True, timeout=20)
+                original_bytes = local_mkv.read_bytes()
+                job("probe_media", input_path=str(local_mkv))
+                playable = Path(command("get_state")["project"]["media_path"])
+                assert playable.suffix == ".mp4" and playable.is_file() and playable != local_mkv
+                assert local_mkv.read_bytes() == original_bytes
+                job("waveform", bucket_ms=100)
+                command("save_project", path=str(project_path))
+                command("new_project")
+                command("load_project", path=str(project_path))
+                assert Path(command("get_state")["project"]["media_path"]) == playable
                 permanent = command("get_status")["settings"]
                 permanent["scripting_api_enabled"] = True
                 command("update_settings", settings=permanent)
@@ -110,7 +123,30 @@ def main():
                 if process.stdout:
                     process.stdout.close()
             assert process.returncode == 0, stderr.read_text()
-    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, source timing, project round-trip, settings, shutdown")
+        batch_input = root / "batch input.cliptit.json"
+        saved = json.loads(project_path.read_text())
+        saved["waveform"] = []
+        saved["waveform_levels"] = []
+        batch_input.write_text(json.dumps(saved))
+        batch_output = root / "batch output.cliptit.json"
+        batch_args = [str(binary), "--project", str(batch_input), "--settings", str(root / "batch-settings.json"),
+                      "--command", json.dumps({"command": "start_job", "request": {"operation": "waveform", "bucket_ms": 100}}),
+                      "--wait", "--save", str(batch_output)]
+        batch_env = {**os.environ, "CLIPTIT_JOB_DIR": str(root / "batch-jobs")}
+        batch = subprocess.run(batch_args, capture_output=True, text=True, timeout=20, env=batch_env)
+        assert batch.returncode == 0, batch.stderr
+        assert len(batch.stdout.splitlines()) == 1
+        batch_result = json.loads(batch.stdout)
+        assert batch_result["result"]["status"] == "succeeded"
+        assert Path(batch_result["saved_project"]) == batch_output
+        assert len(json.loads(batch_output.read_text())["waveform"]) == (saved["duration_ms"] + 99) // 100
+        assert json.loads(batch_input.read_text())["waveform"] == []
+        failed_output = root / "failed-result.cliptit.json"
+        batch_args[-1] = str(failed_output)
+        failed = subprocess.run(batch_args, capture_output=True, text=True, timeout=20,
+                                env={**batch_env, "CLIPTIT_HELPER": str(root / "missing-helper.py")})
+        assert failed.returncode != 0 and not failed_output.exists() and failed.stdout == ""
+    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, local MKV proxy, source timing, project round-trip, batch save/failure, settings, shutdown")
 
 
 if __name__ == "__main__":

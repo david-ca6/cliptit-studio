@@ -16,6 +16,7 @@ pub enum CliAction {
 /// Validated arguments for running native local ASR transcription.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscribeCliArgs {
+    pub source_duration_ms: Option<u64>,
     pub input: PathBuf,
     pub model: PathBuf,
     pub family: ModelFamily,
@@ -49,6 +50,7 @@ where
     let mut chunk_ms = MAX_CHUNK_MS;
     let mut ffmpeg = "ffmpeg".to_owned();
     let mut model_revision: Option<String> = None;
+    let mut source_duration_ms = None;
 
     let mut idx = 0_usize;
     while idx < raw.len() {
@@ -123,6 +125,21 @@ where
             }
             "--ffmpeg" => ffmpeg = next_value("--ffmpeg")?,
             "--model-revision" => model_revision = Some(next_value("--model-revision")?),
+            "--source-duration-ms" => {
+                let value = next_value("--source-duration-ms")?;
+                let duration: u64 = value.parse().map_err(|_| {
+                    AsrError::InvalidArgument(
+                        "--source-duration-ms must be a positive integer".into(),
+                    )
+                })?;
+                if duration == 0 || duration > i64::MAX as u64 / 16 {
+                    return Err(AsrError::InvalidArgument(
+                        "--source-duration-ms must be positive and fit the 16 kHz sample clock"
+                            .into(),
+                    ));
+                }
+                source_duration_ms = Some(duration);
+            }
             other => {
                 return Err(AsrError::InvalidArgument(format!(
                     "unknown argument '{other}' (run with --help for usage)"
@@ -159,6 +176,7 @@ where
     }
 
     Ok(CliAction::Transcribe(TranscribeCliArgs {
+        source_duration_ms,
         input,
         model,
         family,
@@ -194,6 +212,7 @@ OPTIONS:
       --language <ISO|auto>   Optional ISO language hint (default: auto)
       --device <auto|gpu|cpu> Compute backend preference (default: auto)
       --chunk-ms <MS>         Max chunk duration in ms, {min_ms}..={max_ms} (default: {max_ms})
+      --source-duration-ms <MS> Pad or trim decoded audio to the editor source clock
       --ffmpeg <PATH>         Path to ffmpeg executable (default: ffmpeg)
       --model-revision <REV>  Optional model revision string recorded in provenance
       --list-models           Print supported families, pinned HEX GGUF references, and licenses
@@ -274,12 +293,15 @@ mod tests {
             "/opt/homebrew/bin/ffmpeg",
             "--model-revision",
             "e964315c",
+            "--source-duration-ms",
+            "6023",
         ])
         .unwrap();
 
         assert_eq!(
             action,
             CliAction::Transcribe(TranscribeCliArgs {
+                source_duration_ms: Some(6023),
                 input: PathBuf::from("/tmp/vod.mp4"),
                 model: PathBuf::from("/models/cohere-transcribe-2.0-nano-Q8_0.gguf"),
                 family: ModelFamily::CohereTranscribe2Nano,

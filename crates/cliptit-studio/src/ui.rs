@@ -4,10 +4,10 @@ mod sources;
 mod timeline;
 mod workspace;
 
-use cliptit_core::{ApiServer, Engine, Snapshot, format_time};
+use cliptit_core::{ApiServer, CoreError, Engine, ErrorCode, RecoveryEntry, Snapshot, format_time};
 use rune::{
-    AppSpec, Color, Cx, El, Key, KeyEvent, Player, PlayerState, TextEdit, TextStyle, Tx, Waker,
-    col, el, row, text,
+    AppSpec, CloseResponse, Color, Cx, El, Key, KeyEvent, Player, PlayerState, QuitReason,
+    QuitResponse, TextEdit, TextStyle, Tx, Waker, col, el, row, text,
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, path::PathBuf, time::Duration};
@@ -56,6 +56,28 @@ fn button(
         .on_press(action)
         .child(label(title, 11.0, if active { CYAN } else { INK }))
 }
+/// A button whose action can also issue window requests, such as quitting.
+fn button_tx(
+    key: impl Into<String>,
+    title: &str,
+    active: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .fill(c(if active { "#24413f" } else { SURFACE }))
+        .border(1.0, c(if active { "#3f706c" } else { LINE }))
+        .hover(c(INK).alpha(0.06))
+        .press_scale(0.97)
+        .on_press(action)
+        .child(label(title, 11.0, if active { CYAN } else { INK }))
+}
 fn divider() -> El {
     el().w_full().h(1.0).fill(c(LINE))
 }
@@ -85,6 +107,44 @@ enum Dialog {
     Setup,
 }
 
+/// A decision the user must make before the core runs a destructive action.
+enum Confirm {
+    /// The core refused to replace unsaved work. Retry the command on approval.
+    Replace {
+        command: Value,
+        unsaved: bool,
+        active_jobs: u64,
+    },
+    Quit {
+        unsaved: bool,
+        active_jobs: u64,
+    },
+    Recover(Vec<RecoveryEntry>),
+}
+
+fn unsaved_work(error: &CoreError) -> Option<(bool, u64)> {
+    let details = error.details.as_ref()?;
+    (error.code == ErrorCode::Conflict && details["reason"] == "unsaved_work").then(|| {
+        (
+            details["unsaved_changes"].as_bool().unwrap_or(false),
+            details["active_jobs"].as_u64().unwrap_or(0),
+        )
+    })
+}
+
+/// Add the explicit discard policy to a refused project replacement.
+fn with_discard(mut command: Value) -> Value {
+    let target = if command["command"] == "start_job" {
+        &mut command["request"]
+    } else {
+        &mut command
+    };
+    if let Some(object) = target.as_object_mut() {
+        object.insert("discard_unsaved".into(), Value::Bool(true));
+    }
+    command
+}
+
 struct State {
     engine: Engine,
     snapshot: Snapshot,
@@ -99,8 +159,10 @@ struct State {
     search: TextEdit,
     results: Vec<Value>,
     searched: String,
+    search_page: sources::SearchPager,
     source_filter: &'static str,
     source_table: source_table::SourceTable,
+    timeline_index: timeline::TimelineIndex,
     dialog: Option<Dialog>,
     input: TextEdit,
     model_path: TextEdit,
@@ -113,12 +175,27 @@ struct State {
     last_follow_key: String,
     last_project: String,
     marker_in: Option<u64>,
+    confirm: Option<Confirm>,
+    /// The user chose to quit without saving. Do not keep recovery data.
+    discard_on_quit: bool,
 }
 
 impl State {
     fn from_boot(boot: Boot) -> Self {
         let snapshot = boot.engine.snapshot();
         let source_table = source_table::SourceTable::new(&snapshot);
+        let timeline_index = timeline::TimelineIndex::new(&snapshot);
+        let mut error = boot.startup_error;
+        let recoverable = match boot.engine.recovery_entries() {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|entry| !entry.owner_active)
+                .collect(),
+            Err(failure) => {
+                error = Some(format!("Recovery snapshots cannot be listed: {failure}"));
+                Vec::new()
+            }
+        };
         Self {
             saved_settings: snapshot.settings.clone(),
             last_project: snapshot.project.id.clone(),
@@ -134,8 +211,10 @@ impl State {
             search: TextEdit::new(""),
             results: Vec::new(),
             searched: String::new(),
+            search_page: sources::SearchPager::default(),
             source_filter: "all",
             source_table,
+            timeline_index,
             dialog: None,
             input: TextEdit::new(""),
             model_path: TextEdit::new(""),
@@ -143,20 +222,69 @@ impl State {
             setup_report: None,
             import_action: "Local media",
             asr_model: "cohere-transcribe-2.0-nano",
-            error: boot.startup_error,
+            error,
             notice: "SOURCE WORKSPACE / All times are source-relative".into(),
             last_follow_key: String::new(),
             marker_in: None,
+            confirm: (!recoverable.is_empty()).then_some(Confirm::Recover(recoverable)),
+            discard_on_quit: false,
         }
     }
     fn dispatch(&mut self, command: Value) {
-        match self.engine.execute_json(command) {
+        self.try_dispatch(command);
+    }
+    /// Run a core command and report success. A refused project replacement
+    /// opens a confirmation instead of an error.
+    fn try_dispatch(&mut self, command: Value) -> bool {
+        match self.engine.execute_json(command.clone()) {
             Ok(_) => {
                 self.refresh();
                 self.error = None;
+                true
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                if let Some((unsaved, active_jobs)) = unsaved_work(&error) {
+                    self.confirm = Some(Confirm::Replace {
+                        command,
+                        unsaved,
+                        active_jobs,
+                    });
+                    self.error = None;
+                } else {
+                    self.error = Some(error.to_string());
+                }
+                false
+            }
         }
+    }
+    /// Work that quitting would lose, read from the core instead of a stale frame.
+    fn unsaved_work(&self) -> Option<(bool, u64)> {
+        let status = self.engine.status();
+        let active_jobs = status
+            .jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.status,
+                    cliptit_core::JobStatus::Queued | cliptit_core::JobStatus::Running
+                )
+            })
+            .count() as u64;
+        (status.dirty || active_jobs > 0).then_some((status.dirty, active_jobs))
+    }
+    /// Save to the current project path. Return false and explain when it fails.
+    fn save_current(&mut self) -> bool {
+        if self.snapshot.project_path.is_none() {
+            self.open_save_dialog();
+            return false;
+        }
+        self.try_dispatch(json!({"command":"save_project"}))
+    }
+    fn open_save_dialog(&mut self) {
+        self.confirm = None;
+        self.import_action = "Save project";
+        self.input = TextEdit::new(self.snapshot.project_path.as_deref().unwrap_or(""));
+        self.dialog = Some(Dialog::Import);
     }
     fn check_setup(&mut self) {
         self.setup_report = None;
@@ -181,10 +309,13 @@ impl State {
             self.snapshot.jobs = status.jobs;
             self.snapshot.revision = status.revision;
             self.snapshot.project_path = status.project_path;
+            self.snapshot.dirty = status.dirty;
+            self.snapshot.recovery = status.recovery;
         }
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
         }
+        self.timeline_index.sync(&self.snapshot);
     }
     fn seek(&mut self, position_ms: u64) {
         self.dispatch(json!({"command":"seek", "position_ms":position_ms.min(self.snapshot.project.duration_ms)}));
@@ -327,25 +458,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    let query_key = format!(
-        "{}:{}:{}:{}",
-        s.source_filter,
-        s.search.text,
-        s.snapshot.project_revision,
-        s.snapshot.settings.chat_delay_ms
-    );
-    if s.searched != query_key {
-        s.searched = query_key;
-        if s.search.text.trim().is_empty() {
-            s.results.clear();
-        } else {
-            match s.engine.execute_json(json!({"command":"search", "query":s.search.text, "source":s.source_filter, "limit":200,"offset":0})) {
-                Ok(result) => { s.results = result.get("hits").and_then(Value::as_array).cloned().unwrap_or_default(); }
-                Err(error) => s.error = Some(error.to_string()),
-            }
-        }
-        changed = true;
-    }
+    changed |= sources::sync_search(s, tx);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
             s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
@@ -396,6 +509,14 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.confirm.is_some() {
+        // The confirmation owns the keyboard. Escape is the same as Cancel.
+        if matches!(event.key, Key::Escape) {
+            s.confirm = None;
+            return true;
+        }
+        return false;
+    }
     if event.is_command('f') {
         tx.focus("source-search", true);
         return true;
@@ -405,9 +526,7 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('s') {
-        s.import_action = "Save project";
-        s.input = TextEdit::new(s.snapshot.project_path.as_deref().unwrap_or(""));
-        s.dialog = Some(Dialog::Import);
+        s.open_save_dialog();
         return true;
     }
     if s.dialog.is_some() {
@@ -487,9 +606,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
                 .child(
                     label(
-                        s.error.as_ref().unwrap_or(&s.notice),
+                        s.error
+                            .as_ref()
+                            .or(s.snapshot.recovery.error.as_ref())
+                            .unwrap_or(&s.notice),
                         10.0,
-                        if s.error.is_some() { "#f09b95" } else { MUTED },
+                        if s.error.is_some() || s.snapshot.recovery.error.is_some() {
+                            "#f09b95"
+                        } else {
+                            MUTED
+                        },
                     )
                     .truncate()
                     .grow(1.0),
@@ -503,7 +629,59 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = s.dialog {
         root = root.child(dialogs::view(s, dialog, width, height));
     }
+    if let Some(confirm) = &s.confirm {
+        root = root.child(dialogs::confirm(s, confirm, width, height));
+    }
     root
+}
+
+/// Native close button, Alt+F4, and Cmd+W. Rune keeps the window open on Defer.
+fn on_close_request(s: &mut State, _: &mut Tx) -> CloseResponse {
+    match s.unsaved_work() {
+        Some((unsaved, active_jobs)) => {
+            s.dialog = None;
+            s.confirm = Some(Confirm::Quit {
+                unsaved,
+                active_jobs,
+            });
+            CloseResponse::Defer
+        }
+        None => CloseResponse::Close,
+    }
+}
+
+/// macOS Cmd+Q, Dock Quit, logout, restart, and shutdown.
+fn on_quit_request(s: &mut State, reason: QuitReason, _: &mut Tx) -> QuitResponse {
+    if reason == QuitReason::SessionEnd {
+        // Do not block a system shutdown. Keep unsaved work as recovery data.
+        if let Err(error) = s.engine.flush_recovery() {
+            eprintln!("{error}");
+        }
+        return QuitResponse::Quit;
+    }
+    match s.unsaved_work() {
+        Some((unsaved, active_jobs)) => {
+            s.dialog = None;
+            s.confirm = Some(Confirm::Quit {
+                unsaved,
+                active_jobs,
+            });
+            QuitResponse::Defer
+        }
+        None => QuitResponse::Quit,
+    }
+}
+
+/// Runs for every quit path, including ones that bypass the request hooks.
+fn on_quit(s: &mut State, _: &mut Tx) {
+    let result = if s.discard_on_quit {
+        s.engine.discard_session_recovery()
+    } else {
+        s.engine.flush_recovery()
+    };
+    if let Err(error) = result {
+        eprintln!("{error}");
+    }
 }
 
 pub fn run(
@@ -520,7 +698,7 @@ pub fn run(
             startup_error,
         })
     });
-    rune::run(AppSpec {
+    rune::App::new(AppSpec {
         min_size: Some((1120.0, 760.0)),
         fonts: &[FONT],
         families: ("IBM Plex Sans", "Menlo"),
@@ -528,18 +706,25 @@ pub fn run(
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::new("CliptIt Studio", (1480.0, 940.0), init, view)
-    });
+    })
+    .on_close_request(on_close_request)
+    .on_quit_request_with_reason(on_quit_request)
+    .on_quit(on_quit)
+    .run();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cliptit_core::{ChatMessage, Project, TranscriptSpan, Word};
+    use cliptit_core::{ChatMessage, Project, SearchSource, TranscriptSpan, Word};
     use rune::{Env, Mods, Runtime};
 
     fn runtime(width: f32, height: f32) -> Runtime<State> {
+        runtime_with(Engine::demo(), width, height)
+    }
+    fn runtime_with(engine: Engine, width: f32, height: f32) -> Runtime<State> {
         let state = State::from_boot(Boot {
-            engine: Engine::demo(),
+            engine,
             server: None,
             settings_path: std::env::temp_dir()
                 .join(format!("cliptit-ui-test-{}.json", std::process::id())),
@@ -902,8 +1087,9 @@ mod tests {
             .dispatch(json!({"command":"set_chat_delay","delay_ms":0}));
         let mut replacement = test_project("replacement", 5_000);
         replacement.chat = vec![chat("new-chat", 1_000, "Replacement")];
-        rt.state
-            .dispatch(json!({"command":"import_project","project":replacement}));
+        rt.state.dispatch(
+            json!({"command":"import_project","project":replacement,"discard_unsaved":true}),
+        );
         settle(&mut rt);
         assert_eq!(rt.state.source_table.rows.len(), 1);
         assert_eq!(rt.state.source_table.rows[0].bucket_ms, 1_000);
@@ -979,6 +1165,188 @@ mod tests {
         assert_eq!(rt.state.results.len(), all);
     }
 
+    fn paged_project(id: &str, chats: u64, spans: u64) -> Project {
+        let mut project = test_project(id, 3_600_000);
+        project.chat = (0..chats)
+            .map(|index| {
+                chat(
+                    &format!("c{index:04}"),
+                    1_000 + index * 1_000,
+                    &format!("needle chat {index}"),
+                )
+            })
+            .collect();
+        project.transcript = (0..spans)
+            .map(|index| {
+                let start_ms = 1_500 + index * 1_000;
+                TranscriptSpan {
+                    id: format!("t{index:04}"),
+                    start_ms,
+                    end_ms: start_ms + 900,
+                    text: "plain needle".into(),
+                    words: vec![
+                        Word {
+                            text: "plain".into(),
+                            start_ms,
+                            end_ms: start_ms + 200,
+                        },
+                        Word {
+                            text: "needle".into(),
+                            start_ms: start_ms + 333,
+                            end_ms: start_ms + 600,
+                        },
+                    ],
+                }
+            })
+            .collect();
+        project
+    }
+    fn element_disabled(runtime: &Runtime<State>, key: &str) -> bool {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.disabled)
+            .unwrap_or_else(|| panic!("Missing element {key}"))
+    }
+    fn result_ids(runtime: &Runtime<State>) -> Vec<String> {
+        runtime
+            .state
+            .results
+            .iter()
+            .map(|hit| hit["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn core_page_ids(runtime: &Runtime<State>, source: SearchSource, offset: usize) -> Vec<String> {
+        let page = runtime
+            .state
+            .engine
+            .search("needle", source, sources::SEARCH_PAGE, offset)
+            .unwrap();
+        page.hits.into_iter().map(|hit| hit.id).collect()
+    }
+
+    #[test]
+    fn search_pages_reach_last_chat_and_transcript_matches_and_seek_exactly() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 260, 250)}),
+        );
+        settle(&mut rt);
+        rt.state.search = TextEdit::new("needle");
+        rt.frame(0.016);
+        assert_eq!(rt.state.search_page.total, 510);
+        assert_eq!(rt.state.results.len(), 200);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 1 of 3");
+        assert!(element_disabled(&rt, "search-prev"));
+        assert!(!element_disabled(&rt, "search-next"));
+
+        let list = rect(&rt, "search-results");
+        let (x, y) = (list[0] + list[2] * 0.5, list[1] + list[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -600.0).at(x, y));
+        settle(&mut rt);
+        assert!(rt.scroll_offset_f64("search-results").unwrap().1 > 0.0);
+        click(&mut rt, "search-next");
+        settle(&mut rt);
+        assert_eq!(rt.scroll_offset_f64("search-results").unwrap().1, 0.0);
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 200));
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+        assert_eq!(rt.state.results.len(), 110);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 3 of 3");
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 400));
+        let ids = result_ids(&rt);
+        assert!(ids.iter().any(|id| id == "c0259"));
+        assert!(ids.iter().any(|id| id == "t0249"));
+        assert!(element_disabled(&rt, "search-next"));
+        assert!(!element_disabled(&rt, "search-prev"));
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+
+        // Hit 401 is span t0200. Its seek uses the matching word, not the span start.
+        assert_eq!(rt.state.results[1]["id"], "t0200");
+        click(&mut rt, "result-1");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_833);
+        click(&mut rt, "result-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_000);
+
+        click(&mut rt, "search-prev");
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 2 of 3");
+    }
+
+    #[test]
+    fn search_page_resets_for_new_scope_and_clamps_after_project_changes() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 260, 250)}),
+        );
+        settle(&mut rt);
+        rt.state.search = TextEdit::new("needle");
+        rt.frame(0.016);
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+
+        click(&mut rt, "filter-chat");
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(rt.state.search_page.total, 260);
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.results.len(), 60);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::Chat, 200));
+        assert!(rt.state.results.iter().all(|hit| hit["source"] == "chat"));
+
+        rt.state.search = TextEdit::new("needle chat");
+        rt.frame(0.016);
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(rt.state.search_page.total, 260);
+
+        rt.state.search = TextEdit::new("needle");
+        click(&mut rt, "filter-all");
+        assert_eq!(rt.state.search_page.total, 510);
+        click(&mut rt, "search-next");
+        click(&mut rt, "search-next");
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+
+        // A chat offset keeps the page and fetches the moved chat times again.
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":250}));
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.shown_offset, 400);
+        assert_eq!(rt.state.results[0]["id"], "c0200");
+        assert_eq!(rt.state.results[0]["time_ms"], 201_250);
+        click(&mut rt, "result-0");
+        assert_eq!(rt.state.snapshot.transport.position_ms, 201_250);
+        rt.state
+            .dispatch(json!({"command":"set_chat_delay","delay_ms":0}));
+        settle(&mut rt);
+
+        // Fewer hits in the same project clamp the page to the new last page.
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("paged", 150, 150),"discard_unsaved":true}),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.total, 300);
+        assert_eq!(rt.state.search_page.shown_offset, 200);
+        assert_eq!(rt.state.results.len(), 100);
+        assert_eq!(element_text(&rt, "search-page-status"), "Page 2 of 2");
+
+        // A different project starts again at the first page.
+        rt.state.dispatch(
+            json!({"command":"import_project","project":paged_project("other", 260, 250),"discard_unsaved":true}),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.search_page.total, 510);
+        assert_eq!(rt.state.search_page.shown_offset, 0);
+        assert_eq!(result_ids(&rt), core_page_ids(&rt, SearchSource::All, 0));
+
+        rt.state.search = TextEdit::new("");
+        rt.frame(0.016);
+        assert!(rt.state.results.is_empty());
+        assert!(rt.find("search-pager").is_none());
+    }
+
     #[test]
     fn save_shortcut_prefills_project_path_instead_of_stale_import_url() {
         let mut rt = runtime(1120.0, 760.0);
@@ -1037,7 +1405,7 @@ mod tests {
         assert!(rt.state.snapshot.transport.external_clock);
 
         rt.state
-            .dispatch(json!({"command":"import_project","project":project}));
+            .dispatch(json!({"command":"import_project","project":project,"discard_unsaved":true}));
         assert!(!rt.state.snapshot.transport.external_clock);
         rt.frame(0.016);
         assert!(rt.state.player.is_some());
@@ -1058,5 +1426,186 @@ mod tests {
                 end_ms: 60_000
             })
         );
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cliptit-ui-{name}-{}-{}",
+                std::process::id(),
+                cliptit_core::RECOVERY_FORMAT_VERSION
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn recovering_demo(dir: &TempDir) -> Engine {
+        let engine = Engine::demo();
+        engine.enable_recovery(dir.0.join("recovery")).unwrap();
+        engine
+    }
+    fn add_marker(rt: &mut Runtime<State>) {
+        rt.update(|s, _| {
+            s.dispatch(
+                json!({"command":"add_marker","start_ms":1_000,"end_ms":2_000,"label":"Unsaved"}),
+            )
+        });
+        rt.frame(0.016);
+    }
+    fn close_request(rt: &mut Runtime<State>) -> CloseResponse {
+        let mut response = None;
+        rt.update(|s, tx| response = Some(on_close_request(s, tx)));
+        rt.frame(0.016);
+        response.unwrap()
+    }
+
+    #[test]
+    fn window_close_defers_only_for_unsaved_work_and_cancel_keeps_it() {
+        let mut rt = runtime(1480.0, 940.0);
+        assert_eq!(close_request(&mut rt), CloseResponse::Close);
+        assert!(rt.find("unsaved-badge").is_none());
+
+        add_marker(&mut rt);
+        assert!(rt.find("unsaved-badge").is_some());
+        assert_eq!(close_request(&mut rt), CloseResponse::Defer);
+        assert!(matches!(
+            rt.state.confirm,
+            Some(Confirm::Quit {
+                unsaved: true,
+                active_jobs: 0
+            })
+        ));
+        assert!(rt.find("confirm-dialog").is_some());
+        // Editor shortcuts stay blocked while the decision is open.
+        let markers = rt.state.engine.snapshot().project.markers.len();
+        rt.key(KeyEvent {
+            key: Key::Text("m".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.engine.snapshot().project.markers.len(), markers);
+        assert!(rt.state.confirm.is_some());
+        click(&mut rt, "confirm-cancel");
+        assert!(rt.state.confirm.is_none());
+        assert!(rt.state.engine.status().dirty);
+        assert!(!rt.state.discard_on_quit);
+    }
+
+    #[test]
+    fn quit_without_saving_discards_recovery_and_save_and_quit_writes_the_file() {
+        let dir = TempDir::new("quit");
+        let mut rt = runtime_with(recovering_demo(&dir), 1480.0, 940.0);
+        add_marker(&mut rt);
+        rt.state.engine.flush_recovery().unwrap();
+        let snapshot = std::path::PathBuf::from(rt.state.engine.recovery_status().path.unwrap());
+        assert!(snapshot.is_file());
+        assert_eq!(close_request(&mut rt), CloseResponse::Defer);
+        click(&mut rt, "confirm-discard");
+        assert!(rt.state.discard_on_quit && rt.state.confirm.is_none());
+        rt.update(on_quit);
+        assert!(!snapshot.exists());
+
+        let mut rt = runtime(1480.0, 940.0);
+        let path = dir.0.join("saved.cliptit.json");
+        rt.state
+            .dispatch(json!({"command":"save_project","path":path}));
+        add_marker(&mut rt);
+        assert_eq!(close_request(&mut rt), CloseResponse::Defer);
+        click(&mut rt, "confirm-save");
+        assert!(rt.state.confirm.is_none());
+        assert!(!rt.state.engine.status().dirty);
+        assert_eq!(
+            Project::load(&path).unwrap().markers.len(),
+            rt.state.snapshot.project.markers.len()
+        );
+    }
+
+    #[test]
+    fn quit_request_without_a_project_path_opens_save_as() {
+        let mut rt = runtime(1480.0, 940.0);
+        add_marker(&mut rt);
+        let mut response = None;
+        rt.update(|s, tx| response = Some(on_quit_request(s, QuitReason::User, tx)));
+        rt.frame(0.016);
+        assert_eq!(response, Some(QuitResponse::Defer));
+        click(&mut rt, "confirm-save");
+        assert!(rt.state.dialog == Some(Dialog::Import));
+        assert_eq!(rt.state.import_action, "Save project");
+        assert!(rt.state.engine.status().dirty);
+        // A system shutdown is not blocked. The work stays in recovery instead.
+        let mut response = None;
+        rt.update(|s, tx| response = Some(on_quit_request(s, QuitReason::SessionEnd, tx)));
+        assert_eq!(response, Some(QuitResponse::Quit));
+    }
+
+    #[test]
+    fn replacing_unsaved_work_asks_first_and_retries_with_an_explicit_policy() {
+        let mut rt = runtime(1480.0, 940.0);
+        add_marker(&mut rt);
+        let before = rt.state.engine.snapshot().project;
+        let replacement = test_project("replacement", 5_000);
+        rt.update(|s, _| s.dispatch(json!({"command":"import_project","project":replacement})));
+        rt.frame(0.016);
+        assert!(rt.state.error.is_none());
+        assert!(matches!(
+            rt.state.confirm,
+            Some(Confirm::Replace { unsaved: true, .. })
+        ));
+        assert_eq!(rt.state.engine.snapshot().project, before);
+        click(&mut rt, "confirm-cancel");
+        assert_eq!(rt.state.engine.snapshot().project, before);
+
+        rt.update(|s, _| {
+            s.dispatch(
+                json!({"command":"import_project","project":test_project("replacement", 5_000)}),
+            )
+        });
+        rt.frame(0.016);
+        click(&mut rt, "confirm-discard");
+        assert!(rt.state.confirm.is_none());
+        assert_eq!(rt.state.engine.snapshot().project.id, "replacement");
+        assert_eq!(
+            with_discard(json!({"command":"start_job","request":{"operation":"probe_media"}}))["request"]
+                ["discard_unsaved"],
+            true
+        );
+    }
+
+    #[test]
+    fn startup_offers_recovery_from_a_crashed_session() {
+        let dir = TempDir::new("startup");
+        let crashed = recovering_demo(&dir);
+        crashed
+            .execute_json(
+                json!({"command":"add_marker","start_ms":4_321,"end_ms":5_432,"label":"Crash"}),
+            )
+            .unwrap();
+        crashed.flush_recovery().unwrap();
+        drop(crashed);
+
+        let mut rt = runtime_with(recovering_demo(&dir), 1480.0, 940.0);
+        assert!(matches!(&rt.state.confirm, Some(Confirm::Recover(entries)) if entries.len() == 1));
+        assert!(rt.find("recover-0").is_some());
+        click(&mut rt, "recover-0");
+        assert!(rt.state.confirm.is_none(), "{:?}", rt.state.error);
+        let snapshot = rt.state.engine.snapshot();
+        assert!(snapshot.dirty);
+        assert!(
+            snapshot
+                .project
+                .markers
+                .iter()
+                .any(|marker| (marker.start_ms, marker.end_ms) == (4_321, 5_432))
+        );
+        rt.frame(0.016);
+        assert!(rt.find("unsaved-badge").is_some());
+        assert!(rt.state.engine.recovery_entries().unwrap().is_empty());
     }
 }
