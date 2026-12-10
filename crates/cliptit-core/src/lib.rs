@@ -1,0 +1,35 @@
+//! The shared, display-independent CliptIt command engine.
+
+mod api;
+mod demo;
+mod engine;
+mod error;
+mod jobs;
+mod model;
+mod persistence;
+
+pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
+pub use engine::{
+    Command, Engine, EngineStatus, SearchHit, SearchPage, SearchSource, Snapshot, Timeline,
+    Transport,
+};
+pub use error::{CoreError, ErrorCode};
+pub use jobs::{HelperConfig, HelperOperation, Job, JobRequest, JobStatus};
+pub use model::*;
+pub use persistence::{Settings, default_settings_path};
+
+/// Format a source timestamp without changing its integer millisecond value.
+pub fn format_time(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let hours = seconds / 3_600;
+    if hours > 0 {
+        format!(
+            "{hours:02}:{:02}:{:02}.{:03}",
+            seconds / 60 % 60,
+            seconds % 60,
+            ms % 1_000
+        )
+    } else {
+        format!("{:02}:{:02}.{:03}", seconds / 60, seconds % 60, ms % 1_000)
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "cliptit-asr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Rust ASR library and helper binary for CliptIt Studio over transcribe.cpp"
+
+[features]
+# Metal acceleration on macOS; no-op with CPU fallback on Linux and Windows.
+default = ["metal"]
+metal = ["transcribe-cpp/metal"]
+vulkan = ["transcribe-cpp/vulkan"]
+cuda = ["transcribe-cpp/cuda"]
+
+[dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "48a100638f108a5c65ebce08658fb05a08cdf000", default-features = false }
+
+[lib]
+name = "cliptit_asr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cliptit-asr"
+path = "src/main.rs"

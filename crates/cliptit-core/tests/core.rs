@@ -1,0 +1,889 @@
+use cliptit_core::*;
+use serde_json::json;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "cliptit-core-test-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn small_project() -> Project {
+    Project {
+        id: "source-a".into(),
+        title: "Test source".into(),
+        duration_ms: 10_000,
+        chat: vec![
+            message("c0", "alice", 0, "hello duck"),
+            message("c1", "alice", 999, "duck again"),
+            message("c2", "bob", 1_000, "HELLO duck"),
+            message("c3", "carol", 9_999, "the end"),
+        ],
+        transcript: vec![TranscriptSpan {
+            id: "s1".into(),
+            start_ms: 2_000,
+            end_ms: 3_700,
+            text: "I trusted that duck.".into(),
+            words: vec![
+                Word {
+                    text: "I".into(),
+                    start_ms: 2_000,
+                    end_ms: 2_110,
+                },
+                Word {
+                    text: "trusted".into(),
+                    start_ms: 2_170,
+                    end_ms: 2_630,
+                },
+                Word {
+                    text: "that".into(),
+                    start_ms: 2_710,
+                    end_ms: 3_070,
+                },
+                Word {
+                    text: "duck.".into(),
+                    start_ms: 3_120,
+                    end_ms: 3_700,
+                },
+            ],
+        }],
+        ..Project::default()
+    }
+}
+
+#[test]
+fn zoom_uses_integer_bounds_after_float_rounding() {
+    let engine = Engine::new(Project {
+        duration_ms: (1_u64 << 53) + 3,
+        ..Project::default()
+    });
+    engine
+        .execute_json(json!({"command":"zoom","factor":1.0}))
+        .unwrap();
+    let status = engine.status();
+    assert!(status.timeline.end_ms <= (1_u64 << 53) + 3);
+}
+
+fn message(id: &str, author: &str, time_ms: u64, text: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        author: author.into(),
+        author_id: None,
+        author_name: None,
+        time_ms,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn empty_and_demo_projects_are_valid_and_demo_is_labeled() {
+    Project::default().validate().unwrap();
+    let demo = Engine::demo().snapshot().project;
+    demo.validate().unwrap();
+    assert!(demo.is_demo);
+    assert_eq!(demo.duration_ms, 720_000);
+    assert!(demo.title.contains("SYNTHETIC DEMO"));
+    assert!(
+        demo.transcript_provenance
+            .unwrap()
+            .model_id
+            .contains("synthetic")
+    );
+    assert!(
+        demo.classifications_provenance
+            .unwrap()
+            .model_id
+            .contains("synthetic")
+    );
+}
+
+#[test]
+fn validation_preserves_original_word_timing_and_rejects_bad_intervals() {
+    let project = small_project();
+    project.validate().unwrap();
+    let mut bad = project.clone();
+    bad.transcript[0].words[1].start_ms = 1_999;
+    assert_eq!(bad.validate().unwrap_err().code, ErrorCode::Validation);
+    let mut overlap = project.clone();
+    overlap.transcript[0].words[1].start_ms = 2_050;
+    overlap.validate().unwrap();
+    let mut zero_width = project.clone();
+    zero_width.transcript[0].words[1].end_ms = zero_width.transcript[0].words[1].start_ms;
+    zero_width.validate().unwrap();
+    let mut bad = project.clone();
+    bad.chat[1].time_ms = bad.duration_ms;
+    assert!(bad.validate().is_err());
+    let mut bad = project.clone();
+    bad.chat[1].id = bad.chat[0].id.clone();
+    assert!(bad.validate().is_err());
+    let mut bad = project;
+    bad.format_version += 1;
+    assert_eq!(
+        bad.validate().unwrap_err().code,
+        ErrorCode::UnsupportedVersion
+    );
+}
+
+#[test]
+fn classification_bands_can_overlap_but_confidence_must_be_finite() {
+    let mut project = small_project();
+    project.classifications = vec![
+        ClassificationBand {
+            id: "a".into(),
+            start_ms: 0,
+            end_ms: 5_000,
+            class_name: "Speech".into(),
+            confidence: 0.9,
+            class_id: Some(0),
+        },
+        ClassificationBand {
+            id: "b".into(),
+            start_ms: 1_000,
+            end_ms: 6_000,
+            class_name: "Music".into(),
+            confidence: 0.6,
+            class_id: Some(1),
+        },
+    ];
+    project.validate().unwrap();
+    project.classifications[1].confidence = f32::NAN;
+    assert!(project.validate().is_err());
+}
+
+#[test]
+fn invalid_import_rolls_back_project_and_editor_state() {
+    let engine = Engine::new(small_project());
+    engine
+        .execute(Command::Seek { position_ms: 4_200 })
+        .unwrap();
+    engine
+        .execute(Command::SelectRange {
+            start_ms: 2_000,
+            end_ms: 3_000,
+        })
+        .unwrap();
+    let before = serde_json::to_value(engine.snapshot()).unwrap();
+    let mut bad = small_project();
+    bad.transcript[0].words[2].end_ms = 40_000;
+    assert!(
+        engine
+            .execute(Command::ImportProject {
+                project: Box::new(bad)
+            })
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(engine.snapshot()).unwrap(), before);
+    assert!(
+        engine
+            .execute_json(json!({"command":"seek","position_ms":10001}))
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(engine.snapshot()).unwrap(), before);
+    assert!(
+        engine
+            .execute_json(json!({"command":"seek","position_ms":0,"typo":true}))
+            .is_err()
+    );
+}
+
+#[test]
+fn project_roundtrip_is_lossless_and_malformed_load_is_atomic() {
+    let dir = TestDir::new();
+    let path = dir.path("project.cliptit.json");
+    let project = small_project();
+    project.save(&path).unwrap();
+    assert_eq!(Project::load(&path).unwrap(), project);
+    let engine = Engine::new(project.clone());
+    let invalid = dir.path("invalid.json");
+    fs::write(&invalid, "{\"format_version\":99}").unwrap();
+    assert!(
+        engine
+            .execute(Command::LoadProject {
+                path: invalid.to_string_lossy().into_owned()
+            })
+            .is_err()
+    );
+    assert_eq!(engine.snapshot().project, project);
+    engine
+        .execute(Command::LoadProject {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    engine.execute(Command::SaveProject { path: None }).unwrap();
+    assert_eq!(
+        Project::load(&path).unwrap().transcript[0].words[1].start_ms,
+        2_170
+    );
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn analytics_use_half_open_buckets_and_unique_stable_authors() {
+    let mut project = small_project();
+    project.chat[0].author_id = Some("same-author".into());
+    project.chat[1].author_id = Some("same-author".into());
+    project.chat[1].author = "renamed user".into();
+    let buckets = chat_buckets(&project, 1_000, 0).unwrap();
+    assert_eq!(buckets.len(), 10);
+    assert_eq!(
+        (buckets[0].message_count, buckets[0].unique_authors),
+        (2, 1)
+    );
+    assert_eq!(
+        (buckets[1].message_count, buckets[1].unique_authors),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            buckets[9].start_ms,
+            buckets[9].end_ms,
+            buckets[9].message_count
+        ),
+        (9000, 10000, 1)
+    );
+    assert!(chat_buckets(&project, 0, 0).is_err());
+    let shifted = chat_buckets(&project, 1_000, -1_000).unwrap();
+    assert_eq!(shifted[0].message_count, 3);
+    assert_eq!(adjusted_chat_time(0, i64::MIN, project.duration_ms), 0);
+    assert_eq!(
+        adjusted_chat_time(9_999, i64::MAX, project.duration_ms),
+        9_999
+    );
+    assert_eq!(
+        chat_buckets(&project, 3_000, 0)
+            .unwrap()
+            .last()
+            .unwrap()
+            .end_ms,
+        10_000
+    );
+}
+
+#[test]
+fn search_returns_exact_text_original_word_time_and_consistent_chat_offset() {
+    let engine = Engine::new(small_project());
+    let results = engine.search("DUCK", SearchSource::All, 2, 1).unwrap();
+    assert_eq!(results.total, 4);
+    assert_eq!(results.hits.len(), 2);
+    assert_eq!(results.hits[0].id, "c1");
+    let results = engine
+        .search("trusted", SearchSource::Transcript, 100, 0)
+        .unwrap();
+    assert_eq!(results.hits[0].text, "I trusted that duck.");
+    assert_eq!(results.hits[0].time_ms, 2_170);
+    assert_eq!(results.hits[0].word_index, Some(1));
+    engine
+        .execute(Command::SetChatDelay { delay_ms: 500 })
+        .unwrap();
+    let results = engine.search("HELLO", SearchSource::Chat, 100, 0).unwrap();
+    assert_eq!(
+        results
+            .hits
+            .iter()
+            .map(|hit| hit.time_ms)
+            .collect::<Vec<_>>(),
+        vec![500, 1500]
+    );
+    assert_eq!(engine.chat_analytics(1_000).unwrap()[1].message_count, 2);
+    assert!(engine.search("duck", SearchSource::All, 0, 0).is_err());
+    assert_eq!(
+        engine
+            .search("   ", SearchSource::All, 10, 0)
+            .unwrap()
+            .total,
+        0
+    );
+}
+
+#[test]
+fn phrase_search_seeks_the_matching_occurrence_of_a_repeated_word() {
+    let mut project = small_project();
+    project.transcript[0] = TranscriptSpan {
+        id: "repeat".into(),
+        start_ms: 1_000,
+        end_ms: 5_000,
+        text: "duck, duck says hi".into(),
+        words: vec![
+            Word {
+                text: "duck,".into(),
+                start_ms: 1_000,
+                end_ms: 1_750,
+            },
+            Word {
+                text: "duck".into(),
+                start_ms: 2_000,
+                end_ms: 2_900,
+            },
+            Word {
+                text: "says".into(),
+                start_ms: 3_100,
+                end_ms: 3_700,
+            },
+            Word {
+                text: "hi".into(),
+                start_ms: 4_000,
+                end_ms: 5_000,
+            },
+        ],
+    };
+    let engine = Engine::new(project);
+    let hits = engine
+        .search("duck says", SearchSource::Transcript, 10, 0)
+        .unwrap()
+        .hits;
+    assert_eq!(hits[0].time_ms, 2_000);
+    assert_eq!(hits[0].word_index, Some(1));
+}
+
+#[test]
+fn transport_uses_shared_time_and_distinguishes_seeks_from_decode_sync() {
+    let engine = Engine::new(small_project());
+    let clone = engine.clone();
+    engine
+        .execute(Command::Seek { position_ms: 7_000 })
+        .unwrap();
+    let revision = clone.snapshot().transport.seek_revision;
+    clone
+        .execute(Command::SyncPosition {
+            position_ms: 7_100,
+            seek_revision: None,
+        })
+        .unwrap();
+    assert_eq!(engine.snapshot().transport.position_ms, 7_100);
+    assert_eq!(engine.snapshot().transport.seek_revision, revision);
+    engine.execute(Command::SetRate { rate: 2.0 }).unwrap();
+    engine.execute(Command::Play).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    let live = engine.snapshot();
+    assert!(live.transport.position_ms > 7_100);
+    engine.execute(Command::Pause).unwrap();
+    let paused = engine.snapshot().transport.position_ms;
+    thread::sleep(Duration::from_millis(10));
+    assert_eq!(engine.snapshot().transport.position_ms, paused);
+    engine
+        .execute(Command::Seek { position_ms: 9_999 })
+        .unwrap();
+    engine.execute(Command::Play).unwrap();
+    thread::sleep(Duration::from_millis(10));
+    assert_eq!(engine.snapshot().transport.position_ms, 10_000);
+    assert!(!engine.snapshot().transport.playing);
+    assert!(engine.execute(Command::SetRate { rate: f64::NAN }).is_err());
+    assert!(
+        Engine::new(Project::default())
+            .execute(Command::Play)
+            .is_err()
+    );
+}
+
+#[test]
+fn external_transport_clock_holds_position_and_fences_stale_decoder_updates() {
+    let engine = Engine::new(small_project());
+    engine
+        .execute(Command::Seek { position_ms: 7_000 })
+        .unwrap();
+    let revision = engine.status().transport.seek_revision;
+    engine
+        .execute(Command::SetTransportClock { external: true })
+        .unwrap();
+    engine.execute(Command::Play).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(engine.status().transport.position_ms, 7_000);
+    engine
+        .execute(Command::SyncPosition {
+            position_ms: 7_100,
+            seek_revision: Some(revision),
+        })
+        .unwrap();
+    engine
+        .execute(Command::Seek { position_ms: 8_000 })
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute(Command::SyncPosition {
+                position_ms: 7_200,
+                seek_revision: Some(revision)
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(engine.status().transport.position_ms, 8_000);
+    let current = engine.status().transport.seek_revision;
+    engine
+        .execute(Command::SyncPosition {
+            position_ms: 8_100,
+            seek_revision: Some(current),
+        })
+        .unwrap();
+    assert_eq!(engine.status().transport.position_ms, 8_100);
+    engine
+        .execute(Command::SetTransportClock { external: false })
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    assert!(engine.status().transport.position_ms > 8_100);
+}
+
+#[test]
+fn saving_a_new_path_updates_editor_revision_without_changing_project_revision() {
+    let dir = TestDir::new();
+    let engine = Engine::new(small_project());
+    let before = engine.status();
+    engine
+        .execute(Command::SaveProject {
+            path: Some(dir.path("saved.json").to_string_lossy().into_owned()),
+        })
+        .unwrap();
+    let after = engine.status();
+    assert!(after.revision > before.revision);
+    assert_eq!(after.project_revision, before.project_revision);
+    assert!(after.project_path.unwrap().ends_with("saved.json"));
+}
+
+#[test]
+fn chat_and_analysis_jobs_require_media_before_starting_any_helper() {
+    let engine = Engine::new(Project::default());
+    for operation in [
+        HelperOperation::DownloadChat,
+        HelperOperation::Waveform,
+        HelperOperation::Transcribe,
+        HelperOperation::Classify,
+    ] {
+        let mut request = JobRequest::new(operation);
+        request.url = Some("https://youtube.com/watch?v=test".into());
+        request.input_path = Some("source.mp4".into());
+        let error = engine.execute(Command::StartJob { request }).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Validation);
+        assert!(error.message.contains("media first"));
+    }
+    assert!(engine.status().jobs.is_empty());
+}
+
+#[test]
+fn selection_markers_and_zoom_share_validation() {
+    let engine = Engine::new(small_project());
+    let marker = engine
+        .execute(Command::AddMarker {
+            start_ms: 2_000,
+            end_ms: 4_000,
+            label: "Reveal".into(),
+        })
+        .unwrap();
+    let id = marker["id"].as_str().unwrap().to_owned();
+    engine
+        .execute(Command::SelectRange {
+            start_ms: 2_000,
+            end_ms: 4_000,
+        })
+        .unwrap();
+    engine
+        .execute(Command::Zoom {
+            factor: 2.0,
+            anchor_ms: Some(3_000),
+        })
+        .unwrap();
+    assert_eq!(
+        engine.snapshot().timeline,
+        Timeline {
+            start_ms: 500,
+            end_ms: 5_500
+        }
+    );
+    assert!(
+        engine
+            .execute(Command::UpdateMarker {
+                id: id.clone(),
+                start_ms: 2_000,
+                end_ms: 12_000,
+                label: "Bad".into()
+            })
+            .is_err()
+    );
+    assert_eq!(engine.snapshot().project.markers[0].label, "Reveal");
+    engine.execute(Command::DeleteMarker { id }).unwrap();
+    assert!(engine.snapshot().project.markers.is_empty());
+    assert!(
+        engine
+            .execute(Command::SetZoom {
+                start_ms: 10,
+                end_ms: 10
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn settings_default_to_api_off_and_serialize_without_runtime_secret() {
+    let dir = TestDir::new();
+    let path = dir.path("settings.json");
+    let settings = Settings::load(&path).unwrap();
+    assert_eq!(settings, Settings::default());
+    assert!(!settings.scripting_api_enabled);
+    assert!(settings.follow_playhead);
+    fs::write(&path, "{\"chat_delay_ms\":-1200}").unwrap();
+    let mut settings = Settings::load(&path).unwrap();
+    assert_eq!(settings.chat_delay_ms, -1200);
+    assert!(!settings.scripting_api_enabled);
+    settings.scripting_api_enabled = true;
+    settings.save(&path).unwrap();
+    assert_eq!(Settings::load(&path).unwrap(), settings);
+    assert!(!fs::read_to_string(&path).unwrap().contains("token"));
+}
+
+#[test]
+fn helper_artifacts_validate_and_fence_results_before_mutation() {
+    let dir = TestDir::new();
+    let path = dir.path("artifact.json");
+    let engine = Engine::new(small_project());
+    let payload = json!({"format_version":1,"kind":"chat","source_id":"source-a","data":{"chat":[{"id":"new","author":"viewer","text":"fresh chat","time_ms":3210}]}});
+    fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    engine
+        .execute(Command::ImportArtifact {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    assert_eq!(engine.snapshot().project.chat[0].id, "new");
+    let before = engine.snapshot().project;
+    let mut invalid = payload.clone();
+    invalid["source_id"] = json!("old-source");
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(
+        engine
+            .execute(Command::ImportArtifact {
+                path: path.to_string_lossy().into_owned()
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(engine.snapshot().project, before);
+    let mut invalid = payload;
+    invalid["data"]["chat"][0]["time_ms"] = json!(10001);
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert!(
+        engine
+            .execute(Command::ImportArtifact {
+                path: path.to_string_lossy().into_owned()
+            })
+            .is_err()
+    );
+    assert_eq!(engine.snapshot().project, before);
+}
+
+#[test]
+fn background_helpers_preserve_errors_and_apply_success_without_holding_state_lock() {
+    let dir = TestDir::new();
+    let script = dir.path("helper with spaces.py");
+    fs::write(&script,r#"import argparse,json,pathlib,sys,time
+p=argparse.ArgumentParser();p.add_argument('operation');p.add_argument('--request');p.add_argument('--output');a=p.parse_args()
+r=json.loads(pathlib.Path(a.request).read_text());assert r['duration_ms']==10000
+time.sleep(0.12)
+if r.get('language')=='fail':
+    out={'format_version':1,'kind':'transcript','source_id':r['source_id'],'error':{'code':'model_not_provisioned','message':'Select local weights','details':'fixture details'}}
+    pathlib.Path(a.output).write_text(json.dumps(out));sys.exit(3)
+out={'format_version':1,'kind':'chat','source_id':r['source_id'],'data':{'chat':[{'id':'job-chat','author':'a','text':'job finished','time_ms':100}]}}
+pathlib.Path(a.output).write_text(json.dumps(out))
+"#).unwrap();
+    let config = HelperConfig {
+        python_program: "python3".into(),
+        script_path: script,
+        work_dir: dir.path("job storage"),
+        ..HelperConfig::default()
+    };
+    let engine = Engine::new(small_project()).with_helper_config(config);
+    let mut request = JobRequest::new(HelperOperation::DownloadChat);
+    request.url = Some("https://youtube.com/watch?v=test".into());
+    request.input_path = Some("name with spaces; $(touch must-not-exist).mp4".into());
+    let start = Instant::now();
+    let id = engine
+        .execute(Command::StartJob {
+            request: request.clone(),
+        })
+        .unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    engine
+        .execute(Command::Seek { position_ms: 5_000 })
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let job = wait_job(&engine, &id);
+    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(engine.snapshot().project.chat[0].id, "job-chat");
+    assert_eq!(
+        engine
+            .execute(Command::CancelJob { id: id.clone() })
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    request.language = Some("fail".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = wait_job(&engine, &id);
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.unwrap();
+    assert!(error.message.contains("model_not_provisioned"));
+    assert_eq!(error.details.unwrap()["details"], "fixture details");
+    assert!(!dir.path("must-not-exist").exists());
+}
+
+#[test]
+fn late_helper_results_do_not_mutate_a_replaced_source() {
+    let dir = TestDir::new();
+    let script = dir.path("slow.py");
+    fs::write(&script,r#"import argparse,json,pathlib,time
+p=argparse.ArgumentParser();p.add_argument('operation');p.add_argument('--request');p.add_argument('--output');a=p.parse_args();r=json.loads(pathlib.Path(a.request).read_text());time.sleep(.15)
+pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'chat','source_id':r['source_id'],'data':{'chat':[]}}))
+"#).unwrap();
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        python_program: "python3".into(),
+        script_path: script,
+        work_dir: dir.path("jobs"),
+        ..HelperConfig::default()
+    });
+    let mut request = JobRequest::new(HelperOperation::DownloadChat);
+    request.url = Some("https://youtube.com/watch?v=test".into());
+    request.input_path = Some("source.mp4".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    engine
+        .execute(Command::ImportProject {
+            project: Box::new(small_project()),
+        })
+        .unwrap();
+    let job = wait_job(&engine, &id);
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert_eq!(engine.snapshot().project.chat.len(), 4);
+}
+
+#[test]
+fn explicit_cancel_stops_a_running_helper() {
+    let dir = TestDir::new();
+    let script = dir.path("slow.py");
+    fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        python_program: "python3".into(),
+        script_path: script,
+        work_dir: dir.path("jobs"),
+        ..HelperConfig::default()
+    });
+    let mut request = JobRequest::new(HelperOperation::Waveform);
+    request.input_path = Some("source.mp4".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    thread::sleep(Duration::from_millis(40));
+    engine
+        .execute(Command::CancelJob { id: id.clone() })
+        .unwrap();
+    assert_eq!(wait_job(&engine, &id).status, JobStatus::Cancelled);
+}
+
+#[test]
+fn application_shutdown_cancels_helpers_and_blocks_new_jobs() {
+    let dir = TestDir::new();
+    let script = dir.path("slow.py");
+    fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        script_path: script,
+        work_dir: dir.path("jobs"),
+        ..HelperConfig::default()
+    });
+    let mut request = JobRequest::new(HelperOperation::Waveform);
+    request.input_path = Some("source.mp4".into());
+    engine
+        .execute(Command::StartJob {
+            request: request.clone(),
+        })
+        .unwrap();
+    thread::sleep(Duration::from_millis(40));
+    assert!(engine.shutdown_jobs());
+    assert_eq!(engine.snapshot().jobs[0].status, JobStatus::Cancelled);
+    assert_eq!(
+        engine
+            .execute(Command::StartJob { request })
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_cancel_stops_descendants_while_python_is_blocked_in_native_code() {
+    let dir = TestDir::new();
+    let script = dir.path("blocked helper.py");
+    let helper_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../helpers");
+    let helper_literal = serde_json::to_string(&helper_dir.to_string_lossy()).unwrap();
+    let fixture = format!(
+        r#"import argparse,ctypes,json,pathlib,signal,sys
+sys.path.insert(0,{helper_literal})
+import cliptit_helper as helper
+p=argparse.ArgumentParser();p.add_argument('operation');p.add_argument('--request');p.add_argument('--output');a=p.parse_args();r=json.loads(pathlib.Path(a.request).read_text())
+child=helper.start_process([sys.executable,'-c','import time;time.sleep(60)'])
+pathlib.Path(r['output_dir'],'child.pid').write_text(str(child.pid))
+signal.signal(signal.SIGTERM,lambda *_:None)
+while True:ctypes.CDLL(None).sleep(60)
+"#
+    );
+    fs::write(&script, fixture).unwrap();
+    let work_dir = dir.path("jobs");
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        script_path: script,
+        work_dir: work_dir.clone(),
+        ..HelperConfig::default()
+    });
+    let mut request = JobRequest::new(HelperOperation::Waveform);
+    request.input_path = Some("source.mp4".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pid_path = work_dir.join(&id).join("child.pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pid: i32 = fs::read_to_string(pid_path).unwrap().parse().unwrap();
+    struct ChildCleanup(i32);
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+    let _cleanup = ChildCleanup(pid);
+    engine
+        .execute(Command::CancelJob { id: id.clone() })
+        .unwrap();
+    assert_eq!(wait_job(&engine, &id).status, JobStatus::Cancelled);
+    let state = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&state.stdout);
+    assert!(
+        state.trim().is_empty() || state.trim().starts_with('Z'),
+        "descendant is still running: {state}"
+    );
+}
+
+fn wait_job(engine: &Engine, id: &str) -> Job {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let job = engine
+            .snapshot()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == id)
+            .unwrap();
+        if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "job did not finish: {job:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn source_timestamps_format_without_float_rounding() {
+    assert_eq!(format_time(0), "00:00.000");
+    assert_eq!(format_time(61_234), "01:01.234");
+    assert_eq!(format_time(3_661_234), "01:01:01.234");
+}
+
+#[test]
+fn lightweight_status_distinguishes_project_changes_from_transport_changes() {
+    let engine = Engine::new(small_project());
+    let before = engine.status();
+    engine.execute(Command::Seek { position_ms: 1234 }).unwrap();
+    let after = engine.status();
+    assert!(after.revision > before.revision);
+    assert_eq!(after.project_revision, before.project_revision);
+    engine
+        .execute(Command::AddMarker {
+            start_ms: 100,
+            end_ms: 200,
+            label: "New".into(),
+        })
+        .unwrap();
+    assert!(engine.status().project_revision > after.project_revision);
+    assert_eq!(
+        engine.status().project_revision,
+        engine.snapshot().project_revision
+    );
+    assert!(
+        serde_json::to_value(engine.status())
+            .unwrap()
+            .get("project")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_transcription_runs_native_binary_and_preserves_native_word_times() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new();
+    let script = dir.path("native asr fixture");
+    fs::write(&script,r#"#!/usr/bin/env python3
+import argparse,json,pathlib
+p=argparse.ArgumentParser()
+for k in ['input','model','family','output','source-id','language','chunk-ms']:p.add_argument('--'+k)
+a=p.parse_args();assert a.family=='parakeet';assert a.model.endswith('.gguf')
+pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'transcript','source_id':a.source_id,'data':{'spans':[{'id':'native-span','start_ms':111,'end_ms':765,'text':'Native timing','words':[{'text':'Native','start_ms':111,'end_ms':287},{'text':'timing','start_ms':410,'end_ms':765}]}],'provenance':{'model_id':'native-fixture','runtime':'fixture','timestamp_granularity':'word'}}}))
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = HelperConfig {
+        script_path: dir.path("missing-python-helper.py"),
+        native_asr_program: script,
+        work_dir: dir.path("jobs"),
+        ..HelperConfig::default()
+    };
+    let engine = Engine::new(small_project()).with_helper_config(config);
+    let mut request = JobRequest::new(HelperOperation::Transcribe);
+    request.input_path = Some("recording with spaces.mp4".into());
+    request.model_path = Some("local model.gguf".into());
+    request.model = Some("parakeet-v3".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(wait_job(&engine, &id).status, JobStatus::Succeeded);
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.project.transcript[0].words[1].start_ms, 410);
+    assert_eq!(
+        snapshot.project.transcript_provenance.unwrap().runtime,
+        "fixture"
+    );
+}
