@@ -29,7 +29,7 @@ The native UI uses the same core errors. A refused replacement opens a confirmat
 
 Each session that enables recovery writes one snapshot file, `<session>.recovery.json`, in the recovery directory. It also holds an exclusive OS lock on `<session>.lock` for its lifetime. A snapshot is version 1 JSON with the full project, the original saved project path, the source ID, and every finished helper artifact (job ID, operation, source ID, and artifact path). Model word timestamps and all other integer source times are stored unchanged.
 
-A background writer replaces the snapshot atomically: it writes a temporary file, synchronizes it, renames it, and synchronizes the directory on Unix. Writes follow project changes only. A burst of edits is coalesced: the writer waits for 400 ms without changes, and at most 2 s. A clean project removes the snapshot. Write and removal failures appear in `recovery.error` in status, in the native status bar, and as the `checkpoint_recovery` error. The next successful write clears the error.
+A background writer replaces the snapshot atomically: it writes a temporary file, synchronizes it, renames it, and synchronizes the directory on Unix. Writes follow project changes and save-path changes. A burst of ordinary edits is coalesced: the writer waits for 400 ms without changes, and at most 2 s. Helper results checkpoint before the job can report success. If that checkpoint fails, the job reports failure and the editor retains the imported result with an instruction to save it. A clean project removes the snapshot. Write and removal failures appear in `recovery.error` in status, in the native status bar, and as the `checkpoint_recovery` error. The next successful write clears the error.
 
 The native application and headless mode enable recovery in `recovery/` beside the settings file. Set `CLIPTIT_RECOVERY_DIR` to choose another directory. Library engines and tests keep recovery off unless they call `Engine::enable_recovery`.
 
@@ -44,7 +44,7 @@ Recovery never writes the user's project file. Only `save_project` writes it. At
 
 ## Limits
 
-- A crash within about 2 s of the last change can lose that change. Artifact files in the jobs directory remain.
+- A crash within about 2 s of an ordinary edit can lose that edit. A helper job reports success only after its imported result and source identity are durable. Artifact files in the jobs directory remain.
 - Each write serializes the whole project, up to the 256 MiB project limit. Very large projects write more data per change.
 - Recovered artifact paths point into the jobs directory. Deleting that directory does not affect the recovered project, but it removes the source artifacts.
 - Owner detection uses OS file locks. A network file system without lock support can report a stale owner state.

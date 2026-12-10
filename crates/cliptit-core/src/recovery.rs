@@ -144,6 +144,7 @@ pub(crate) struct Recovery {
     lock_path: PathBuf,
     _lock: File,
     written_revision: Option<u64>,
+    written_project_path: Option<String>,
     /// The user discarded this revision. Do not write it again.
     skip_revision: Option<u64>,
     write_count: u64,
@@ -325,6 +326,7 @@ impl Engine {
             lock_path,
             _lock: lock,
             written_revision: None,
+            written_project_path: None,
             skip_revision: None,
             write_count: 0,
             error: None,
@@ -360,7 +362,9 @@ impl Engine {
                     Some(_) => Plan::Remove(recovery.snapshot_path.clone()),
                     None => Plan::Nothing,
                 }
-            } else if recovery.written_revision == Some(revision) {
+            } else if recovery.written_revision == Some(revision)
+                && recovery.written_project_path.as_deref() == state.project_path()
+            {
                 Plan::Nothing
             } else {
                 let mut artifacts = recovery.carried_artifacts.clone();
@@ -420,7 +424,7 @@ impl Engine {
                     project: &project,
                 },
             )
-            .map(|()| Some(revision)),
+            .map(|()| Some((revision, project_path))),
         };
         let mut state = self.lock();
         state.revision = state.revision.wrapping_add(1);
@@ -430,7 +434,8 @@ impl Engine {
             .expect("Recovery stays enabled once set");
         match outcome {
             Ok(written) => {
-                recovery.written_revision = written;
+                recovery.written_revision = written.as_ref().map(|(revision, _)| *revision);
+                recovery.written_project_path = written.and_then(|(_, path)| path);
                 recovery.write_count = recovery.write_count.wrapping_add(1);
                 recovery.error = None;
                 Ok(recovery.status())

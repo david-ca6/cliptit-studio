@@ -250,7 +250,9 @@ fn successful_job_result_survives_a_crash_and_recovers_with_original_timing() {
     let job = wait_job(&engine, &id);
     assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
     assert!(engine.status().dirty);
-    engine.flush_recovery().unwrap();
+    // Observing success must imply durable recovery. Do not explicitly flush:
+    // a crash at this point used to lose the source ID and completed result.
+    assert_eq!(snapshots(&dir).len(), 1);
     let artifact_path = job.artifact_path.unwrap();
 
     // While the owner runs, another session must not take its snapshot.
@@ -304,6 +306,116 @@ fn successful_job_result_survives_a_crash_and_recovers_with_original_timing() {
         stored["project"]["transcript"][0]["words"][0]["start_ms"],
         1_237
     );
+}
+
+#[test]
+fn completed_media_job_checkpoints_its_new_source_identity_before_success() {
+    let dir = TestDir::new();
+    let script = r#"import argparse,json,pathlib
+p=argparse.ArgumentParser();p.add_argument('operation');p.add_argument('--request');p.add_argument('--output');a=p.parse_args()
+r=json.loads(pathlib.Path(a.request).read_text()); media=pathlib.Path(r['output_dir'])/'media.mp4';media.write_bytes(b'test media')
+pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'media','source_id':r['source_id'],'data':{'media_path':str(media),'duration_ms':3000}}))
+"#;
+    let engine = helper_engine(&dir, script);
+    let mut request = JobRequest::new(HelperOperation::ProbeMedia);
+    request.input_path = Some("source.mp4".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let job = wait_job(&engine, &id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    let stored: Value = serde_json::from_slice(&fs::read(&snapshots(&dir)[0]).unwrap()).unwrap();
+    let project = engine.snapshot().project;
+    assert_ne!(project.id, "source-a");
+    assert_eq!(stored["project"]["id"], project.id);
+    assert_eq!(stored["project"]["duration_ms"], 3000);
+    assert_eq!(stored["artifacts"][0]["job_id"], id);
+    assert!(engine.shutdown_jobs());
+}
+
+#[test]
+fn failed_terminal_checkpoint_reports_failure_and_retains_the_imported_result() {
+    let dir = TestDir::new();
+    let engine = helper_engine(&dir, TRANSCRIPT_HELPER);
+    fs::remove_dir_all(dir.path("recovery")).unwrap();
+    fs::write(dir.path("recovery"), b"not a directory").unwrap();
+    let mut request = JobRequest::new(HelperOperation::Transcribe);
+    request.input_path = Some("source.mp4".into());
+    let id = engine.execute(Command::StartJob { request }).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let job = wait_job(&engine, &id);
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    assert!(
+        job.error
+            .unwrap()
+            .message
+            .contains("recovery checkpoint failed")
+    );
+    let state = engine.snapshot();
+    assert!(state.dirty && state.recovery.error.is_some());
+    assert_eq!(state.project.transcript[0].words[0].start_ms, 1237);
+    assert!(engine.shutdown_jobs());
+}
+
+#[test]
+fn save_as_refreshes_recovery_path_after_a_concurrent_edit() {
+    let dir = TestDir::new();
+    let mut project = source();
+    project.duration_ms = 180_000;
+    project.waveform = (0..180_000)
+        .map(|start_ms| WaveformPeak {
+            start_ms,
+            end_ms: start_ms + 1,
+            min: -0.25,
+            max: 0.25,
+            rms: 0.1,
+        })
+        .collect();
+    let engine = Engine::new(project);
+    engine.enable_recovery(dir.path("recovery")).unwrap();
+    let old = dir.path("old.json");
+    let new = dir.path("new.json");
+    engine
+        .execute_json(json!({"command":"save_project","path":old}))
+        .unwrap();
+    let saving = engine.clone();
+    let new_for_save = new.clone();
+    let save = thread::spawn(move || {
+        saving
+            .execute_json(json!({"command":"save_project","path":new_for_save}))
+            .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_dir(&dir.0).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".new.json.")
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "Save as did not start its atomic write"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    engine
+        .execute_json(
+            json!({"command":"add_marker","start_ms":1000,"end_ms":2000,"label":"during save"}),
+        )
+        .unwrap();
+    engine.flush_recovery().unwrap();
+    save.join().unwrap();
+    assert!(engine.status().dirty);
+    engine.flush_recovery().unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(&snapshots(&dir)[0]).unwrap()).unwrap();
+    assert_eq!(stored["project_path"], new.to_string_lossy().as_ref());
+    assert_eq!(stored["project"]["markers"].as_array().unwrap().len(), 1);
+    assert!(Project::load(old).unwrap().markers.is_empty());
+    assert!(Project::load(new).unwrap().markers.is_empty());
 }
 
 #[test]

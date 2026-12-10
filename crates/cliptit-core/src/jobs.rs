@@ -3,6 +3,7 @@ use crate::{
     Provenance, TranscriptSpan, WaveformLevel, WaveformPeak,
     model::random_id,
     persistence::{atomic_json, read_json},
+    recovery::RecoveredArtifact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -446,17 +447,63 @@ impl Engine {
             }
         }
         project.validate()?;
-        // Remove the successful worker before source replacement cancels peers.
-        if let Some(completion) = &completion {
-            state.controls.remove(completion.id);
-            state.media_guards.remove(completion.id);
-        }
+        // A media job replaces the source itself. Exclude its control only
+        // while replace_project cancels peers, then retain it until durable
+        // completion so cancellation and shutdown still see the worker.
+        let own_control = if media {
+            completion
+                .as_ref()
+                .and_then(|completion| state.controls.remove(completion.id))
+        } else {
+            None
+        };
         if media {
             state.replace_project(project, None);
         } else {
             state.project = project;
             state.rebuild_index();
             state.touch_project();
+        }
+        if let (Some(completion), Some(control)) = (&completion, own_control) {
+            state.controls.insert(completion.id.to_string(), control);
+        }
+        if let Some(completion) = &completion {
+            let job = state.jobs.iter().find(|job| job.id == completion.id);
+            let record = job.map(|job| RecoveredArtifact {
+                job_id: job.id.clone(),
+                operation: job.operation,
+                source_id: job.source_id.clone(),
+                artifact_path: completion.artifact_path.to_string_lossy().into_owned(),
+                finished_at_ms: Some(now_ms()),
+            });
+            if let (Some(recovery), Some(record)) = (&mut state.recovery, record)
+                && !recovery
+                    .carried_artifacts
+                    .iter()
+                    .any(|artifact| artifact.job_id == record.job_id)
+            {
+                recovery.carried_artifacts.push(record);
+            }
+        }
+        let committed_generation = state.generation;
+        drop(state);
+        // Never expose Succeeded before the source identity and result exist
+        // in recovery (or in a current user save). Ordinary edits stay debounced.
+        self.flush_recovery().map_err(|error|CoreError::new(error.code,format!(
+            "The result is in the editor, but its recovery checkpoint failed: {error}. Save the project to keep this result."
+        )))?;
+        let mut state = self.lock();
+        if state.generation != committed_generation
+            || cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The source changed or the job was cancelled before durable completion",
+            ));
+        }
+        if let Some(completion) = &completion {
+            state.controls.remove(completion.id);
+            state.media_guards.remove(completion.id);
         }
         if let Some(completion) = completion
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == completion.id)
@@ -467,6 +514,7 @@ impl Engine {
             job.error = None;
             job.artifact_path = Some(completion.artifact_path.to_string_lossy().into_owned());
         }
+        state.revision = state.revision.wrapping_add(1);
         Ok(())
     }
 
