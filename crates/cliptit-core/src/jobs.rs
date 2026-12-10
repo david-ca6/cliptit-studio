@@ -851,10 +851,27 @@ fn bounded_output(mut reader: impl Read) -> String {
         match reader.read(&mut bytes) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                let remaining = (32 * 1_024_usize).saturating_sub(retained.len());
-                retained.extend_from_slice(&bytes[..count.min(remaining)]);
+                // Keep recent progress and terminal failures after long jobs.
+                let excess = retained
+                    .len()
+                    .saturating_add(count)
+                    .saturating_sub(32 * 1_024);
+                retained.drain(..excess);
+                retained.extend_from_slice(&bytes[..count]);
             }
         }
     }
     String::from_utf8_lossy(&retained).into_owned()
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    #[test]
+    fn long_jobs_keep_the_terminal_error_in_bounded_diagnostics() {
+        let mut output = vec![b'.'; 100_000];
+        output.extend_from_slice(b"\nmodel failed near source end\n");
+        let retained = super::bounded_output(std::io::Cursor::new(output));
+        assert_eq!(retained.len(), 32 * 1_024);
+        assert!(retained.ends_with("model failed near source end\n"));
+    }
 }
