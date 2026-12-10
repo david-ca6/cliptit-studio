@@ -647,9 +647,6 @@ def twitch_chat(url: str, store: ChatStore, _directory: Path, stack: contextlib.
         chat = downloader.get_chat(url=url, message_groups=["messages"], max_attempts=CHAT_RETRY_ATTEMPTS,
                                    retry_timeout=CHAT_RETRY_WAIT_SECONDS, interruptible_retry=False)
         for index, message in enumerate(chat):
-            if (index + 1) % 1000 == 0:
-                database.commit()
-                emit("progress", phase="chat", messages=index + 1)
             normalized = normalize_chat(message, index)
             store.add(normalized)
             if normalized is not None and normalized["time_ms"] >= store.duration_ms:
@@ -1428,7 +1425,7 @@ def doctor(argv: list[str]) -> int:
         "local_media": ("ffmpeg", "ffprobe"),
         "waveform": ("ffmpeg", "ffprobe"),
         "vod_download": ("ffmpeg", "ffprobe", "yt_dlp"),
-        "replay_chat": ("chat_downloader",),
+        "replay_chat": ("yt_dlp", "chat_downloader"),
         "native_transcription": ("ffmpeg", "ffprobe", "native_asr"),
         "parakeet_python": ("ffmpeg", "ffprobe", "nemo", "torch", "torchaudio"),
         "cohere_python": ("ffmpeg", "ffprobe", "transformers", "torch"),

@@ -318,7 +318,20 @@ print(json.dumps(dict(format_version=1,helper='ClipTit helper',event='progress',
 pathlib.Path(a.output).write_text(json.dumps(dict(format_version=1,kind='chat',source_id=r['source_id'],data=dict(chat=[],availability='empty_or_unavailable'))))
 "#;
     let engine = helper_engine(&dir, script);
+    // Keep one completed job from the previous source in session history.
+    let mut prior_request = JobRequest::new(HelperOperation::DownloadChat);
+    prior_request.url = Some("https://www.twitch.tv/videos/123".into());
+    let prior_id = engine
+        .execute(Command::StartJob {
+            request: prior_request,
+        })
+        .unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(wait_job(&engine, &prior_id).status, JobStatus::Succeeded);
     let mut project = source();
+    project.id = "source-b".into();
     project.chat.push(ChatMessage {
         id: "keep".into(),
         author: "viewer".into(),
@@ -334,6 +347,11 @@ pathlib.Path(a.output).write_text(json.dumps(dict(format_version=1,kind='chat',s
         })
         .unwrap();
     engine.flush_recovery().unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(&snapshots(&dir)[0]).unwrap()).unwrap();
+    assert!(stored["artifacts"].as_array().unwrap().is_empty());
+    let writes = engine.recovery_status().write_count;
+    engine.flush_recovery().unwrap();
+    assert_eq!(engine.recovery_status().write_count, writes);
     let before = engine.snapshot();
     let mut request = JobRequest::new(HelperOperation::DownloadChat);
     request.url = Some("https://www.twitch.tv/videos/123".into());
@@ -351,6 +369,8 @@ pathlib.Path(a.output).write_text(json.dumps(dict(format_version=1,kind='chat',s
     assert_eq!(stored["project_revision"], before.project_revision);
     assert_eq!(stored["project"]["chat"][0]["time_ms"], 1234);
     assert_eq!(stored["artifacts"][0]["job_id"], id);
+    assert_eq!(stored["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(stored["artifacts"][0]["source_id"], "source-b");
     assert!(engine.shutdown_jobs());
 }
 

@@ -7,8 +7,8 @@
 //! never written here: only `save_project` writes it.
 
 use crate::{
-    CoreError, Engine, ErrorCode, HelperOperation, JobStatus, MAX_PROJECT_BYTES, Project,
-    engine::State, model::random_id, persistence::atomic_json_compact,
+    CoreError, Engine, ErrorCode, HelperOperation, MAX_PROJECT_BYTES, Project, engine::State,
+    model::random_id, persistence::atomic_json_compact,
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -370,21 +370,10 @@ impl Engine {
             {
                 Plan::Nothing
             } else {
-                let mut artifacts = recovery.carried_artifacts.clone();
-                for job in &state.jobs {
-                    if job.status == JobStatus::Succeeded
-                        && let Some(path) = &job.artifact_path
-                        && !artifacts.iter().any(|artifact| artifact.job_id == job.id)
-                    {
-                        artifacts.push(RecoveredArtifact {
-                            job_id: job.id.clone(),
-                            operation: job.operation,
-                            source_id: job.source_id.clone(),
-                            artifact_path: path.clone(),
-                            finished_at_ms: job.finished_at_ms,
-                        });
-                    }
-                }
+                // Completion stages these records before checkpointing.
+                // Session job history can include other projects and must
+                // not change this project's snapshot or freshness count.
+                let artifacts = recovery.carried_artifacts.clone();
                 Plan::Write {
                     path: recovery.snapshot_path.clone(),
                     session_id: recovery.session_id.clone(),

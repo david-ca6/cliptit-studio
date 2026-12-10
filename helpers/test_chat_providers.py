@@ -370,6 +370,15 @@ class TwitchAdapterTests(unittest.TestCase):
         self.assertEqual((result["skipped_without_source_time"], result["duplicate_messages"], result["stop_reason"]),
                          (1, 1, "limit"))
 
+    def test_full_replay_passes_multiple_progress_commit_boundaries(self):
+        messages = [twitch_message(f"message-{index}", index / 10) for index in range(2501)]
+        result = self.run_chat(fake_twitch(messages)[0])
+        self.assertEqual(result["message_count"], 2501)
+        self.assertEqual(result["provider_messages"], 2501)
+        self.assertEqual(result["stop_reason"], "complete")
+        self.assertEqual(result["chat"][999]["id"], "message-999")
+        self.assertEqual(result["chat"][-1]["time_ms"], 250000)
+
     def test_stops_at_the_first_message_past_the_source(self):
         messages = [twitch_message("a", 1), twitch_message("end", 3), twitch_message("never", 4)]
         result = self.run_chat(fake_twitch(messages)[0], duration_ms=3000)

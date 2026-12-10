@@ -38,6 +38,16 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(report["features"]["parakeet_python"]["missing"], ["nemo", "torch", "torchaudio"])
         self.assertEqual(report["features"]["cohere_python"]["missing"], ["transformers", "torch"])
 
+    def test_doctor_requires_both_replay_chat_adapters(self):
+        output = io.StringIO()
+        with patch.object(helper.importlib.util, "find_spec", side_effect=lambda name: object() if name == "chat_downloader" else None), \
+                patch.object(helper.importlib.metadata, "version", return_value="test-version"), \
+                patch.object(helper.shutil, "which", return_value=None), contextlib.redirect_stdout(output):
+            helper.doctor([])
+        feature = json.loads(output.getvalue())["features"]["replay_chat"]
+        self.assertFalse(feature["ready"])
+        self.assertEqual(feature["missing"], ["yt_dlp"])
+
     def test_native_diagnostics_remain_json_and_stdout_stays_empty(self):
         script = """
 import os
