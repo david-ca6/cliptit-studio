@@ -37,6 +37,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg cmake build-essential
       - name: Install the pinned Rust toolchain
         run: rustup show
+      - name: Install replay chat adapters for offline provider fixtures
+        run: python3 -m pip install --disable-pip-version-check './helpers[downloads]'
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Check Rust formatting
         run: cargo fmt --all --check
@@ -68,6 +70,8 @@ jobs:
         run: brew install ffmpeg cmake
       - name: Install the pinned Rust toolchain
         run: rustup show
+      - name: Install replay chat adapters for offline provider fixtures
+        run: python3 -m pip install --disable-pip-version-check './helpers[downloads]'
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Check the native Rune workspace and Metal ASR helper
         run: ./scripts/check.sh

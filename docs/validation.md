@@ -45,7 +45,21 @@ is not recorded as a passing quality gate.
 
 ## Native UI
 
-Earlier native captures used Rune's own `--snap` renderer. The synthetic workspace was inspected at 1480 x 940 and 1120 x 760. A separate H.264/AAC test recording was loaded into the native player and its decoded test pattern was inspected. This confirms local source loading and video rendering; it is not an audible playback or platform-codec test suite.
+The combined native binary passed 47 checks through Rune's live native
+inspection socket and the authenticated editor API. Ten transcript word clicks
+landed on their exact model timestamps. The first decoder-synced advances were
+3-33 ms after those targets. Native and API seeks, pause, playback rate, rewind,
+and stopping at EOF passed. Local MKV proxy and delayed-audio fixtures also
+played and stopped at their source ends without looping.
+
+Real YAMNet Speech pixels matched the expected lane color within GPU rounding,
+and Unknown remained in the accessible legend. Captures were inspected at
+1480 x 940 and 1120 x 760. The source columns, decoded frame, highlighted word,
+playhead, and timeline stayed aligned. Decoded PCM preserved the delayed-audio
+fixture's leading silence. These checks use generated media; they do not
+measure physical speaker output or recognition quality on real VTuber speech.
+Evidence and the reusable harness are in
+`artifacts/native-playback-validation/final-integrated/` in the primary checkout.
 
 Runtime tests cover shared API and timeline seeks, exact word and message clicks, search filters, source-table geometry, long content, sparse rows, overlapping words, chat offsets, project replacement, follow visibility, wheel pause/resume, dialogs, keyboard input, and cache invalidation. The table retains source indices and original timing values.
 
@@ -68,8 +82,8 @@ preservation and import; they do not measure recognition accuracy on VTuber spee
 Real TensorFlow YAMNet returned 1255 bands on the same source, including an
 `Unknown` band. All times stayed inside the source clock. Confidence values
 passed their bounds and matched the helper artifact within f32 precision.
-The test checked stored labels and the UI color mapping in source code; it did
-not inspect rendered classifier pixels.
+The API test checked stored labels and the UI color mapping. The separate
+native playback checks above also inspected rendered classifier pixels.
 
 All four API jobs showed live progress. Model loading stayed indeterminate.
 Measured progress did not change `project_revision`; a successful result changed
@@ -105,7 +119,8 @@ messages with a zero-byte raw chat file. Actual cancellation during metadata
 extraction and replay download exited with code 130 in under two seconds.
 
 The integration gate also runs captured-provider fixtures with the installed
-libraries offline. Captured fixtures are labelled provider data. No fixture is
+libraries offline. Both GitHub jobs install the downloads extra for these
+offline tests; live provider tests stay opt-in. Captured fixtures are labelled provider data. No fixture is
 model inference. Live checks establish behavior for the selected fixtures on
 2026-12-10; provider behavior and replay availability can change. The primary
 checkout records baseline commands and failures in
@@ -120,10 +135,10 @@ import, cancellation, and cleanup. Recognition quality on real streams, total
 model memory consumption, and a general inference speed comparison remain
 unverified.
 
-GitHub Actions could not start the native or headless jobs because the account
-had a billing or spending-capacity block. Local checks do not replace those
-required GitHub checks. The integration PR must stay unmerged until the actual
-GitHub native and headless checks pass. No CI code change bypasses this block.
+An account billing or spending-capacity block prevented the first GitHub runs
+from starting. The user restored capacity, and native and headless checks are
+being retried. Local checks do not replace those GitHub checks. The integration
+PR must stay unmerged until both actual GitHub jobs pass.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 
