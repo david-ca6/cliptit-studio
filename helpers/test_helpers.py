@@ -638,6 +638,20 @@ class FfmpegSmokeTests(unittest.TestCase):
             proxy_metadata = helper.probe_metadata(proxy)
             self.assertTrue(helper.native_playable(proxy, proxy_metadata))
             self.assertEqual(helper.source_timeline(proxy_metadata)[1], duration_ms)
+            # A tail index avoids a whole-file faststart rewrite after encoding.
+            atoms = []
+            with proxy.open("rb") as media:
+                while header := media.read(8):
+                    size, kind = struct.unpack(">I4s", header)
+                    if size == 1:
+                        size = struct.unpack(">Q", media.read(8))[0]
+                        header_size = 16
+                    else:
+                        header_size = 8
+                    self.assertGreaterEqual(size, header_size)
+                    atoms.append(kind)
+                    media.seek(size - header_size, os.SEEK_CUR)
+            self.assertLess(atoms.index(b"mdat"), atoms.index(b"moov"))
             result = helper.waveform({"input_path": str(proxy)}, root, stack)
             peaks = list(result["peaks"])
             self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))

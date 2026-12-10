@@ -211,7 +211,10 @@ analysis use the same leading-silence padding and internal-gap resampling.
 A conversion that advances neither encoded frames nor output time for 120
 seconds fails with `proxy_stalled`. The helper stops the conversion process
 and its descendants. Repeated zero-time progress records do not reset this
-deadline. There is no fixed limit on the total conversion time.
+deadline. There is no fixed limit on the total conversion time. Proxies keep
+their MP4 index at the end. They are published only when complete and played
+locally, so no faststart relocation pass is needed. This avoids treating a
+healthy large-file rewrite as an encoding stall.
 
 The completed playable file goes to `output_dir/media/source.mp4`. If conversion
 was needed, the original remains at `output_dir/media/original.<extension>`.

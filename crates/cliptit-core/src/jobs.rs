@@ -1,6 +1,7 @@
 use crate::{
     ChatMessage, ClassificationBand, CoreError, Engine, ErrorCode, MAX_PROJECT_BYTES, Project,
     Provenance, TranscriptSpan, WaveformLevel, WaveformPeak,
+    engine::MediaGuard,
     model::random_id,
     persistence::{atomic_json, read_json},
     recovery::RecoveredArtifact,
@@ -423,6 +424,14 @@ struct MediaData {
     synthetic: bool,
 }
 
+#[derive(Default)]
+struct ArtifactContext<'a> {
+    generation: Option<u64>,
+    cancel: Option<&'a AtomicBool>,
+    completion: Option<JobCompletion<'a>>,
+    discard_unsaved: bool,
+}
+
 impl Engine {
     pub(crate) fn import_artifact(
         &self,
@@ -430,20 +439,27 @@ impl Engine {
         discard_unsaved: bool,
     ) -> Result<Value, CoreError> {
         let artifact: Artifact = serde_json::from_value(read_json(&path, MAX_PROJECT_BYTES)?)?;
-        if artifact.kind == "media" {
-            self.lock().unsaved_work_guard(discard_unsaved)?;
-        }
-        let chat_result = self.apply_artifact(artifact, None, None, None)?;
+        let chat_result = self.apply_artifact(
+            artifact,
+            ArtifactContext {
+                discard_unsaved,
+                ..ArtifactContext::default()
+            },
+        )?;
         Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
     }
 
     fn apply_artifact(
         &self,
         artifact: Artifact,
-        generation: Option<u64>,
-        cancel: Option<&AtomicBool>,
-        completion: Option<JobCompletion<'_>>,
+        context: ArtifactContext<'_>,
     ) -> Result<Option<ChatResult>, CoreError> {
+        let ArtifactContext {
+            generation,
+            cancel,
+            completion,
+            discard_unsaved,
+        } = context;
         if artifact.format_version != 1 {
             return Err(CoreError::new(
                 ErrorCode::UnsupportedVersion,
@@ -467,17 +483,23 @@ impl Engine {
         }
         let media = artifact.kind == "media";
         let mut chat_result = None;
+        if media && completion.is_none() {
+            state.unsaved_work_guard(discard_unsaved)?;
+        }
         // A media result replaces the project. Unsaved edits made after the
         // job started were not covered by the start-time confirmation.
         if media
             && let Some(completion) = &completion
-            && let Some(revision) = state.media_guards.get(completion.id)
-            && *revision != state.project_revision
-            && state.dirty()
+            && let Some(guard) = state.media_guards.get(completion.id)
+            && ((guard.revision != state.project_revision && state.dirty())
+                || state
+                    .controls
+                    .keys()
+                    .any(|id| id != completion.id && !guard.approved_jobs.contains(id)))
         {
             return Err(CoreError::new(
                 ErrorCode::Conflict,
-                "The project changed while the media job ran. Save or discard it, then import again.",
+                "The project changed or another job started while the media job ran. Save or discard it, then import again.",
             ));
         }
         let mut project = state.project.clone();
@@ -620,7 +642,7 @@ impl Engine {
             request.operation,
             HelperOperation::ProbeMedia | HelperOperation::DownloadVod
         );
-        let (source_id, generation, duration_ms, config, project_revision) = {
+        let (source_id, generation, duration_ms, config) = {
             let state = self.lock();
             if state.jobs_shutdown {
                 return Err(CoreError::new(
@@ -648,7 +670,6 @@ impl Engine {
                 state.generation,
                 state.project.duration_ms,
                 state.helper_config.clone(),
-                state.project_revision,
             )
         };
         if !matches!(
@@ -701,45 +722,10 @@ impl Engine {
         object.insert("duration_ms".into(), json!(duration_ms));
         atomic_json(&request_path, &payload)?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job_source_id = source_id.clone();
-        {
-            let mut state = self.lock();
-            if state.jobs_shutdown {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
-                    "The application is shutting down",
-                ));
-            }
-            if state.generation != generation || state.project.id != source_id {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
-                    "The active source changed before the job could start",
-                ));
-            }
-            state.controls.insert(id.clone(), cancel.clone());
-            if replaces_project {
-                state.media_guards.insert(id.clone(), project_revision);
-            }
-            state.jobs.push(Job {
-                id: id.clone(),
-                source_id,
-                operation: request.operation,
-                status: JobStatus::Queued,
-                started_at_ms: now_ms(),
-                finished_at_ms: None,
-                diagnostics: String::new(),
-                progress: None,
-                chat_result: None,
-                error: None,
-                artifact_path: None,
-            });
-            state.revision = state.revision.wrapping_add(1);
-        }
-        let engine = self.clone();
         let execution = JobExecution {
             id: id.clone(),
             request,
-            source_id: job_source_id,
+            source_id,
             config,
             request_path,
             artifact_path,
@@ -747,6 +733,8 @@ impl Engine {
             duration_ms,
             cancel,
         };
+        self.register_job(&execution)?;
+        let engine = self.clone();
         let thread_result = thread::Builder::new()
             .name(format!("cliptit-job-{id}"))
             .spawn(move || {
@@ -775,6 +763,60 @@ impl Engine {
             );
         }
         Ok(json!({"job_id":id}))
+    }
+
+    fn register_job(&self, execution: &JobExecution) -> Result<(), CoreError> {
+        let JobExecution {
+            id,
+            request,
+            source_id,
+            generation,
+            cancel,
+            ..
+        } = execution;
+        let replaces_project = matches!(
+            request.operation,
+            HelperOperation::ProbeMedia | HelperOperation::DownloadVod
+        );
+        {
+            let mut state = self.lock();
+            if state.jobs_shutdown {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The application is shutting down",
+                ));
+            }
+            if state.generation != *generation || state.project.id != *source_id {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The active source changed before the job could start",
+                ));
+            }
+            if replaces_project {
+                state.unsaved_work_guard(request.discard_unsaved)?;
+                let guard = MediaGuard {
+                    revision: state.project_revision,
+                    approved_jobs: state.controls.keys().cloned().collect(),
+                };
+                state.media_guards.insert(id.clone(), guard);
+            }
+            state.controls.insert(id.clone(), cancel.clone());
+            state.jobs.push(Job {
+                id: id.clone(),
+                source_id: source_id.clone(),
+                operation: request.operation,
+                status: JobStatus::Queued,
+                started_at_ms: now_ms(),
+                finished_at_ms: None,
+                diagnostics: String::new(),
+                progress: None,
+                chat_result: None,
+                error: None,
+                artifact_path: None,
+            });
+            state.revision = state.revision.wrapping_add(1);
+        }
+        Ok(())
     }
 
     fn run_helper(&self, execution: &JobExecution) -> Result<(), (CoreError, String)> {
@@ -953,13 +995,16 @@ impl Engine {
         }
         self.apply_artifact(
             artifact,
-            Some(*generation),
-            Some(cancel),
-            Some(JobCompletion {
-                id,
-                diagnostics: &diagnostics,
-                artifact_path,
-            }),
+            ArtifactContext {
+                generation: Some(*generation),
+                cancel: Some(cancel),
+                completion: Some(JobCompletion {
+                    id,
+                    diagnostics: &diagnostics,
+                    artifact_path,
+                }),
+                discard_unsaved: request.discard_unsaved,
+            },
         )
         .map_err(|error| (error, diagnostics.clone()))?;
         Ok(())
@@ -1306,5 +1351,146 @@ mod diagnostics_tests {
         let retained = buffer.lock().unwrap().diagnostics();
         assert_eq!(retained.len(), 32 * 1_024);
         assert!(retained.ends_with("model failed near source end\n"));
+    }
+}
+
+#[cfg(test)]
+mod replacement_commit_tests {
+    use super::*;
+
+    fn engine() -> Engine {
+        Engine::new(Project {
+            duration_ms: 1_000,
+            ..Project::default()
+        })
+    }
+
+    fn execution(
+        engine: &Engine,
+        id: &str,
+        operation: HelperOperation,
+        discard_unsaved: bool,
+    ) -> JobExecution {
+        let state = engine.lock();
+        let mut request = JobRequest::new(operation);
+        request.discard_unsaved = discard_unsaved;
+        JobExecution {
+            id: id.into(),
+            request,
+            source_id: state.project.id.clone(),
+            config: HelperConfig::default(),
+            request_path: PathBuf::new(),
+            artifact_path: PathBuf::from("unused-artifact.json"),
+            generation: state.generation,
+            duration_ms: state.project.duration_ms,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn media(engine: &Engine, path: &Path) -> Artifact {
+        Artifact {
+            format_version: 1,
+            kind: "media".into(),
+            source_id: engine.snapshot().project.id,
+            data: json!({"media_path":path,"duration_ms":1000,"title":"replacement"}),
+            error: None,
+        }
+    }
+
+    fn media_file() -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cliptit-replacement-{}.mp4", random_id().unwrap()));
+        fs::write(&path, b"local media fixture").unwrap();
+        path
+    }
+
+    #[test]
+    fn manual_media_commit_rechecks_unsaved_work_after_preflight() {
+        let engine = engine();
+        engine.lock().unsaved_work_guard(false).unwrap();
+        let file = media_file();
+        engine
+            .execute_json(json!({"command":"add_marker","start_ms":10,"end_ms":20,"label":"keep"}))
+            .unwrap();
+        let before = engine.snapshot().project;
+        let error = engine
+            .apply_artifact(media(&engine, &file), ArtifactContext::default())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.details.unwrap()["reason"], "unsaved_work");
+        assert_eq!(engine.snapshot().project, before);
+        engine
+            .apply_artifact(
+                media(&engine, &file),
+                ArtifactContext {
+                    discard_unsaved: true,
+                    ..ArtifactContext::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.snapshot().project.title, "replacement");
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn media_registration_rechecks_jobs_that_started_during_preparation() {
+        let engine = engine();
+        let media = execution(&engine, "media", HelperOperation::ProbeMedia, false);
+        engine.lock().unsaved_work_guard(false).unwrap();
+        let peer = execution(&engine, "peer", HelperOperation::Waveform, false);
+        engine.register_job(&peer).unwrap();
+        let error = engine.register_job(&media).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.details.unwrap()["active_jobs"], 1);
+        assert!(!engine.lock().controls.contains_key("media"));
+        assert!(!peer.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn media_completion_preserves_jobs_started_after_registration() {
+        let engine = engine();
+        let peer = execution(&engine, "approved", HelperOperation::Waveform, false);
+        engine.register_job(&peer).unwrap();
+        let media_job = execution(&engine, "media", HelperOperation::ProbeMedia, true);
+        engine.register_job(&media_job).unwrap();
+        let later = execution(&engine, "later", HelperOperation::Waveform, false);
+        engine.register_job(&later).unwrap();
+        let before = engine.snapshot().project;
+        let file = media_file();
+        let context = || ArtifactContext {
+            generation: Some(media_job.generation),
+            cancel: Some(&media_job.cancel),
+            completion: Some(JobCompletion {
+                id: "media",
+                diagnostics: "",
+                artifact_path: &media_job.artifact_path,
+            }),
+            discard_unsaved: true,
+        };
+        let error = engine
+            .apply_artifact(media(&engine, &file), context())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(engine.snapshot().project, before);
+        assert!(!peer.cancel.load(Ordering::Acquire));
+        assert!(!later.cancel.load(Ordering::Acquire));
+        // Once that peer finishes, only the jobs approved at registration remain.
+        engine.finish_job("later", JobStatus::Succeeded, String::new(), None, None);
+        engine
+            .apply_artifact(media(&engine, &file), context())
+            .unwrap();
+        assert_eq!(engine.snapshot().project.title, "replacement");
+        assert!(peer.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            engine
+                .status()
+                .jobs
+                .iter()
+                .find(|job| job.id == "media")
+                .unwrap()
+                .status,
+            JobStatus::Succeeded
+        );
+        fs::remove_file(file).unwrap();
     }
 }

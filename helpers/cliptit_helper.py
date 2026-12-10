@@ -995,7 +995,9 @@ def create_playback_proxy(source: Path, output: Path, metadata: dict, origin: De
         # 192 kb/s after silence. The fast coder avoids that rate-control loop
         # while keeping the same source-clock padding and internal gaps.
         args += ["-af", audio_filters(origin, duration_ms, 48000), "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
-    args += ["-t", duration, "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
+    # These complete files are played locally. Keep the MP4 index at the end
+    # so there is no faststart relocation pass with no encoded-time progress.
+    args += ["-t", duration, "-progress", "pipe:1", "-nostats", str(output)]
     emit("progress", phase="playback_proxy", duration_ms=duration_ms)
     process = start_process(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert process.stdout is not None and process.stderr is not None

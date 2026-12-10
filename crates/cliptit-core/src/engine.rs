@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     time::Instant,
@@ -248,6 +248,11 @@ pub struct Engine {
     pub(crate) inner: Arc<Mutex<State>>,
 }
 
+pub(crate) struct MediaGuard {
+    pub revision: u64,
+    pub approved_jobs: HashSet<String>,
+}
+
 pub(crate) struct State {
     pub project: Project,
     pub transport: Transport,
@@ -266,7 +271,8 @@ pub(crate) struct State {
     pub saved_revision: Option<u64>,
     pub(crate) recovery: Option<Recovery>,
     /// Project revision at the start of each media job that replaces the project.
-    pub media_guards: HashMap<String, u64>,
+    pub media_guards: HashMap<String, MediaGuard>,
+    pub save_gate: Arc<Mutex<()>>,
     project_path: Option<String>,
     last_clock: Instant,
     precise_position_ms: f64,
@@ -475,6 +481,7 @@ impl Engine {
             saved_revision: Some(0),
             recovery: None,
             media_guards: HashMap::new(),
+            save_gate: Arc::new(Mutex::new(())),
             project_path: None,
             last_clock: Instant::now(),
             precise_position_ms: 0.0,
@@ -521,6 +528,35 @@ impl Engine {
         self.execute(serde_json::from_value(command)?)
     }
 
+    fn save_project_with(
+        &self,
+        path: Option<String>,
+        write: impl FnOnce(&Project, &str) -> Result<(), CoreError>,
+    ) -> Result<Value, CoreError> {
+        let gate = self.lock().save_gate.clone();
+        let _serial = gate.lock().unwrap_or_else(|error| error.into_inner());
+        let (project, generation, revision, path) = {
+            let state = self.lock();
+            let path = path.or_else(|| state.project_path.clone()).ok_or_else(|| {
+                CoreError::validation("SaveProject requires a path for a new project")
+            })?;
+            (
+                state.project.clone(),
+                state.generation,
+                state.project_revision,
+                path,
+            )
+        };
+        // Serialize saves, but allow edits and playback during file IO.
+        write(&project, &path)?;
+        let mut state = self.lock();
+        if state.generation == generation {
+            state.project_path = Some(path.clone());
+            state.mark_saved(revision);
+        }
+        Ok(json!({"path":path,"dirty":state.dirty()}))
+    }
+
     pub fn execute(&self, command: Command) -> Result<Value, CoreError> {
         // File IO and helper work run without the state lock.
         match command {
@@ -552,28 +588,7 @@ impl Engine {
                 Ok(serde_json::to_value(state.snapshot())?)
             }
             Command::SaveProject { path } => {
-                let (project, generation, revision, path) = {
-                    let state = self.lock();
-                    let path = path.or_else(|| state.project_path.clone()).ok_or_else(|| {
-                        CoreError::validation("SaveProject requires a path for a new project")
-                    })?;
-                    (
-                        state.project.clone(),
-                        state.generation,
-                        state.project_revision,
-                        path,
-                    )
-                };
-                project.save(&path)?;
-                let mut state = self.lock();
-                if state.generation == generation {
-                    if state.project_path.as_ref() != Some(&path) {
-                        state.project_path = Some(path.clone());
-                    }
-                    // Edits made while the file was written keep the project dirty.
-                    state.mark_saved(revision);
-                }
-                Ok(json!({"path":path,"dirty":state.dirty()}))
+                self.save_project_with(path, |project, path| project.save(path))
             }
             Command::ImportMedia {
                 path,
@@ -1156,4 +1171,74 @@ fn search(
         limit,
         hits,
     })
+}
+
+#[cfg(test)]
+mod save_order_tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn concurrent_saves_publish_files_and_saved_revisions_in_the_same_order() {
+        let engine = Engine::new(Project {
+            duration_ms: 1_000,
+            ..Project::default()
+        });
+        engine
+            .execute_json(json!({"command":"add_marker","start_ms":10,"end_ms":20,"label":"first"}))
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("cliptit-save-order-{}.json", random_id().unwrap()));
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_engine = engine.clone();
+        let first_path = path.to_string_lossy().into_owned();
+        let first = thread::spawn(move || {
+            first_engine
+                .save_project_with(Some(first_path), |project, path| {
+                    assert_eq!(project.markers.len(), 1);
+                    captured_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    project.save(path)
+                })
+                .unwrap()
+        });
+        captured_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // The file write is blocked, but edits must still acquire state.
+        engine
+            .execute_json(
+                json!({"command":"add_marker","start_ms":30,"end_ms":40,"label":"second"}),
+            )
+            .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (second_capture_tx, second_capture_rx) = mpsc::channel();
+        let second_engine = engine.clone();
+        let second_path = path.to_string_lossy().into_owned();
+        let second = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            second_engine
+                .save_project_with(Some(second_path), |project, path| {
+                    second_capture_tx.send(project.markers.len()).unwrap();
+                    project.save(path)
+                })
+                .unwrap()
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let premature = second_capture_rx
+            .recv_timeout(Duration::from_millis(300))
+            .ok();
+        release_tx.send(()).unwrap();
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        assert_eq!(
+            premature, None,
+            "the second save must wait before capturing the project"
+        );
+        assert_eq!(second_capture_rx.recv().unwrap(), 2);
+        assert_eq!(first_result["dirty"], true);
+        assert_eq!(second_result["dirty"], false);
+        assert!(!engine.status().dirty);
+        assert_eq!(Project::load(&path).unwrap(), engine.snapshot().project);
+        std::fs::remove_file(path).unwrap();
+    }
 }
