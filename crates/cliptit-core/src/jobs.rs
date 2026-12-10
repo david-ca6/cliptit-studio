@@ -12,11 +12,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug)]
@@ -236,6 +236,78 @@ pub enum JobStatus {
     Stale,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPhase {
+    Starting,
+    Download,
+    LoadModel,
+    Decode,
+    Transcribe,
+    Classify,
+    Chat,
+    PlaybackProxy,
+    Finalize,
+}
+
+/// Measured work only. An absent processed_ms means the phase is indeterminate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JobProgress {
+    pub phase: JobPhase,
+    pub processed_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub messages: Option<u64>,
+    pub chunks_processed: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ChatResult {
+    pub availability: Option<String>,
+    pub message_count: u64,
+    pub skipped_without_source_time: u64,
+    pub duplicate_messages: u64,
+    pub skipped_outside_source: u64,
+    pub limited: bool,
+    pub existing_chat_preserved: bool,
+}
+
+impl ChatResult {
+    pub fn summary(&self) -> String {
+        let mut message = if self.message_count > 0 {
+            format!("Imported {} replay chat messages.", self.message_count)
+        } else if self.skipped_outside_source > 0 {
+            "No replay chat messages fall inside the source duration.".into()
+        } else if self.skipped_without_source_time > 0 {
+            "No replay chat messages have usable source timestamps.".into()
+        } else {
+            "Replay chat is empty or unavailable.".into()
+        };
+        if self.skipped_outside_source > 0 {
+            message.push_str(&format!(
+                " Skipped {} outside the source.",
+                self.skipped_outside_source
+            ));
+        }
+        if self.skipped_without_source_time > 0 {
+            message.push_str(&format!(
+                " Skipped {} without source timestamps.",
+                self.skipped_without_source_time
+            ));
+        }
+        if self.duplicate_messages > 0 {
+            message.push_str(&format!(" Removed {} duplicates.", self.duplicate_messages));
+        }
+        if self.limited {
+            message.push_str(" Retrieval used a message limit.");
+        }
+        if self.existing_chat_preserved {
+            message.push_str(" Existing chat was kept.");
+        }
+        message
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Job {
     pub id: String,
@@ -245,6 +317,10 @@ pub struct Job {
     pub started_at_ms: u64,
     pub finished_at_ms: Option<u64>,
     pub diagnostics: String,
+    #[serde(default)]
+    pub progress: Option<JobProgress>,
+    #[serde(default)]
+    pub chat_result: Option<ChatResult>,
     pub error: Option<CoreError>,
     pub artifact_path: Option<String>,
 }
@@ -257,6 +333,7 @@ struct JobExecution {
     request_path: PathBuf,
     artifact_path: PathBuf,
     generation: u64,
+    duration_ms: u64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -302,6 +379,8 @@ fn helper_error(error: Value) -> CoreError {
 #[derive(Deserialize)]
 struct ChatData {
     chat: Vec<ChatMessage>,
+    #[serde(flatten)]
+    result: ChatResult,
 }
 #[derive(Deserialize)]
 struct TranscriptData {
@@ -336,8 +415,8 @@ struct MediaData {
 impl Engine {
     pub(crate) fn import_artifact(&self, path: PathBuf) -> Result<Value, CoreError> {
         let artifact: Artifact = serde_json::from_value(read_json(&path, MAX_PROJECT_BYTES)?)?;
-        self.apply_artifact(artifact, None, None, None)?;
-        Ok(json!({"path":path,"revision":self.snapshot().revision}))
+        let chat_result = self.apply_artifact(artifact, None, None, None)?;
+        Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
     }
 
     fn apply_artifact(
@@ -346,7 +425,7 @@ impl Engine {
         generation: Option<u64>,
         cancel: Option<&AtomicBool>,
         completion: Option<JobCompletion<'_>>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<ChatResult>, CoreError> {
         if artifact.format_version != 1 {
             return Err(CoreError::new(
                 ErrorCode::UnsupportedVersion,
@@ -370,6 +449,7 @@ impl Engine {
         }
         let mut project = state.project.clone();
         let media = artifact.kind == "media";
+        let mut chat_result = None;
         match artifact.kind.as_str() {
             "media" => {
                 let data: MediaData = serde_json::from_value(artifact.data)?;
@@ -396,7 +476,14 @@ impl Engine {
                 };
             }
             "chat" => {
-                project.chat = serde_json::from_value::<ChatData>(artifact.data)?.chat;
+                let mut data: ChatData = serde_json::from_value(artifact.data)?;
+                data.result.message_count = data.chat.len() as u64;
+                data.result.existing_chat_preserved =
+                    data.chat.is_empty() && !project.chat.is_empty();
+                if !data.chat.is_empty() {
+                    project.chat = data.chat;
+                }
+                chat_result = Some(data.result);
             }
             "transcript" => {
                 let data: TranscriptData = serde_json::from_value(artifact.data)?;
@@ -428,11 +515,16 @@ impl Engine {
         }
         if media {
             state.replace_project(project, None);
-        } else {
+        } else if chat_result
+            .as_ref()
+            .is_none_or(|result| result.message_count > 0)
+        {
             state.project = project;
             state.rebuild_index();
             state.revision = state.revision.wrapping_add(1);
             state.project_revision = state.project_revision.wrapping_add(1);
+        } else if completion.is_some() {
+            state.revision = state.revision.wrapping_add(1);
         }
         if let Some(completion) = completion
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == completion.id)
@@ -440,10 +532,11 @@ impl Engine {
             job.status = JobStatus::Succeeded;
             job.finished_at_ms = Some(now_ms());
             job.diagnostics = completion.diagnostics.into();
+            job.chat_result = chat_result.clone();
             job.error = None;
             job.artifact_path = Some(completion.artifact_path.to_string_lossy().into_owned());
         }
-        Ok(())
+        Ok(chat_result)
     }
 
     pub(crate) fn start_job(&self, mut request: JobRequest) -> Result<Value, CoreError> {
@@ -543,6 +636,8 @@ impl Engine {
                 started_at_ms: now_ms(),
                 finished_at_ms: None,
                 diagnostics: String::new(),
+                progress: None,
+                chat_result: None,
                 error: None,
                 artifact_path: None,
             });
@@ -557,6 +652,7 @@ impl Engine {
             request_path,
             artifact_path,
             generation,
+            duration_ms,
             cancel,
         };
         let thread_result = thread::Builder::new()
@@ -598,6 +694,7 @@ impl Engine {
             request_path,
             artifact_path,
             generation,
+            duration_ms,
             cancel,
         } = execution;
         if cancel.load(Ordering::Acquire) {
@@ -666,24 +763,42 @@ impl Engine {
             .map_err(|error| (error.into(), String::new()))?;
         {
             let mut state = self.lock();
-            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *id) {
+            if !cancel.load(Ordering::Acquire)
+                && state.generation == *generation
+                && let Some(job) = state.jobs.iter_mut().find(|job| job.id == *id)
+            {
                 job.status = JobStatus::Running;
+                job.progress = Some(JobProgress {
+                    phase: JobPhase::Starting,
+                    processed_ms: None,
+                    duration_ms: None,
+                    messages: None,
+                    chunks_processed: None,
+                });
                 state.revision = state.revision.wrapping_add(1);
             }
         }
-        // Drain both streams to prevent pipe backpressure. Retain bounded diagnostics only.
-        let stdout = child
-            .stdout
-            .take()
-            .map(|reader| thread::spawn(move || bounded_output(reader)));
-        let stderr = child
-            .stderr
-            .take()
-            .map(|reader| thread::spawn(move || bounded_output(reader)));
+        // Readers never acquire the engine lock or wait for a consumer/channel.
+        // Coalesce updates in one bounded buffer, then publish at most four times a second.
+        let output = Arc::new(Mutex::new(LiveOutput::default()));
+        let stdout = child.stdout.take().map(|mut reader| {
+            thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()))
+        });
+        let stderr = child.stderr.take().map(|reader| {
+            let output = output.clone();
+            let operation = request.operation;
+            let duration_ms = *duration_ms;
+            thread::spawn(move || read_diagnostics(reader, &output, operation, duration_ms))
+        });
+        let mut last_update = Instant::now() - LIVE_UPDATE_INTERVAL;
         let status = loop {
             if cancel.load(Ordering::Acquire) {
                 terminate_helper(&mut child);
                 break child.wait();
+            }
+            if last_update.elapsed() >= LIVE_UPDATE_INTERVAL {
+                self.publish_job_output(execution, &output);
+                last_update = Instant::now();
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -702,10 +817,13 @@ impl Engine {
         unsafe {
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
-        let diagnostics = stderr
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
+        let _ = stderr.map(|reader| reader.join());
         let _ = stdout.and_then(|reader| reader.join().ok());
+        self.publish_job_output(execution, &output);
+        let diagnostics = output
+            .lock()
+            .expect("Job output lock poisoned")
+            .diagnostics();
         let status = status.map_err(|error| (error.into(), diagnostics.clone()))?;
         if cancel.load(Ordering::Acquire) {
             return Err((
@@ -751,6 +869,36 @@ impl Engine {
         )
         .map_err(|error| (error, diagnostics.clone()))?;
         Ok(())
+    }
+
+    fn publish_job_output(&self, execution: &JobExecution, output: &Mutex<LiveOutput>) {
+        let update = {
+            let Ok(mut output) = output.try_lock() else {
+                return;
+            };
+            if !output.dirty {
+                return;
+            }
+            output.dirty = false;
+            (output.diagnostics(), output.progress.clone())
+        };
+        let mut state = self.lock();
+        if execution.cancel.load(Ordering::Acquire)
+            || state.generation != execution.generation
+            || state.project.id != execution.source_id
+        {
+            return;
+        }
+        if let Some(job) = state.jobs.iter_mut().find(|job| job.id == execution.id)
+            && job.status == JobStatus::Running
+            && (job.diagnostics != update.0 || (update.1.is_some() && job.progress != update.1))
+        {
+            job.diagnostics = update.0;
+            if update.1.is_some() {
+                job.progress = update.1;
+            }
+            state.revision = state.revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn cancel_job(&self, id: &str) -> Result<Value, CoreError> {
@@ -844,33 +992,223 @@ fn terminate_helper(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-fn bounded_output(mut reader: impl Read) -> String {
-    let mut bytes = [0; 4_096];
-    let mut retained = Vec::new();
-    loop {
-        match reader.read(&mut bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                // Keep recent progress and terminal failures after long jobs.
-                let excess = retained
-                    .len()
-                    .saturating_add(count)
-                    .saturating_sub(32 * 1_024);
-                retained.drain(..excess);
-                retained.extend_from_slice(&bytes[..count]);
+const MAX_DIAGNOSTIC_BYTES: usize = 32 * 1_024;
+const MAX_PROGRESS_LINE_BYTES: usize = 8 * 1_024;
+const LIVE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct LiveOutput {
+    tail: Vec<u8>,
+    line: Vec<u8>,
+    oversized_line: bool,
+    progress: Option<JobProgress>,
+    dirty: bool,
+}
+
+impl LiveOutput {
+    fn push(&mut self, bytes: &[u8], operation: HelperOperation, duration_ms: u64) {
+        let excess = self
+            .tail
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(MAX_DIAGNOSTIC_BYTES);
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(MAX_DIAGNOSTIC_BYTES)..]);
+        self.dirty = true;
+        for &byte in bytes {
+            if byte == b'\n' {
+                if !self.oversized_line
+                    && let Some(progress) = parse_progress(&self.line, operation, duration_ms)
+                {
+                    self.progress = Some(progress);
+                }
+                self.line.clear();
+                self.oversized_line = false;
+            } else if !self.oversized_line {
+                if self.line.len() < MAX_PROGRESS_LINE_BYTES {
+                    self.line.push(byte);
+                } else {
+                    self.line.clear();
+                    self.oversized_line = true;
+                }
             }
         }
     }
-    String::from_utf8_lossy(&retained).into_owned()
+
+    fn diagnostics(&self) -> String {
+        // Lossy decoding can expand invalid bytes. Bound the resulting UTF-8 too.
+        let mut text = String::from_utf8_lossy(&self.tail).into_owned();
+        if text.len() > MAX_DIAGNOSTIC_BYTES {
+            let mut start = text.len() - MAX_DIAGNOSTIC_BYTES;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text.drain(..start);
+        }
+        text
+    }
+}
+
+fn parse_progress(
+    line: &[u8],
+    operation: HelperOperation,
+    duration_ms: u64,
+) -> Option<JobProgress> {
+    let record: Value = serde_json::from_slice(line).ok()?;
+    if record["format_version"].as_u64() != Some(1)
+        || !matches!(
+            record["helper"].as_str(),
+            Some("ClipTit helper" | "cliptit-asr")
+        )
+        || record["event"] != "progress"
+    {
+        return None;
+    }
+    let phase = match record["phase"].as_str() {
+        Some("download") => JobPhase::Download,
+        Some("load_model") => JobPhase::LoadModel,
+        Some("decode") => JobPhase::Decode,
+        Some("transcribe") => JobPhase::Transcribe,
+        Some("classify") => JobPhase::Classify,
+        Some("chat") => JobPhase::Chat,
+        Some("playback_proxy") => JobPhase::PlaybackProxy,
+        Some("finalize") => JobPhase::Finalize,
+        Some(_) => return None,
+        None => match operation {
+            HelperOperation::ProbeMedia | HelperOperation::Waveform => JobPhase::Decode,
+            HelperOperation::DownloadVod => JobPhase::Download,
+            HelperOperation::DownloadChat => JobPhase::Chat,
+            HelperOperation::Transcribe => JobPhase::Transcribe,
+            HelperOperation::Classify => JobPhase::Classify,
+        },
+    };
+    let indeterminate = matches!(phase, JobPhase::LoadModel | JobPhase::Download);
+    let processed_ms = (!indeterminate)
+        .then(|| {
+            record["processed_ms"]
+                .as_u64()
+                .or_else(|| record["decoded_ms"].as_u64())
+        })
+        .flatten();
+    let total = (!indeterminate)
+        .then(|| {
+            record["duration_ms"]
+                .as_u64()
+                .filter(|&ms| ms > 0)
+                .or((duration_ms > 0).then_some(duration_ms))
+        })
+        .flatten();
+    Some(JobProgress {
+        phase,
+        processed_ms,
+        duration_ms: total,
+        messages: record["messages"].as_u64(),
+        chunks_processed: record["chunks_processed"].as_u64(),
+    })
+}
+
+fn read_diagnostics(
+    mut reader: impl Read,
+    output: &Mutex<LiveOutput>,
+    operation: HelperOperation,
+    duration_ms: u64,
+) {
+    let mut bytes = [0; 4_096];
+    loop {
+        match reader.read(&mut bytes) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                output.lock().expect("Job output lock poisoned").push(
+                    &bytes[..count],
+                    operation,
+                    duration_ms,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_jsonl_recovers_after_native_logs_and_oversized_lines() {
+        let mut output = LiveOutput::default();
+        let native = b"ggml: loading weights\nnot json\n\xff\xfe\n";
+        output.push(native, HelperOperation::Transcribe, 9_000);
+        let record = br#"{"format_version":1,"helper":"cliptit-asr","event":"progress","phase":"load_model","processed_ms":100}"#;
+        for byte in record {
+            output.push(&[*byte], HelperOperation::Transcribe, 9_000);
+        }
+        output.push(b"\n", HelperOperation::Transcribe, 9_000);
+        let loading = output.progress.clone().unwrap();
+        assert_eq!(loading.phase, JobPhase::LoadModel);
+        assert_eq!((loading.processed_ms, loading.duration_ms), (None, None));
+        output.push(&vec![b'x'; 100_000], HelperOperation::Transcribe, 9_000);
+        assert!(output.line.is_empty());
+        output.push(b"\n{\"format_version\":1,\"helper\":\"ClipTit helper\",\"event\":\"progress\",\"decoded_ms\":1234}\n", HelperOperation::Transcribe, 9_000);
+        let measured = output.progress.clone().unwrap();
+        assert_eq!(measured.phase, JobPhase::Transcribe);
+        assert_eq!(
+            (measured.processed_ms, measured.duration_ms),
+            (Some(1234), Some(9_000))
+        );
+        assert!(output.tail.len() <= MAX_DIAGNOSTIC_BYTES);
+        output.push(&vec![0xff; 40_000], HelperOperation::Transcribe, 0);
+        assert!(output.diagnostics().len() <= MAX_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn unrelated_or_malformed_records_cannot_set_progress() {
+        for record in [
+            json!({"event":"progress","processed_ms":5}),
+            json!({"format_version":2,"helper":"cliptit-asr","event":"progress"}),
+            json!({"format_version":1,"helper":"another tool","event":"progress"}),
+            json!({"format_version":1,"helper":"cliptit-asr","event":"diagnostic","processed_ms":5}),
+            json!({"format_version":1,"helper":"cliptit-asr","event":"progress","phase":"unknown"}),
+            json!([1, 2]),
+        ] {
+            assert!(
+                parse_progress(
+                    &serde_json::to_vec(&record).unwrap(),
+                    HelperOperation::Waveform,
+                    0
+                )
+                .is_none()
+            );
+        }
+        let record = json!({"format_version":1,"helper":"cliptit-asr","event":"progress","processed_ms":-1,"duration_ms":"NaN","messages":1.5});
+        let progress = parse_progress(
+            &serde_json::to_vec(&record).unwrap(),
+            HelperOperation::Waveform,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                progress.processed_ms,
+                progress.duration_ms,
+                progress.messages
+            ),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn long_jobs_keep_the_terminal_error_in_bounded_diagnostics() {
         let mut output = vec![b'.'; 100_000];
         output.extend_from_slice(b"\nmodel failed near source end\n");
-        let retained = super::bounded_output(std::io::Cursor::new(output));
+        let buffer = std::sync::Mutex::new(super::LiveOutput::default());
+        super::read_diagnostics(
+            std::io::Cursor::new(output),
+            &buffer,
+            super::HelperOperation::Transcribe,
+            0,
+        );
+        let retained = buffer.lock().unwrap().diagnostics();
         assert_eq!(retained.len(), 32 * 1_024);
         assert!(retained.ends_with("model failed near source end\n"));
     }

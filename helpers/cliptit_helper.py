@@ -514,7 +514,6 @@ def download_chat(request: dict, directory: Path, stack: contextlib.ExitStack) -
         strict_int(limit, "limit", 1, 10000000)
     skipped = 0
     duplicates = 0
-    received = 0
     outside_source = 0
     # No cookies, credential files, or user-controlled helper arguments are passed.
     downloader = module.ChatDownloader()
@@ -525,6 +524,9 @@ def download_chat(request: dict, directory: Path, stack: contextlib.ExitStack) -
     try:
         chat = downloader.get_chat(**options)
         for index, message in enumerate(chat):
+            if (index + 1) % 1000 == 0:
+                database.commit()
+                emit("progress", phase="chat", messages=index + 1)
             normalized = normalize_chat(message, index)
             if normalized is None:
                 skipped += 1
@@ -536,10 +538,6 @@ def download_chat(request: dict, directory: Path, stack: contextlib.ExitStack) -
                                         (normalized["id"], normalized["time_ms"], json.dumps(normalized, ensure_ascii=True)))
             if inserted.rowcount == 0:
                 duplicates += 1
-            received += 1
-            if received % 1000 == 0:
-                database.commit()
-                emit("progress", messages=received)
     except Exception as exc:
         if isinstance(exc, HelperError):
             raise
@@ -550,7 +548,8 @@ def download_chat(request: dict, directory: Path, stack: contextlib.ExitStack) -
     return {"chat": messages, "message_count": messages.count, "skipped_without_source_time": skipped,
             "duplicate_messages": duplicates,
             "skipped_outside_source": outside_source,
-            "availability": "available" if messages.count else "empty_or_unavailable",
+            "availability": ("available" if messages.count else "outside_source" if outside_source
+                             else "no_source_time" if skipped else "empty_or_unavailable"),
             "limited": limit is not None, "provider_url": url, "chat_delay_ms": 0, "synthetic": False}
 
 
@@ -911,6 +910,7 @@ def transcribe(request: dict, directory: Path, stack: contextlib.ExitStack) -> d
         offset_ms = frames * 1000 // SAMPLE_RATE
         samples = len(raw) // bytes_per_sample
         duration_ms = (samples * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+        emit("progress", phase="transcribe", processed_ms=offset_ms, chunks_processed=index)
         text, words, alignment = infer(raw, offset_ms, duration_ms)
         correction_count += sum("timestamp_correction" in word for word in words)
         if text and not words:
@@ -923,7 +923,8 @@ def transcribe(request: dict, directory: Path, stack: contextlib.ExitStack) -> d
             spans.append({"id": f"span-{index}", "start_ms": span_start, "end_ms": span_end,
                           "text": str(text), "words": words, **alignment})
         frames += samples
-        emit("progress", decoded_ms=frames * 1000 // SAMPLE_RATE, spans=spans.count)
+        emit("progress", phase="transcribe", processed_ms=frames * 1000 // SAMPLE_RATE,
+             chunks_processed=index + 1, spans=spans.count)
     if not frames:
         raise HelperError("empty_audio", "The source contains no audio samples.")
     meta = provenance(request, model_id, runtime, chunk_ms=chunk_ms, sample_rate=SAMPLE_RATE,
@@ -1050,7 +1051,15 @@ def main(argv: list[str] | None = None) -> int:
             with library_diagnostics():
                 data = OPERATIONS[args.operation](request, directory, stack)
             atomic_result(output, {**envelope, "data": data})
-        emit("complete", operation=args.operation, output_path=str(output))
+        terminal = {}
+        if args.operation == "download-chat":
+            terminal = {key: data[key] for key in ("availability", "message_count", "skipped_without_source_time",
+                                                   "duplicate_messages", "skipped_outside_source", "limited")}
+            terminal["message"] = (f"Replay chat: {data['message_count']} messages; "
+                                   f"{data['skipped_outside_source']} outside the source; "
+                                   f"{data['skipped_without_source_time']} without source timestamps; "
+                                   f"{data['duplicate_messages']} duplicates. Availability: {data['availability']}.")
+        emit("complete", operation=args.operation, output_path=str(output), **terminal)
         return 0
     except Exception as exc:
         if isinstance(exc, HelperError):

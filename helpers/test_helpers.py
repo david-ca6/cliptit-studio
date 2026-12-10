@@ -144,6 +144,40 @@ with helper.library_diagnostics():
             self.assertEqual(options["max_messages"], 6)
             self.assertEqual(result["skipped_outside_source"], 2)
 
+    def test_empty_replay_results_keep_availability_and_skip_counts(self):
+        for upstream, availability in [([], "empty_or_unavailable"),
+                                       ([{"time_in_seconds": 4}], "outside_source"),
+                                       ([{"message": "no source time"}], "no_source_time")]:
+            with self.subTest(availability=availability), tempfile.TemporaryDirectory() as directory, \
+                    contextlib.ExitStack() as stack:
+                downloader = SimpleNamespace(get_chat=lambda **_: iter(upstream), close=lambda: None)
+                with patch.object(helper, "optional_import", return_value=SimpleNamespace(ChatDownloader=lambda: downloader)):
+                    result = helper.download_chat({"url": "https://www.twitch.tv/videos/123", "duration_ms": 3000},
+                                                  Path(directory), stack)
+                self.assertEqual(result["message_count"], 0)
+                self.assertEqual(result["availability"], availability)
+                self.assertEqual(result["skipped_outside_source"], int(availability == "outside_source"))
+                self.assertEqual(result["skipped_without_source_time"], int(availability == "no_source_time"))
+
+    def test_replay_complete_record_keeps_terminal_metadata(self):
+        data = dict(chat=[], availability="outside_source", message_count=0, skipped_outside_source=12,
+                    skipped_without_source_time=3, duplicate_messages=2, limited=True)
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            request = directory / "request.json"
+            request.write_text(json.dumps(dict(format_version=1, source_id="fixture", output_dir=str(directory))))
+            diagnostics = io.StringIO()
+            with patch.dict(helper.OPERATIONS, {"download-chat": lambda *_: data}), \
+                    patch.object(helper, "library_diagnostics", contextlib.nullcontext), \
+                    patch.object(helper, "DIAGNOSTIC_STREAM", diagnostics), patch.object(signal, "signal"):
+                self.assertEqual(helper.main(["download-chat", "--request", str(request), "--output", str(directory / "result.json")]), 0)
+            terminal = json.loads(diagnostics.getvalue().splitlines()[-1])
+            self.assertEqual(terminal["event"], "complete")
+            self.assertEqual(terminal["availability"], "outside_source")
+            self.assertEqual(terminal["skipped_outside_source"], 12)
+            self.assertIn("12 outside the source", terminal["message"])
+            self.assertTrue(terminal["limited"])
+
     def test_vod_adapter_uses_fixed_output_and_argument_arrays(self):
         args_seen = []
 

@@ -14,7 +14,9 @@ pub use engine::{
     Transport,
 };
 pub use error::{CoreError, ErrorCode};
-pub use jobs::{HelperConfig, HelperOperation, Job, JobRequest, JobStatus};
+pub use jobs::{
+    ChatResult, HelperConfig, HelperOperation, Job, JobPhase, JobProgress, JobRequest, JobStatus,
+};
 pub use model::*;
 pub use persistence::{Settings, default_settings_path};
 

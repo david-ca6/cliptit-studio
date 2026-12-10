@@ -106,6 +106,20 @@ inherits the helper's process group. Rust must create that group, send SIGTERM
 to the helper first, then kill the entire group if the helper is blocked in
 native model code. Child processes do not start separate sessions.
 
+Progress records can contain `phase`, integer `processed_ms` (or the older
+`decoded_ms`), `duration_ms`, `messages`, and `chunks_processed`. Phases are
+`download`, `load_model`, `decode`, `transcribe`, `classify`, `chat`,
+`playback_proxy`, and `finalize`. Missing source time means indeterminate work.
+Loading a model never reports a percentage. Source time measures completed
+work, not elapsed wall time. Core also accepts native ASR records with
+`helper: "cliptit-asr"` and tolerates plain native library stderr.
+
+Core keeps the last 32 KiB of diagnostics during and after the job. It parses
+complete JSON lines up to 8 KiB. Invalid UTF-8, malformed JSON, unknown phases,
+and oversized lines remain diagnostics and cannot break the job. Live updates
+are coalesced at 250 ms intervals. Pipe readers do not wait for the UI or hold
+the engine lock. Terminal updates publish the final diagnostic tail.
+
 All source times use integer milliseconds. Ranges are half-open. Conversion
 from provider seconds rounds to the nearest millisecond, with halves rounded
 up. No operation creates word times by dividing a segment.
@@ -207,10 +221,19 @@ or beyond that end are skipped and counted in `skipped_outside_source`.
 }
 ```
 
-An empty successful response reports `empty_or_unavailable`. A provider error
+An empty successful response reports `outside_source` when source-end filtering
+removed messages, `no_source_time` when messages have no usable source times,
+or `empty_or_unavailable` when the provider returned no messages. A provider error
 reports `chat_unavailable` with details. A `limit` from 1 to 10000000 bounds
 upstream retrieval and marks the result as limited. The helper does not apply
 chat delay to saved timestamps.
+
+The `complete` diagnostic record retains availability, counts, the limit flag,
+and a readable summary. Core exposes this metadata as `job.chat_result`, with
+the imported count and `existing_chat_preserved`. An empty chat artifact keeps
+existing chat and does not advance the project revision. A nonempty artifact
+replaces chat after validation. The native inspector explains empty results,
+skipped messages, duplicates, and limited retrieval.
 
 ### Waveform
 

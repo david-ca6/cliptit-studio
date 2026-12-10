@@ -6,6 +6,33 @@ const MONITOR_BG: &str = "#090c10";
 const QUIET: &str = "#64717f";
 const ERROR: &str = "#f09b95";
 
+fn progress_summary(progress: &cliptit_core::JobProgress) -> String {
+    use cliptit_core::JobPhase;
+    let phase = match progress.phase {
+        JobPhase::Starting => "Starting helper",
+        JobPhase::Download => "Downloading source",
+        JobPhase::LoadModel => "Loading model",
+        JobPhase::Decode => "Decoding audio",
+        JobPhase::Transcribe => "Transcribing audio",
+        JobPhase::Classify => "Classifying audio",
+        JobPhase::Chat => "Reading replay chat",
+        JobPhase::PlaybackProxy => "Preparing video preview",
+        JobPhase::Finalize => "Writing result",
+    };
+    let mut text = match (progress.processed_ms, progress.duration_ms) {
+        (Some(ms), Some(total)) => format!("{phase}: {} / {}", format_time(ms), format_time(total)),
+        (Some(ms), None) => format!("{phase}: {}", format_time(ms)),
+        (None, _) => format!("{phase} (indeterminate)"),
+    };
+    if let Some(count) = progress.messages {
+        text.push_str(&format!("; {count} messages"));
+    }
+    if let Some(count) = progress.chunks_processed {
+        text.push_str(&format!("; {count} chunks complete"));
+    }
+    text
+}
+
 fn diagnostic_summary(diagnostics: &str) -> String {
     for line in diagnostics.lines().rev() {
         if let Ok(value) = serde_json::from_str::<Value>(line) {
@@ -505,6 +532,12 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
             .error
             .as_ref()
             .map(|error| error.message.clone())
+            .or_else(|| {
+                job.chat_result
+                    .as_ref()
+                    .map(cliptit_core::ChatResult::summary)
+            })
+            .or_else(|| job.progress.as_ref().map(progress_summary))
             .unwrap_or_else(|| detail.clone());
         let mut item = col()
             .w_full()
@@ -525,16 +558,17 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                     )),
             )
             .child(label(
-                message,
+                message.clone(),
                 10.0,
                 if job.error.is_some() { ERROR } else { MUTED },
             ));
-        if job.error.is_some()
+        if (job.error.is_some()
+            || matches!(
+                job.status,
+                cliptit_core::JobStatus::Queued | cliptit_core::JobStatus::Running
+            ))
             && !detail.is_empty()
-            && job
-                .error
-                .as_ref()
-                .is_none_or(|error| error.message != detail)
+            && message != detail
         {
             item = item.child(label(detail, 10.0, MUTED));
         }
@@ -573,4 +607,48 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn inspector_shows_indeterminate_loading_and_preserved_empty_chat_summary() {
+        let mut state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: PathBuf::from("unused-progress-test-settings.json"),
+            startup_error: None,
+        });
+        state.snapshot.jobs = serde_json::from_value(json!([
+            {"id":"loading","source_id":"demo","operation":"transcribe","status":"running","started_at_ms":0,
+             "finished_at_ms":null,"diagnostics":"ggml: loading local weights","error":null,"artifact_path":null,
+             "progress":{"phase":"load_model","processed_ms":null,"duration_ms":null,"messages":null,"chunks_processed":0}},
+            {"id":"chat","source_id":"demo","operation":"download_chat","status":"succeeded","started_at_ms":0,
+             "finished_at_ms":1,"diagnostics":"","error":null,"artifact_path":null,
+             "chat_result":{"availability":"outside_source","message_count":0,"skipped_outside_source":12,"existing_chat_preserved":true}}
+        ])).unwrap();
+        let mut runtime = Runtime::new(
+            state,
+            |s, _| inspector(s, 360.0, 900.0),
+            (360.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let text = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Loading model (indeterminate)"));
+        assert!(!text.contains('%'));
+        assert!(text.contains("ggml: loading local weights"));
+        assert!(text.contains("Skipped 12 outside the source"));
+        assert!(text.contains("Existing chat was kept"));
+        assert!(runtime.find("cancel-loading").is_some());
+        assert!(runtime.find("cancel-chat").is_none());
+    }
 }

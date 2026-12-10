@@ -109,6 +109,27 @@ Environment variables `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `CL
 
 Jobs run outside the engine lock. The engine writes a versioned request in an application-owned job directory, starts the selected helper, and applies a successful result and terminal job state as one validated mutation. A cancellation acknowledged before that commit prevents the result from applying. Cancellation after completion returns `not_found`. A source ID and generation fence prevent late results from changing a replaced project. Job states are `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `stale`. Diagnostics are bounded to 32 KiB. Failed helper errors retain the provider code, message, and details.
 
+`get_status` and `get_state` include live `job.progress` records:
+
+```json
+{"phase":"transcribe","processed_ms":30000,"duration_ms":90000,"messages":null,"chunks_processed":1}
+```
+
+The record is null before the helper starts. `processed_ms` is measured source
+time, not elapsed wall time. A null value means indeterminate work. Model
+loading reports `phase: "load_model"` with null times. No percentage is
+estimated. Progress and diagnostic changes advance `revision` at most once
+per 250 ms while running, plus job transitions and the terminal flush. They
+do not advance `project_revision`. Cancellation and source replacement fence
+live updates as well as artifact application.
+
+Successful replay jobs retain `chat_result`: availability, imported message
+count, counts for missing source times, duplicates and messages outside the
+source, the retrieval limit flag, and `existing_chat_preserved`. Empty chat
+artifacts keep existing chat and leave `project_revision` unchanged.
+`import_artifact` also returns `chat_result` for a chat artifact. Provider
+failures retain their error details and keep existing chat.
+
 ```json
 {"command":"cancel_job","id":"<job-id>"}
 ```

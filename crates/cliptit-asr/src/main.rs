@@ -1,7 +1,9 @@
 use std::process::ExitCode;
 
 use cliptit_asr::cli::{CliAction, help_text, list_models_text, parse_args, version_text};
-use cliptit_asr::{AsrError, CancelFlag, TranscribeRequest, install_signal_handler, run_and_write};
+use cliptit_asr::{
+    AsrError, CancelFlag, TranscribeRequest, install_signal_handler, run_and_write_with_progress,
+};
 
 fn main() -> ExitCode {
     let action = match parse_args(std::env::args().skip(1)) {
@@ -43,7 +45,16 @@ fn main() -> ExitCode {
                 model_revision: args.model_revision,
             };
 
-            match run_and_write(&request, &args.output, Some(&cancel)) {
+            let mut progress = |progress| {
+                let mut record =
+                    serde_json::to_value(progress).expect("Progress serializes as JSON");
+                record["format_version"] = serde_json::json!(1);
+                record["helper"] = serde_json::json!("cliptit-asr");
+                record["event"] = serde_json::json!("progress");
+                eprintln!("{record}");
+            };
+            match run_and_write_with_progress(&request, &args.output, Some(&cancel), &mut progress)
+            {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(AsrError::Cancelled) => {
                     eprintln!("cliptit-asr: cancelled");

@@ -78,6 +78,8 @@ cliptit-asr \
 ### Process Lifecycle, Diagnostics, and Cancellation
 
 - All diagnostic messages and errors go to `stderr`. `stdout` is reserved for `--help`, `--version`, and `--list-models`.
+- The CLI emits version 1 JSON Lines progress records on `stderr`, using `helper: "cliptit-asr"` and `event: "progress"`. The shared [helper progress contract](helpers.md) defines the fields. `load_model` has no measured source time. `decode` and `transcribe` report completed source milliseconds and `chunks_processed`; `finalize` marks artifact validation and writing. Plain native diagnostics can appear between records. Callers must not assume every stderr line is JSON.
+- Library callers can use `transcribe_media_with_progress`, `transcribe_pcm_stream_with_progress`, or `run_and_write_with_progress` to receive `PipelineProgress` callbacks. Existing entry points stay silent. Callbacks run synchronously between pipeline operations, so callers must return promptly.
 - Exit status `0` means the output artifact was validated and atomically renamed into place. Non-zero exit codes indicate validation failure, missing files, unsupported timestamps, decode failure, inference failure, or cancellation.
 - Cancellation is supported both by terminating the `cliptit-asr` process (`SIGINT`/`SIGTERM` or process kill) and via library `CancelFlag`. A signal handler trips the shared cancellation flag and `transcribe_cpp::CancelToken`, and `FfmpegPcmStream::drop` kills and reaps the child `ffmpeg` process on every early return, error, or cancellation path.
 - Output JSON is written to a sibling temporary file in the output directory, flushed with `sync_all`, and atomically renamed over `--output`. On error, the temporary file is removed.
