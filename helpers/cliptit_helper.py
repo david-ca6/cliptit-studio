@@ -361,11 +361,13 @@ def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_R
             f"apad,atrim=end_sample={duration_ms * sample_rate // 1000}")
 
 
-def pcm_chunks(path: Path, frames_per_chunk: int, sample_format: str = "f32le") -> Iterator[bytes]:
+def pcm_chunks(path: Path, frames_per_chunk: int, sample_format: str = "f32le", duration_ms: int | None = None) -> Iterator[bytes]:
     """Decode on the container-relative source clock with bounded reads."""
     ffmpeg = require_program("ffmpeg")
     metadata = probe_metadata(path)
-    origin, duration_ms = source_timeline(metadata)
+    origin, probed_duration_ms = source_timeline(metadata)
+    duration_ms = (probed_duration_ms if duration_ms is None else
+                   strict_int(duration_ms, "duration_ms", 1, (2**63 - 1) // 16))
     if not any(value.get("codec_type") == "audio" for value in metadata.get("streams", [])):
         raise HelperError("missing_audio", "The source has no audio stream.")
     # Keep original PTS before subtracting the container origin. In particular,
@@ -461,7 +463,7 @@ def waveform(request: dict, directory: Path, stack: contextlib.ExitStack) -> dic
     bucket_ms = strict_int(request.get("bucket_ms", 100), "bucket_ms", 10, 60000)
     peaks = new_array(stack, directory)
     frame = 0
-    for raw in pcm_chunks(path, SAMPLE_RATE * bucket_ms // 1000):
+    for raw in pcm_chunks(path, SAMPLE_RATE * bucket_ms // 1000, "f32le", request.get("duration_ms")):
         values = normalized_samples(raw)
         peaks.append(peak_from_samples(values, frame))
         frame += len(values)
@@ -907,7 +909,7 @@ def transcribe(request: dict, directory: Path, stack: contextlib.ExitStack) -> d
         bytes_per_sample = 4
     frames = 0
     correction_count = 0
-    for index, raw in enumerate(pcm_chunks(path, SAMPLE_RATE * chunk_ms // 1000, sample_format)):
+    for index, raw in enumerate(pcm_chunks(path, SAMPLE_RATE * chunk_ms // 1000, sample_format, request.get("duration_ms"))):
         offset_ms = frames * 1000 // SAMPLE_RATE
         samples = len(raw) // bytes_per_sample
         duration_ms = (samples * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
@@ -993,7 +995,7 @@ def classify(request: dict, directory: Path, stack: contextlib.ExitStack) -> dic
                               "class_name": "Unknown", "class_id": None, "confidence": 0.0})
             count += 1
 
-    for raw in pcm_chunks(path, advance_frames):
+    for raw in pcm_chunks(path, advance_frames, "f32le", request.get("duration_ms")):
         audio = inference_samples(raw, np)
         pending = np.concatenate((pending, audio))
         if len(pending) >= advance_frames + overlap_frames:

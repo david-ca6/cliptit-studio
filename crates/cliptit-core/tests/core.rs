@@ -859,8 +859,8 @@ fn gguf_transcription_runs_native_binary_and_preserves_native_word_times() {
     fs::write(&script,r#"#!/usr/bin/env python3
 import argparse,json,pathlib
 p=argparse.ArgumentParser()
-for k in ['input','model','family','output','source-id','language','chunk-ms']:p.add_argument('--'+k)
-a=p.parse_args();assert a.family=='parakeet';assert a.model.endswith('.gguf')
+for k in ['input','model','family','output','source-id','language','chunk-ms','source-duration-ms']:p.add_argument('--'+k)
+a=p.parse_args();assert a.family=='parakeet';assert a.model.endswith('.gguf');assert a.source_duration_ms=='10000'
 pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'transcript','source_id':a.source_id,'data':{'spans':[{'id':'native-span','start_ms':111,'end_ms':765,'text':'Native timing','words':[{'text':'Native','start_ms':111,'end_ms':287},{'text':'timing','start_ms':410,'end_ms':765}]}],'provenance':{'model_id':'native-fixture','runtime':'fixture','timestamp_granularity':'word'}}}))
 "#).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

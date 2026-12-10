@@ -32,6 +32,7 @@ fn main() -> ExitCode {
             }
 
             let request = TranscribeRequest {
+                source_duration_ms: args.source_duration_ms,
                 input_path: args.input,
                 model_path: args.model,
                 family: args.family,

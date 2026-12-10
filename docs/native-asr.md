@@ -62,6 +62,7 @@ cliptit-asr \
 - `--device <auto|gpu|cpu>`: Compute device preference (default: `auto`). `auto` prefers GPU/Metal when available and falls back to CPU if GPU loading fails. `cpu` initializes only the CPU backend.
 - `--chunk-ms <1000..=30000>`: Maximum audio chunk duration in milliseconds (default: `30000`). Chunks are hard-bounded to `<= 30000` ms (`<= 480000` samples at 16 kHz).
 - `--ffmpeg <PATH>`: Path to the `ffmpeg` binary (default: `ffmpeg`).
+- `--source-duration-ms <MS>`: Optional exact editor clock. Audio is padded or trimmed to this duration before inference. The engine supplies its active source duration; standalone calls otherwise use container metadata.
 - `--model-revision <REV>`: Optional revision string recorded verbatim in `data.provenance.revision`.
 - `--list-models`: Print supported model families, pinned HEX GGUF references, and licenses, then exit `0`.
 - `--help`, `-h`: Print usage and exit `0`.

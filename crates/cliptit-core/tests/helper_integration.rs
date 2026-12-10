@@ -39,6 +39,28 @@ fn real_probe_and_waveform_helpers_merge_source_aligned_data() {
             .all(|peak| peak.min < -0.4 && peak.max > 0.4 && peak.rms > 0.3)
     );
     project.validate().unwrap();
+    for duration_ms in [1_500, 2_500] {
+        engine
+            .execute(Command::SaveProject {
+                path: Some(
+                    root.join("current.cliptit.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            })
+            .unwrap();
+        engine.execute_json(serde_json::json!({"command":"import_media","path":media,"duration_ms":duration_ms})).unwrap();
+        let mut waveform = JobRequest::new(HelperOperation::Waveform);
+        waveform.bucket_ms = Some(100);
+        run(&engine, waveform);
+        let project = engine.snapshot().project;
+        assert_eq!(project.waveform.len() as u64, duration_ms / 100);
+        assert_eq!(project.waveform.last().unwrap().end_ms, duration_ms);
+        if duration_ms > 2000 {
+            assert!(project.waveform[20..].iter().all(|peak| peak.rms < 0.0001));
+        }
+        project.validate().unwrap();
+    }
     assert!(engine.shutdown_jobs());
     fs::remove_dir_all(root).unwrap();
 }

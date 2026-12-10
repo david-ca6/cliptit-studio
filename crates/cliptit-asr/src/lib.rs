@@ -44,6 +44,8 @@ pub use timing::{
 /// Configuration for running end-to-end media transcription through `ffmpeg` and `transcribe-cpp`.
 #[derive(Clone, Debug)]
 pub struct TranscribeRequest {
+    /// Optional editor clock. Decode pads or trims to this exact duration.
+    pub source_duration_ms: Option<u64>,
     pub input_path: PathBuf,
     pub model_path: PathBuf,
     pub family: ModelFamily,
@@ -93,7 +95,11 @@ pub fn transcribe_media(
         flag.check()?;
     }
 
-    let pcm_stream = FfmpegPcmStream::spawn(&request.ffmpeg_program, &request.input_path)?;
+    let pcm_stream = FfmpegPcmStream::spawn_with_duration(
+        &request.ffmpeg_program,
+        &request.input_path,
+        request.source_duration_ms,
+    )?;
     let config = PipelineConfig {
         source_id: request.source_id.clone(),
         chunk_ms: request.chunk_ms,

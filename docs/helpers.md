@@ -181,6 +181,12 @@ application. The helper does not use `-start_at_zero`, because MPEG-TS input
 can otherwise rebase to the selected audio stream instead of the container.
 These filter arguments contain only validated numeric metadata.
 
+For analysis jobs, the Rust engine supplies the active project's `duration_ms`.
+The decoder uses that clock, including for a low-level `import_media` call
+whose explicit duration differs from container metadata. It crops or pads the
+decoded audio to that duration before waveform, transcription, or YAMNet work.
+Standalone helper calls without that field use the probed container length.
+
 ### Replay chat
 
 `download-chat` calls `ChatDownloader().get_chat()` for an allowed replay URL.

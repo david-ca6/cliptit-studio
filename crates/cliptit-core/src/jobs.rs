@@ -250,6 +250,7 @@ pub struct Job {
 }
 
 struct JobExecution {
+    duration_ms: u64,
     id: String,
     request: JobRequest,
     source_id: String,
@@ -550,6 +551,7 @@ impl Engine {
         }
         let engine = self.clone();
         let execution = JobExecution {
+            duration_ms,
             id: id.clone(),
             request,
             source_id: job_source_id,
@@ -591,6 +593,7 @@ impl Engine {
 
     fn run_helper(&self, execution: &JobExecution) -> Result<(), (CoreError, String)> {
         let JobExecution {
+            duration_ms,
             id,
             request,
             source_id,
@@ -613,6 +616,8 @@ impl Engine {
                 family => family,
             };
             process
+                .arg("--source-duration-ms")
+                .arg(duration_ms.to_string())
                 .arg("--input")
                 .arg(
                     request
