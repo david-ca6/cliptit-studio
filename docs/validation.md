@@ -9,8 +9,8 @@ The combined integration tree passed these local checks:
 - `cargo fmt --all --check`
 - `cargo test --locked --workspace`: 123 passed, 0 failed, 3 ignored
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- `python3 -m unittest discover -s helpers -p 'test_*.py'`: 53 passed, 11 skipped
-- The same Python suite in the configured Python 3.12 environment: 58 passed,
+- `python3 -m unittest discover -s helpers -p 'test_*.py'`: 55 passed, 11 skipped
+- The same Python suite in the configured Python 3.12 environment: 60 passed,
   6 skipped. This run includes five installed-provider-library fixture tests.
   The six skipped tests require an explicit live-provider opt-in.
 - `cargo build --locked --workspace`: native Rune application and ASR helper
@@ -127,6 +127,13 @@ checkout records baseline commands and failures in
 `artifacts/provider-validation/REPORT.md`; PR #10 records the production repair
 and its live checks.
 
+Final review found a duplicate Twitch progress block in the merge that failed
+at message 1000. The block was removed; `ChatStore` owns commits and progress.
+A 2501-message regression and a real 1100-message Twitch download passed.
+Recovery freshness now uses only staged artifacts for the current project,
+with a source-switch regression. The setup check also requires yt-dlp for
+replay chat, matching both repaired providers.
+
 ## Test limits
 
 Model unit tests use controlled backend responses. The separate real runs above
@@ -136,9 +143,12 @@ model memory consumption, and a general inference speed comparison remain
 unverified.
 
 An account billing or spending-capacity block prevented the first GitHub runs
-from starting. The user restored capacity, and native and headless checks are
-being retried. Local checks do not replace those GitHub checks. The integration
-PR must stay unmerged until both actual GitHub jobs pass.
+from starting. The user restored capacity. At the user's request, automatic
+CI now uses the one-core Linux runner with a 15-minute limit. The native
+macOS job runs only through an explicit manual workflow input. Local native
+build and playback validation remains required. The integration PR must stay
+unmerged until the automatic Linux GitHub check passes and final review is
+complete.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 
