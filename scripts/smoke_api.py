@@ -105,7 +105,30 @@ def main():
                 if process.stdout:
                     process.stdout.close()
             assert process.returncode == 0, stderr.read_text()
-    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, source timing, project round-trip, settings, shutdown")
+        batch_input = root / "batch input.cliptit.json"
+        saved = json.loads(project_path.read_text())
+        saved["waveform"] = []
+        saved["waveform_levels"] = []
+        batch_input.write_text(json.dumps(saved))
+        batch_output = root / "batch output.cliptit.json"
+        batch_args = [str(binary), "--project", str(batch_input), "--settings", str(root / "batch-settings.json"),
+                      "--command", json.dumps({"command": "start_job", "request": {"operation": "waveform", "bucket_ms": 100}}),
+                      "--wait", "--save", str(batch_output)]
+        batch_env = {**os.environ, "CLIPTIT_JOB_DIR": str(root / "batch-jobs")}
+        batch = subprocess.run(batch_args, capture_output=True, text=True, timeout=20, env=batch_env)
+        assert batch.returncode == 0, batch.stderr
+        assert len(batch.stdout.splitlines()) == 1
+        batch_result = json.loads(batch.stdout)
+        assert batch_result["result"]["status"] == "succeeded"
+        assert Path(batch_result["saved_project"]) == batch_output
+        assert len(json.loads(batch_output.read_text())["waveform"]) == 40
+        assert json.loads(batch_input.read_text())["waveform"] == []
+        failed_output = root / "failed-result.cliptit.json"
+        batch_args[-1] = str(failed_output)
+        failed = subprocess.run(batch_args, capture_output=True, text=True, timeout=20,
+                                env={**batch_env, "CLIPTIT_HELPER": str(root / "missing-helper.py")})
+        assert failed.returncode != 0 and not failed_output.exists() and failed.stdout == ""
+    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, source timing, project round-trip, batch save/failure, settings, shutdown")
 
 
 if __name__ == "__main__":

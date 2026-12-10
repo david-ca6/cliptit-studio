@@ -68,7 +68,13 @@ cargo build -p cliptit-studio --no-default-features
 ./target/debug/cliptit-studio --headless --scripting-api
 ```
 
-For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Add `--save PATH` to keep its project results before the process exits. The save runs only after the command and job succeed; a failed job leaves the destination untouched. With `--save`, stdout is one JSON record with `result` and `saved_project`. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+
+```sh
+./target/debug/cliptit-studio --project source.cliptit.json \
+  --command '{"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}' \
+  --wait --save analyzed.cliptit.json
+```
 
 ## Media adapters
 

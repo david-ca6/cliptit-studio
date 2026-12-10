@@ -119,6 +119,11 @@ fn run() -> Result<()> {
         if engine.status().settings != Settings::load(&settings_path)? {
             engine.status().settings.save(&settings_path)?;
         }
+        if let Some(path) = &options.save {
+            let saved =
+                engine.execute_json(serde_json::json!({"command":"save_project","path":path}))?;
+            result = serde_json::json!({"result":result,"saved_project":saved["path"]});
+        }
         println!("{}", serde_json::to_string(&result)?);
         if !options.scripting_api {
             return Ok(());

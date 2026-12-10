@@ -12,6 +12,7 @@ Usage: cliptit-studio [OPTIONS]
   --headless             Run the command engine without a window
   --command JSON         Execute one API command and print JSON
   --wait                 Wait for a one-shot start_job command to finish
+  --save PATH            Save the project after a successful batch command
   --settings PATH        Select a settings file
   --help                 Show this help
 
@@ -32,6 +33,7 @@ pub struct Options {
     pub settings: Option<PathBuf>,
     pub command: Option<String>,
     pub wait: bool,
+    pub save: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -68,6 +70,7 @@ impl Options {
                 }
                 "--project" => result.project = Some(value()?.into()),
                 "--settings" => result.settings = Some(value()?.into()),
+                "--save" => result.save = Some(value()?.into()),
                 "--command" => result.command = Some(value()?),
                 // Rune parses these flags itself. Keep them out of the editor command path.
                 "--snap" | "--script" | "--scene" | "--size" | "--at" | "--scale" | "--out"
@@ -98,6 +101,11 @@ impl Options {
         }
         if result.wait && result.command.is_none() {
             bail!("--wait requires --command");
+        }
+        if let Some(path) = &result.save
+            && (result.command.is_none() || path.as_os_str().is_empty())
+        {
+            bail!("--save PATH requires --command and a nonempty project path");
         }
         if result.command.is_some() && result.scripting_api {
             bail!(
@@ -139,5 +147,22 @@ mod tests {
         assert_eq!(options.command.as_deref(), Some("{\"command\":\"pause\"}"));
         assert!(parse(&["--project"]).is_err());
         assert!(parse(&["--demo", "--project=x"]).is_err());
+    }
+    #[test]
+    fn batch_save_requires_a_command_and_keeps_the_literal_destination() {
+        let options = parse(&[
+            "--command",
+            "{\"command\":\"pause\"}",
+            "--save",
+            "/tmp/result with spaces.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.save,
+            Some(PathBuf::from("/tmp/result with spaces.json"))
+        );
+        assert!(parse(&["--save", "/tmp/project.json"]).is_err());
+        assert!(parse(&["--command", "{}", "--save="]).is_err());
+        assert!(parse(&["--command", "{}", "--save"]).is_err());
     }
 }
