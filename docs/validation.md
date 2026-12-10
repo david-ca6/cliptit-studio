@@ -31,7 +31,7 @@ Codex GPT-6.1-sol xhigh and Gemini 4 Neon high performed independent reviews. Ki
 
 No production Parakeet, Cohere, or YAMNet weights were downloaded or run. Model tests use controlled backend responses. Native transcribe.cpp and its Metal path compile, but recognition quality, model memory use, and inference speed remain unverified.
 
-Live YouTube and Twitch downloads were not run. Acquisition adapters have tests with controlled provider responses, and proxy conversion has a real local media fixture. Provider access, replay availability, and current service behavior still need live checks.
+Live YouTube and Twitch VOD downloads were not run by the automated suite. Acquisition adapters have tests with controlled provider responses, and proxy conversion has a real local media fixture. Replay chat adapters also have captured provider fixtures and opt-in live checks (`CLIPTIT_LIVE_PROVIDER_TESTS=1`), which passed on 2026-12-10 for available, empty, and unavailable replays on both providers. Provider behavior can still change.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 

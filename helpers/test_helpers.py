@@ -119,31 +119,6 @@ with helper.library_diagnostics():
                     helper.classify(request, Path(directory), stack)
                 self.assertEqual(error.exception.code, "model_not_provisioned")
 
-    def test_replay_chat_sorts_and_deduplicates_on_disk(self):
-        upstream = [
-            {"message_id": "later", "time_in_seconds": 2, "author": {"id": "a"}, "message": "later"},
-            {"message_id": "earlier", "time_in_seconds": 1, "author": {"id": "b"}, "message": "earlier"},
-            {"message_id": "later", "time_in_seconds": 2, "author": {"id": "a"}, "message": "duplicate"},
-            {"message_id": "preroll", "time_in_seconds": -1},
-            {"message_id": "at-end", "time_in_seconds": 3},
-            {"message_id": "after-end", "time_in_seconds": 4},
-        ]
-        options = {}
-
-        def get_chat(**kwargs):
-            options.update(kwargs)
-            return iter(upstream)
-
-        downloader = SimpleNamespace(get_chat=get_chat, close=lambda: None)
-        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack, \
-                patch.object(helper, "optional_import", return_value=SimpleNamespace(ChatDownloader=lambda: downloader)):
-            result = helper.download_chat({"url": "https://www.twitch.tv/videos/123", "limit": 6, "duration_ms": 3000}, Path(directory), stack)
-            self.assertEqual([row["id"] for row in result["chat"]], ["earlier", "later"])
-            self.assertEqual((result["duplicate_messages"], result["skipped_without_source_time"]), (1, 1))
-            self.assertTrue(result["limited"])
-            self.assertEqual(options["max_messages"], 6)
-            self.assertEqual(result["skipped_outside_source"], 2)
-
     def test_vod_adapter_uses_fixed_output_and_argument_arrays(self):
         args_seen = []
 

@@ -80,7 +80,7 @@ python3 -m venv .venv
 export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
 ```
 
-VOD acquisition uses yt-dlp. Replay chat uses chat-downloader. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
+VOD acquisition uses yt-dlp. YouTube replay chat uses the yt-dlp `live_chat` downloader. Twitch replay chat uses chat-downloader with the query hash that yt-dlp maintains. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
 
 Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.
 

@@ -91,8 +91,9 @@ the error envelope when it has validated an output path:
 
 Error codes include `invalid_request`, `invalid_url`, `missing_dependency`,
 `missing_program`, `model_not_provisioned`, `unsupported_runtime`,
-`download_failed`, `chat_unavailable`, `probe_failed`, `decode_failed`,
-`missing_audio`, `missing_word_timestamps`, `invalid_word_timestamps`, and `cancelled`.
+`download_failed`, `unsupported_source`, `chat_unavailable`, `chat_provider_error`,
+`chat_parse_failed`, `probe_failed`, `decode_failed`, `missing_audio`,
+`missing_word_timestamps`, `invalid_word_timestamps`, and `cancelled`.
 Preserve the code, message, and upstream details in the job error display.
 
 Stdout is empty during an operation. Stderr contains JSON Lines with
@@ -183,14 +184,38 @@ These filter arguments contain only validated numeric metadata.
 
 ### Replay chat
 
-`download-chat` calls `ChatDownloader().get_chat()` for an allowed replay URL.
-It keeps provider message IDs, author IDs, display names, message text, and
-`time_in_seconds`. It uses the source-relative time, never the wall-clock
-timestamp. Negative pre-roll entries and messages without a usable source
-time are skipped and counted. A temporary SQLite table removes duplicate
-provider IDs and sorts by source time without keeping all messages in RAM.
-`duration_ms` must be a positive integer from the active source. Messages at
-or beyond that end are skipped and counted in `skipped_outside_source`.
+`download-chat` selects an adapter from the validated replay URL. Neither
+adapter reads cookies, browser profiles, credentials, or configuration files,
+and neither downloads media.
+
+- YouTube uses the maintained yt-dlp `live_chat` JSON subtitle downloader
+  in-process. Each replay page is normalized as it arrives. The raw chat file
+  stays empty, and each page file is removed after it is read, so a long replay
+  does not leave gigabytes of raw chat on disk. The time is the exact integer
+  `replayChatItemAction.videoOffsetTimeMsec`. Text and paid messages keep the
+  renderer `id`, `authorExternalChannelId`, and `authorName.simpleText`. Text
+  joins `message.runs[].text`; an emoji run uses `emoji.shortcuts[0]`, or
+  `emojiId` when it has no shortcut. Notices, tickers, and placeholders are
+  counted in `ignored_provider_actions`. A video that is live or upcoming
+  returns `unsupported_source`, because its chat would not end.
+- Twitch uses chat-downloader 0.2.8 with two repairs. Its retired
+  `VideoMetadata` persisted-query hash is replaced with the hash from the
+  installed yt-dlp `TwitchBaseIE`. If that yt-dlp does not have the hash, the
+  helper returns `missing_dependency` with the installed version. The comments
+  query hash is unchanged. Retries are not interactive, use at most two
+  attempts with a one-second wait, and every HTTP request has a 20-second
+  timeout. The helper never passes chat-downloader `timeout`, because that
+  option ends the whole replay after that many seconds.
+
+Both adapters keep provider message IDs, author IDs, display names, and text.
+They use the source-relative time, never the wall-clock timestamp. Negative
+pre-roll entries and messages without a usable source time are skipped and
+counted. A temporary SQLite table removes duplicate provider IDs and sorts by
+source time without keeping all messages in RAM. `duration_ms` must be a
+positive integer from the active source. Messages at or beyond that end are
+skipped and counted in `skipped_outside_source`. Replay pages arrive in source
+order, so retrieval stops after the first Twitch message, or the first whole
+YouTube page, at or beyond that end.
 
 ```json
 {
@@ -203,14 +228,32 @@ or beyond that end are skipped and counted in `skipped_outside_source`.
   "limited": false,
   "provider_url": "https://www.twitch.tv/videos/123456789",
   "chat_delay_ms": 0,
-  "synthetic": false
+  "synthetic": false,
+  "provider": "twitch",
+  "provider_messages": 1,
+  "ignored_provider_actions": 0,
+  "stop_reason": "complete",
+  "limit_reached": false,
+  "adapter": {"name": "chat-downloader", "version": "0.2.8", "yt_dlp_version": "2026.12.06", "video_metadata_query": "yt-dlp TwitchBaseIE"}
 }
 ```
 
-An empty successful response reports `empty_or_unavailable`. A provider error
-reports `chat_unavailable` with details. A `limit` from 1 to 10000000 bounds
-upstream retrieval and marks the result as limited. The helper does not apply
-chat delay to saved timestamps.
+`provider_messages` counts chat messages that the provider returned, before
+filtering. A replay that exists but has no messages completes with
+`availability: "empty_or_unavailable"` and `provider_messages: 0`. Failures
+use distinct codes. `chat_unavailable` means the provider has no replay chat
+for the video: no YouTube `live_chat` track, a refused or removed video, or a
+Twitch replay that is deleted or disabled. `chat_provider_error` means a
+network, HTTP, or retry failure. `chat_parse_failed` means the provider
+returned replay data that could not be parsed. Details keep the upstream text.
+
+A `limit` from 1 to 10000000 bounds the number of unique, in-source messages
+that are stored. Retrieval stops when it is reached. `limited` records that a
+limit was set, `limit_reached` records that it stopped retrieval, and
+`stop_reason` is `complete`, `limit`, or `source_end`. Progress records use
+`phase: "chat"` every 1000 provider messages. Cancellation is checked for each
+message and page, because yt-dlp wraps unexpected exceptions from a network
+call and retries it. The helper does not apply chat delay to saved timestamps.
 
 ### Waveform
 
@@ -340,10 +383,24 @@ conversion, final-word frame tails, finite model input, replay end filtering,
 graceful descendant cleanup, and forced process-group cancellation while a
 simulated model worker ignores SIGTERM. No live provider download is needed.
 
-External VOD and replay-chat downloads and real model inference require their
-optional packages, provider availability, local weights or an explicit weight
-download, and suitable hardware. They have not been exercised by the offline
-smoke tests. The Rust importer can impose a project artifact size limit; very
+`helpers/test_chat_providers.py` checks both replay chat adapters with captured,
+redacted provider responses in `helpers/fixtures`. See its README for their
+source. The tests cover exact offsets, IDs, authors, emoji text, empty and
+unavailable replays, limits, source end, error codes, the maintained Twitch
+hash, and SIGTERM while a provider swallows the cancel exception. When yt-dlp
+and chat-downloader are installed, the tests also run the installed yt-dlp
+live chat downloader and chat-downloader parser on those fixtures offline.
+Small public replay checks run only on request:
+
+```sh
+CLIPTIT_LIVE_PROVIDER_TESTS=1 .venv-helpers/bin/python -m unittest discover -s helpers -p 'test_chat_providers.py' -v
+```
+
+External VOD downloads and real model inference require their optional
+packages, provider availability, local weights or an explicit weight download,
+and suitable hardware. They have not been exercised by the offline smoke tests.
+The live replay chat checks above passed on 2026-12-10 with yt-dlp 2026.12.06
+and chat-downloader 0.2.8. Providers can change their responses at any time. The Rust importer can impose a project artifact size limit; very
 large chat or inference artifacts can exceed it even though helper audio
 decoding and result writing use bounded memory.
 
@@ -357,6 +414,7 @@ Official API references verified on 2026-12-10:
 - [YAMNet source parameters](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/params.py)
 - [Chat Downloader Python usage](https://github.com/xenova/chat-downloader)
 - [yt-dlp usage](https://github.com/yt-dlp/yt-dlp)
+- [yt-dlp YouTube live chat downloader](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/downloader/youtube_live_chat.py)
 - [FFmpeg timestamp resampling options](https://ffmpeg.org/ffmpeg-resampler.html#Resampler-Options)
 
 ELI5 TL;DR: The Rust app starts one helper when you ask it to process a source.

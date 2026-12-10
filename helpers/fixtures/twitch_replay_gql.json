@@ -1,0 +1,713 @@
+{
+ "provenance": "Captured public Twitch GQL responses on 2026-12-10. Viewer and channel identities are redacted. Not model inference.",
+ "video_metadata_hash": "45111672eea2e507f8ba44d101a61862f9c56b11dee09a15634cb75cb9b9084d",
+ "comments_hash": "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a",
+ "available": {
+  "vod_id": "87136772",
+  "video_metadata": [
+   {
+    "data": {
+     "user": null,
+     "currentUser": null,
+     "video": {
+      "id": "87136772",
+      "title": "Fixture replay",
+      "description": null,
+      "previewThumbnailURL": null,
+      "createdAt": "2016-09-02T13:59:29Z",
+      "viewCount": 10441,
+      "publishedAt": "2016-09-02T13:59:29Z",
+      "lengthSeconds": 15795,
+      "broadcastType": "ARCHIVE",
+      "owner": {
+       "id": "9072112",
+       "login": "fixture_channel",
+       "displayName": "Fixture_Channel",
+       "__typename": "User"
+      },
+      "game": {
+       "id": "21779",
+       "slug": "league-of-legends",
+       "boxArtURL": "https://static-cdn.jtvnw.net/ttv-boxart/21779-{width}x{height}.jpg",
+       "name": "League of Legends",
+       "displayName": "League of Legends",
+       "__typename": "Game"
+      },
+      "__typename": "Video"
+     }
+    },
+    "extensions": {
+     "durationMilliseconds": 30,
+     "operationName": "VideoMetadata"
+    }
+   }
+  ],
+  "comment_pages": [
+   [
+    {
+     "data": {
+      "video": {
+       "id": "87136772",
+       "creator": {
+        "id": "9072112",
+        "channel": {
+         "id": "9072112",
+         "__typename": "Channel"
+        },
+        "__typename": "User"
+       },
+       "comments": {
+        "edges": [
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "6b10c52a-1a29-4151-9bd2-eb4033469104",
+           "commenter": {
+            "id": "1000001",
+            "login": "fixture_viewer_1",
+            "displayName": "Fixture_Viewer_1",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 0,
+           "createdAt": "2016-09-02T13:59:28.022Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": null,
+              "text": "9 ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "88;2;9",
+               "emoteID": "88",
+               "from": 2,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": null,
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "3617005a-dc48-405c-9143-28e9e260f37e",
+           "commenter": {
+            "id": "1000002",
+            "login": "fixture_viewer_2",
+            "displayName": "Fixture_Viewer_2",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 1,
+           "createdAt": "2016-09-02T13:59:28.542Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": {
+               "id": "88;0;7",
+               "emoteID": "88",
+               "from": 0,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": "#00FF7F",
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "183eff11-36e5-4963-a0f7-450dcaa827f3",
+           "commenter": {
+            "id": "1000003",
+            "login": "fixture_viewer_3",
+            "displayName": "Fixture_Viewer_3",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 2,
+           "createdAt": "2016-09-02T13:59:30.495Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": null,
+              "text": "Live",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": "#008000",
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "0d0c6d19-4816-45ea-9c92-d8cb99cf23e0",
+           "commenter": {
+            "id": "1000004",
+            "login": "fixture_viewer_4",
+            "displayName": "Fixture_Viewer_4",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 5,
+           "createdAt": "2016-09-02T13:59:32.73Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": null,
+              "text": "Live ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "88;5;12",
+               "emoteID": "88",
+               "from": 5,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": "#FF0000",
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         }
+        ],
+        "pageInfo": {
+         "hasNextPage": true,
+         "hasPreviousPage": false,
+         "__typename": "PageInfo"
+        },
+        "__typename": "VideoCommentConnection"
+       },
+       "__typename": "Video"
+      }
+     },
+     "extensions": {
+      "valueCompletion": [
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         5,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         10,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         15,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         19,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         29,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       }
+      ],
+      "durationMilliseconds": 53,
+      "operationName": "VideoCommentsByOffsetOrCursor"
+     }
+    }
+   ],
+   [
+    {
+     "data": {
+      "video": {
+       "id": "87136772",
+       "creator": {
+        "id": "9072112",
+        "channel": {
+         "id": "9072112",
+         "__typename": "Channel"
+        },
+        "__typename": "User"
+       },
+       "comments": {
+        "edges": [
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "156524c9-3a9d-476e-85ae-3b0c96797494",
+           "commenter": {
+            "id": "1000005",
+            "login": "fixture_viewer_5",
+            "displayName": "Fixture_Viewer_5",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 5,
+           "createdAt": "2016-09-02T13:59:32.732Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": null,
+              "text": "LIVE ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "110785;5;16",
+               "emoteID": "110785",
+               "from": 5,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "AMPTropPunch",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": null,
+              "text": " ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤ ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "110785;83;94",
+               "emoteID": "110785",
+               "from": 83,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "AMPTropPunch",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": null,
+              "text": " ㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "110785;161;172",
+               "emoteID": "110785",
+               "from": 161,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "AMPTropPunch",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": null,
+              "text": " ㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "110785;239;250",
+               "emoteID": "110785",
+               "from": 239,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "AMPTropPunch",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": null,
+              "text": " ㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "110785;317;328",
+               "emoteID": "110785",
+               "from": 317,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "AMPTropPunch",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": null,
+              "text": " ㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤ ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "88;396;403",
+               "emoteID": "88",
+               "from": 396,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": null,
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "97aa8afc-f65d-43f1-b7e9-8a038a08c841",
+           "commenter": null,
+           "contentOffsetSeconds": 7,
+           "createdAt": "2016-09-02T13:59:34.672Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": {
+               "id": "88;0;7",
+               "emoteID": "88",
+               "from": 0,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": null,
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "f6ea025d-5430-4b1f-b821-51c9dce4acb6",
+           "commenter": {
+            "id": "1000006",
+            "login": "fixture_viewer_6",
+            "displayName": "Fixture_Viewer_6",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 7,
+           "createdAt": "2016-09-02T13:59:34.703Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": null,
+              "text": "LIVE ",
+              "__typename": "VideoCommentMessageFragment"
+             },
+             {
+              "emote": {
+               "id": "88;5;12",
+               "emoteID": "88",
+               "from": 5,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": null,
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         },
+         {
+          "cursor": "eyJpZCI6IjQ5NDMxMjJjLTgwOTgtNDg1NC1hOTNhLTExMzM3ZTc0MDU4NSIsImhrIjoiYnJvYWRjYXN0OjIzMDY2NjExNjE2Iiwic2siOiJBQUFBRHUyY2hRQVVjSVpoaU5pZ0FBIn0",
+          "node": {
+           "id": "af5ed384-0d57-4e92-9e7c-2440c94d6046",
+           "commenter": {
+            "id": "1000007",
+            "login": "fixture_viewer_7",
+            "displayName": "Fixture_Viewer_7",
+            "__typename": "User"
+           },
+           "contentOffsetSeconds": 10,
+           "createdAt": "2016-09-02T13:59:37.913Z",
+           "message": {
+            "fragments": [
+             {
+              "emote": {
+               "id": "88;0;7",
+               "emoteID": "88",
+               "from": 0,
+               "__typename": "EmbeddedEmote"
+              },
+              "text": "PogChamp",
+              "__typename": "VideoCommentMessageFragment"
+             }
+            ],
+            "userBadges": [],
+            "userColor": "#FF69B4",
+            "__typename": "VideoCommentMessage"
+           },
+           "__typename": "VideoComment"
+          },
+          "__typename": "VideoCommentEdge"
+         }
+        ],
+        "pageInfo": {
+         "hasNextPage": false,
+         "hasPreviousPage": false,
+         "__typename": "PageInfo"
+        },
+        "__typename": "VideoCommentConnection"
+       },
+       "__typename": "Video"
+      }
+     },
+     "extensions": {
+      "valueCompletion": [
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         5,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         10,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         15,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         19,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       },
+       {
+        "message": "Cannot return null for non-nullable field User.login.",
+        "path": [
+         "video",
+         "comments",
+         "edges",
+         29,
+         "node",
+         "commenter",
+         "login"
+        ],
+        "extensions": {
+         "code": "INVALID_GRAPHQL"
+        }
+       }
+      ],
+      "durationMilliseconds": 53,
+      "operationName": "VideoCommentsByOffsetOrCursor"
+     }
+    }
+   ]
+  ]
+ },
+ "empty": {
+  "vod_id": "2946853421",
+  "video_metadata": [
+   {
+    "data": {
+     "user": null,
+     "currentUser": null,
+     "video": {
+      "id": "2946853421",
+      "title": "Fixture empty replay",
+      "description": null,
+      "previewThumbnailURL": null,
+      "createdAt": "2026-12-02T05:00:32Z",
+      "viewCount": 0,
+      "publishedAt": "2026-12-02T05:00:32Z",
+      "lengthSeconds": 30,
+      "broadcastType": "ARCHIVE",
+      "owner": {
+       "id": "972621314",
+       "login": "fixture_empty_channel",
+       "displayName": "Fixture_Empty_Channel",
+       "__typename": "User"
+      },
+      "game": {
+       "id": "1867279146",
+       "slug": "grand-theft-auto-vi",
+       "boxArtURL": "https://static-cdn.jtvnw.net/ttv-boxart/1867279146_IGDB-{width}x{height}.jpg",
+       "name": "Grand Theft Auto VI",
+       "displayName": "Grand Theft Auto VI",
+       "__typename": "Game"
+      },
+      "__typename": "Video"
+     }
+    },
+    "extensions": {
+     "durationMilliseconds": 47,
+     "operationName": "VideoMetadata"
+    }
+   }
+  ],
+  "comment_pages": [
+   [
+    {
+     "data": {
+      "video": {
+       "id": "2946853421",
+       "creator": {
+        "id": "972621314",
+        "channel": {
+         "id": "972621314",
+         "__typename": "Channel"
+        },
+        "__typename": "User"
+       },
+       "comments": {
+        "edges": [],
+        "pageInfo": {
+         "hasNextPage": false,
+         "hasPreviousPage": false,
+         "__typename": "PageInfo"
+        },
+        "__typename": "VideoCommentConnection"
+       },
+       "__typename": "Video"
+      }
+     },
+     "extensions": {
+      "durationMilliseconds": 56,
+      "operationName": "VideoCommentsByOffsetOrCursor"
+     }
+    }
+   ]
+  ]
+ },
+ "deleted": {
+  "vod_id": "2945025525",
+  "video_metadata": [
+   {
+    "data": {
+     "user": null,
+     "currentUser": null,
+     "video": null
+    },
+    "extensions": {
+     "durationMilliseconds": 23,
+     "operationName": "VideoMetadata"
+    }
+   }
+  ]
+ },
+ "badges_stub": [
+  {
+   "data": {
+    "badges": [],
+    "user": null
+   }
+  }
+ ]
+}
