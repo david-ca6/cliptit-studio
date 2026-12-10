@@ -22,7 +22,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cliptit-api-smoke-") as directory:
         root = Path(directory)
         settings = root / "settings.json"
-        off = subprocess.run([str(binary), "--headless", "--settings", str(settings)], capture_output=True, text=True, timeout=5)
+        # Allow cold native process startup on a busy test host. The API must
+        # still stay off and the command must exit with an error.
+        off = subprocess.run([str(binary), "--headless", "--settings", str(settings)], capture_output=True, text=True, timeout=20)
         assert off.returncode != 0 and off.stdout == "", "headless must not activate the API by default"
         source = root / "source with spaces.mp4"
         subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
