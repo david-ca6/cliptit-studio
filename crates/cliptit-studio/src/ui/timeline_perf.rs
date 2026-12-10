@@ -1,11 +1,19 @@
-use cliptit_core::{ChatBucket, ClassificationBand, Project, WaveformPeak};
+use cliptit_core::{
+    ChatAnalyticsIndex, ChatBucket, ClassificationBand, CoreError, Project, Snapshot, WaveformPeak,
+};
 use std::collections::HashMap;
+
+const CLASS_BLOCK_SIZE: usize = 64;
 
 pub(crate) fn is_unknown_class(class_name: &str) -> bool {
     let trimmed = class_name.trim();
-    trimmed.eq_ignore_ascii_case("unknown")
-        || trimmed.to_ascii_lowercase().starts_with("unknown ")
-        || trimmed.to_ascii_lowercase().starts_with("unknown(")
+    if trimmed.eq_ignore_ascii_case("unknown") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 8
+        && bytes[..7].eq_ignore_ascii_case(b"unknown")
+        && matches!(bytes[7], b' ' | b'(')
 }
 
 pub(crate) fn class_color(class_name: &str) -> &'static str {
@@ -115,6 +123,7 @@ pub(crate) fn project_waveform_columns(
 }
 
 /// Return the slice of ordered chat buckets overlapping half-open `[start_ms, end_ms)`.
+#[cfg(test)]
 pub(crate) fn visible_chat_buckets(
     buckets: &[ChatBucket],
     start_ms: u64,
@@ -359,18 +368,423 @@ pub(crate) fn format_class_legend_hover(classes: &VisibleClasses) -> String {
     )
 }
 
+#[derive(Clone, Debug)]
+struct ClassMeta {
+    name: String,
+    color: &'static str,
+    is_unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IndexedBand {
+    start_ms: u64,
+    end_ms: u64,
+    confidence: f32,
+    class_id: u32,
+    original_index: u32,
+}
+
+fn indexed_beats(
+    candidate: &IndexedBand,
+    cand_unknown: bool,
+    current: &IndexedBand,
+    curr_unknown: bool,
+) -> bool {
+    match (cand_unknown, curr_unknown) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => candidate.original_index < current.original_index,
+        (false, false) => {
+            candidate.confidence > current.confidence
+                || (candidate.confidence == current.confidence
+                    && candidate.original_index < current.original_index)
+        }
+    }
+}
+
+/// Source-revision interval index over overlapping audio classification bands.
+/// Uses 64-band blocks and a compact max-end segment tree so narrow pan/zoom
+/// viewports visit only overlapping blocks while preserving exact tie-breaking.
+#[derive(Debug, Default)]
+struct ClassificationIndex {
+    classes: Vec<ClassMeta>,
+    bands: Vec<IndexedBand>,
+    block_max_end: Vec<u64>,
+    tree_size: usize,
+}
+
+impl ClassificationIndex {
+    fn new(bands: &[ClassificationBand]) -> Self {
+        if bands.is_empty() {
+            return Self::default();
+        }
+        let mut class_ids: HashMap<&str, u32> = HashMap::new();
+        let mut classes: Vec<ClassMeta> = Vec::new();
+        let mut indexed: Vec<IndexedBand> = Vec::with_capacity(bands.len());
+        for (original_index, band) in bands.iter().enumerate() {
+            let class_id = if let Some(&existing) = class_ids.get(band.class_name.as_str()) {
+                existing
+            } else {
+                let next = u32::try_from(classes.len()).expect("class count exceeds u32::MAX");
+                class_ids.insert(band.class_name.as_str(), next);
+                classes.push(ClassMeta {
+                    name: band.class_name.clone(),
+                    color: class_color(&band.class_name),
+                    is_unknown: is_unknown_class(&band.class_name),
+                });
+                next
+            };
+            indexed.push(IndexedBand {
+                start_ms: band.start_ms,
+                end_ms: band.end_ms,
+                confidence: band.confidence,
+                class_id,
+                original_index: u32::try_from(original_index)
+                    .expect("classification band count exceeds u32::MAX"),
+            });
+        }
+        indexed.sort_by_key(|band| (band.start_ms, band.original_index));
+
+        let block_count = indexed.len().div_ceil(CLASS_BLOCK_SIZE);
+        let tree_size = block_count.next_power_of_two();
+        let mut block_max_end = vec![0_u64; tree_size * 2];
+        for (block_idx, chunk) in indexed.chunks(CLASS_BLOCK_SIZE).enumerate() {
+            let mut max_end = 0_u64;
+            for band in chunk {
+                max_end = max_end.max(band.end_ms);
+            }
+            block_max_end[tree_size + block_idx] = max_end;
+        }
+        for node in (1..tree_size).rev() {
+            block_max_end[node] = block_max_end[node * 2].max(block_max_end[node * 2 + 1]);
+        }
+
+        Self {
+            classes,
+            bands: indexed,
+            block_max_end,
+            tree_size,
+        }
+    }
+
+    fn visit_overlapping_blocks(
+        &self,
+        node: usize,
+        left_block: usize,
+        right_block: usize,
+        block_limit: usize,
+        start_ms: u64,
+        visit: &mut impl FnMut(usize),
+    ) {
+        if left_block >= block_limit || self.block_max_end[node] <= start_ms {
+            return;
+        }
+        if right_block - left_block == 1 {
+            visit(left_block);
+            return;
+        }
+        let middle = (left_block + right_block) / 2;
+        self.visit_overlapping_blocks(node * 2, left_block, middle, block_limit, start_ms, visit);
+        self.visit_overlapping_blocks(
+            node * 2 + 1,
+            middle,
+            right_block,
+            block_limit,
+            start_ms,
+            visit,
+        );
+    }
+
+    fn summarize_visible(&self, start_ms: u64, end_ms: u64, graph_w: f32) -> VisibleClasses {
+        if self.bands.is_empty() || start_ms >= end_ms {
+            return VisibleClasses::default();
+        }
+        let query_end = self.bands.partition_point(|band| band.start_ms < end_ms);
+        if query_end == 0 {
+            return VisibleClasses::default();
+        }
+
+        let col_count = graph_w.ceil().max(1.0) as usize;
+        let span = (end_ms - start_ms) as f64;
+        let scale = graph_w.max(1.0) as f64 / span;
+
+        let mut cols: Vec<Option<(usize, bool)>> = vec![None; col_count];
+        let mut class_stats: Vec<(usize, f32)> = vec![(0, f32::NEG_INFINITY); self.classes.len()];
+        let mut visible_band_count = 0_usize;
+        let mut has_unknown = false;
+
+        let mut process_band = |index: usize, band: &IndexedBand| {
+            if band.end_ms <= start_ms || band.start_ms >= end_ms {
+                return;
+            }
+            visible_band_count += 1;
+            let class_idx = band.class_id as usize;
+            let unknown = self.classes[class_idx].is_unknown;
+            if unknown {
+                has_unknown = true;
+            }
+            let stat = &mut class_stats[class_idx];
+            if stat.0 == 0 || band.confidence > stat.1 {
+                stat.1 = band.confidence;
+            }
+            stat.0 += 1;
+
+            let clipped_start = band.start_ms.max(start_ms) - start_ms;
+            let clipped_end = band.end_ms.min(end_ms) - start_ms;
+            if clipped_end <= clipped_start {
+                return;
+            }
+            let left = ((clipped_start as f64 * scale).floor() as usize).min(col_count - 1);
+            let right = ((clipped_end as f64 * scale).ceil() as usize)
+                .max(left + 1)
+                .min(col_count);
+
+            for slot in &mut cols[left..right] {
+                match *slot {
+                    None => *slot = Some((index, unknown)),
+                    Some((curr_idx, curr_unknown)) => {
+                        if indexed_beats(band, unknown, &self.bands[curr_idx], curr_unknown) {
+                            *slot = Some((index, unknown));
+                        }
+                    }
+                }
+            }
+        };
+
+        if start_ms == 0 {
+            for (index, band) in self.bands[..query_end].iter().enumerate() {
+                process_band(index, band);
+            }
+        } else {
+            let block_limit = query_end.div_ceil(CLASS_BLOCK_SIZE);
+            self.visit_overlapping_blocks(
+                1,
+                0,
+                self.tree_size,
+                block_limit,
+                start_ms,
+                &mut |block_idx| {
+                    let slice_start = block_idx * CLASS_BLOCK_SIZE;
+                    let slice_end = (slice_start + CLASS_BLOCK_SIZE).min(query_end);
+                    for (offset, band) in self.bands[slice_start..slice_end].iter().enumerate() {
+                        process_band(slice_start + offset, band);
+                    }
+                },
+            );
+        }
+
+        if visible_band_count == 0 {
+            return VisibleClasses::default();
+        }
+
+        let mut runs: Vec<ClassRun> = Vec::new();
+        let mut col = 0;
+        while col < col_count {
+            let Some((idx, unknown)) = cols[col] else {
+                col += 1;
+                continue;
+            };
+            let band = &self.bands[idx];
+            let meta = &self.classes[band.class_id as usize];
+            let run_start_col = col;
+            let mut min_start = band.start_ms;
+            let mut max_end = band.end_ms;
+            let mut max_conf = band.confidence;
+            col += 1;
+            while col < col_count {
+                let Some((next_idx, _)) = cols[col] else {
+                    break;
+                };
+                let next_band = &self.bands[next_idx];
+                if next_band.class_id == band.class_id {
+                    min_start = min_start.min(next_band.start_ms);
+                    max_end = max_end.max(next_band.end_ms);
+                    if next_band.confidence > max_conf {
+                        max_conf = next_band.confidence;
+                    }
+                    col += 1;
+                } else {
+                    break;
+                }
+            }
+            let left_px = run_start_col as f32;
+            let right_px = (col as f32).min(graph_w);
+            if right_px > left_px {
+                runs.push(ClassRun {
+                    left_px,
+                    width_px: right_px - left_px,
+                    start_ms: min_start,
+                    end_ms: max_end,
+                    class_name: meta.name.clone(),
+                    color: meta.color,
+                    confidence: max_conf,
+                    is_unknown: unknown,
+                });
+            }
+        }
+
+        let mut legend: Vec<ClassLegendEntry> = class_stats
+            .into_iter()
+            .enumerate()
+            .filter_map(|(class_idx, (visible_bands, max_confidence))| {
+                if visible_bands == 0 {
+                    return None;
+                }
+                let meta = &self.classes[class_idx];
+                Some(ClassLegendEntry {
+                    class_name: meta.name.clone(),
+                    color: meta.color,
+                    max_confidence,
+                    visible_bands,
+                    is_unknown: meta.is_unknown,
+                })
+            })
+            .collect();
+
+        legend.sort_by(|a, b| {
+            a.is_unknown
+                .cmp(&b.is_unknown)
+                .then_with(|| b.max_confidence.total_cmp(&a.max_confidence))
+                .then_with(|| b.visible_bands.cmp(&a.visible_bands))
+                .then_with(|| a.class_name.cmp(&b.class_name))
+        });
+
+        VisibleClasses {
+            runs,
+            legend,
+            visible_band_count,
+            has_unknown,
+        }
+    }
+}
+
+/// Per-window source-revision index backing cold timeline pan and zoom.
+/// Owned inside `State` (no global static UI cache) and rebuilt only when source identity
+/// or project contents change.
+#[derive(Debug)]
+pub(crate) struct TimelineIndex {
+    project_id: String,
+    project_revision: u64,
+    duration_ms: u64,
+    chat_len: usize,
+    classifications_len: usize,
+    chat: ChatAnalyticsIndex,
+    classifications: ClassificationIndex,
+    #[cfg(test)]
+    pub(crate) generation: u64,
+}
+
+impl TimelineIndex {
+    pub(crate) fn new(snapshot: &Snapshot) -> Self {
+        let mut index = Self {
+            project_id: String::new(),
+            project_revision: u64::MAX,
+            duration_ms: u64::MAX,
+            chat_len: usize::MAX,
+            classifications_len: usize::MAX,
+            chat: ChatAnalyticsIndex::default(),
+            classifications: ClassificationIndex::default(),
+            #[cfg(test)]
+            generation: 0,
+        };
+        index.sync(snapshot);
+        index
+    }
+
+    pub(crate) fn matches(&self, snapshot: &Snapshot) -> bool {
+        self.project_id == snapshot.project.id
+            && self.project_revision == snapshot.project_revision
+            && self.duration_ms == snapshot.project.duration_ms
+            && self.chat_len == snapshot.project.chat.len()
+            && self.classifications_len == snapshot.project.classifications.len()
+    }
+
+    /// Rebuild only when source identity or project contents change.
+    /// Panning, zooming, seeking, and chat delay shifts do not trigger a rebuild.
+    pub(crate) fn sync(&mut self, snapshot: &Snapshot) -> bool {
+        if self.matches(snapshot) {
+            return false;
+        }
+        self.project_id = snapshot.project.id.clone();
+        self.project_revision = snapshot.project_revision;
+        self.duration_ms = snapshot.project.duration_ms;
+        self.chat_len = snapshot.project.chat.len();
+        self.classifications_len = snapshot.project.classifications.len();
+        self.chat = ChatAnalyticsIndex::new(&snapshot.project);
+        self.classifications = ClassificationIndex::new(&snapshot.project.classifications);
+        #[cfg(test)]
+        {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        true
+    }
+
+    pub(crate) fn chat_buckets_in_range(
+        &self,
+        bucket_ms: u64,
+        delay_ms: i64,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<Vec<ChatBucket>, CoreError> {
+        self.chat
+            .buckets_in_range(bucket_ms, delay_ms, start_ms, end_ms)
+    }
+
+    pub(crate) fn summarize_visible_classes(
+        &self,
+        start_ms: u64,
+        end_ms: u64,
+        graph_w: f32,
+    ) -> VisibleClasses {
+        self.classifications
+            .summarize_visible(start_ms, end_ms, graph_w)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visited_classification_bands(&self, start_ms: u64, end_ms: u64) -> usize {
+        if self.classifications.bands.is_empty() || start_ms >= end_ms {
+            return 0;
+        }
+        let query_end = self
+            .classifications
+            .bands
+            .partition_point(|band| band.start_ms < end_ms);
+        if query_end == 0 {
+            return 0;
+        }
+        if start_ms == 0 {
+            return query_end;
+        }
+        let block_limit = query_end.div_ceil(CLASS_BLOCK_SIZE);
+        let mut visited = 0_usize;
+        self.classifications.visit_overlapping_blocks(
+            1,
+            0,
+            self.classifications.tree_size,
+            block_limit,
+            start_ms,
+            &mut |block_idx| {
+                let slice_start = block_idx * CLASS_BLOCK_SIZE;
+                let slice_end = (slice_start + CLASS_BLOCK_SIZE).min(query_end);
+                visited += slice_end - slice_start;
+            },
+        );
+        visited
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::*;
     use super::super::{CHAT_BUILDS, HEADER_BUILDS, WAVEFORM_BUILDS};
     use super::{
-        format_class_legend_hover, format_class_legend_short, project_waveform_columns,
-        select_waveform_peaks, summarize_visible_classes, visible_chat_buckets,
-        visible_waveform_slice,
+        TimelineIndex, format_class_legend_hover, format_class_legend_short,
+        project_waveform_columns, select_waveform_peaks, summarize_visible_classes,
+        visible_chat_buckets, visible_waveform_slice,
     };
     use cliptit_core::{
         ChatBucket, ChatMessage, ClassificationBand, Engine, Marker, Project, Provenance,
-        TranscriptSpan, WaveformLevel, WaveformPeak, Word, chat_buckets,
+        TranscriptSpan, WaveformLevel, WaveformPeak, Word, chat_buckets, chat_buckets_in_range,
     };
     use rune::{Env, Runtime, thread_cpu_mark, thread_cpu_since};
     use std::time::Instant;
@@ -834,8 +1248,9 @@ mod tests {
             confidence: 0.0,
             class_id: None,
         }];
-        rt.state
-            .dispatch(json!({"command": "import_project", "project": project_a}));
+        rt.state.dispatch(
+            json!({"command": "import_project", "project": project_a, "discard_unsaved": true}),
+        );
         assert!(
             rt.state.error.is_none(),
             "unexpected error: {:?}",
@@ -922,6 +1337,234 @@ mod tests {
         click_key(&mut rt, "zoom-fit");
         assert_eq!(rt.state.snapshot.timeline.start_ms, 0);
         assert_eq!(rt.state.snapshot.timeline.end_ms, duration);
+    }
+
+    #[test]
+    fn windowed_timeline_index_matches_canonical_counts_scale_offsets_and_classes() {
+        let mut project = synthetic_4h_demo_project();
+        // Inject overlapping unsorted bands with tied confidences and Unknown ties
+        // to verify ClassificationIndex preserves exact tie-breaking order.
+        project.classifications.push(ClassificationBand {
+            id: "tie-first-speech".into(),
+            start_ms: 7_202_000,
+            end_ms: 7_208_000,
+            class_name: "Speech (demo)".into(),
+            confidence: 0.99,
+            class_id: Some(0),
+        });
+        project.classifications.push(ClassificationBand {
+            id: "tie-second-music".into(),
+            start_ms: 7_202_000,
+            end_ms: 7_208_000,
+            class_name: "Music (demo)".into(),
+            confidence: 0.99,
+            class_id: Some(132),
+        });
+        project.classifications.push(ClassificationBand {
+            id: "long-background-unknown".into(),
+            start_ms: 0,
+            end_ms: project.duration_ms,
+            class_name: "Unknown (floor)".into(),
+            confidence: 0.0,
+            class_id: None,
+        });
+
+        let snapshot = Engine::new(project.clone()).snapshot();
+        let index = TimelineIndex::new(&snapshot);
+        let graph_w = 1320.0_f32;
+        let viewports = [
+            (0_u64, project.duration_ms),
+            (7_200_000, 7_230_000),
+            (7_200_333, 7_230_333),
+            (14_370_500, 14_400_000),
+            (500, 5_500),
+        ];
+
+        for delay_ms in [-45_000_i64, 0, 30_000] {
+            for &(start, end) in &viewports {
+                let span = (end - start) as f64;
+                let bucket_ms = ((span / 160.0) as u64).max(1_000);
+                let full = chat_buckets(&project, bucket_ms, delay_ms).unwrap();
+                let expected = visible_chat_buckets(&full, start, end);
+                let windowed =
+                    chat_buckets_in_range(&project, bucket_ms, delay_ms, start, end).unwrap();
+                let indexed = index
+                    .chat_buckets_in_range(bucket_ms, delay_ms, start, end)
+                    .unwrap();
+                assert_eq!(
+                    windowed, expected,
+                    "windowed buckets diverged at [{start},{end}) delay={delay_ms}"
+                );
+                assert_eq!(
+                    indexed, expected,
+                    "indexed buckets diverged at [{start},{end}) delay={delay_ms}"
+                );
+
+                // Verify lane normalization scales (max messages and max unique authors) match.
+                let expected_max_msg = expected
+                    .iter()
+                    .map(|b| b.message_count)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let indexed_max_msg = indexed
+                    .iter()
+                    .map(|b| b.message_count)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let expected_max_authors = expected
+                    .iter()
+                    .map(|b| b.unique_authors)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let indexed_max_authors = indexed
+                    .iter()
+                    .map(|b| b.unique_authors)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                assert_eq!(indexed_max_msg, expected_max_msg);
+                assert_eq!(indexed_max_authors, expected_max_authors);
+            }
+        }
+
+        for &(start, end) in &viewports {
+            let expected_classes =
+                summarize_visible_classes(&project.classifications, start, end, graph_w);
+            let indexed_classes = index.summarize_visible_classes(start, end, graph_w);
+            assert_eq!(
+                indexed_classes, expected_classes,
+                "indexed classifications diverged at [{start},{end})"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_index_invalidates_only_on_source_changes_and_stays_isolated_per_window() {
+        let mut project_a = Engine::demo().snapshot().project;
+        let mut rt = timeline_runtime(project_a.clone(), 1480.0);
+        let initial_gen = rt.state.timeline_index.generation;
+        assert_eq!(initial_gen, 1);
+
+        // Playback sync, seek, pan/zoom, chat delay shift, and resize must NOT rebuild TimelineIndex.
+        for &(start_ms, end_ms) in &[
+            (100_000_u64, 130_000_u64),
+            (200_333, 230_333),
+            (350_000, 380_000),
+            (0, project_a.duration_ms),
+        ] {
+            rt.state
+                .dispatch(json!({"command": "set_zoom", "start_ms": start_ms, "end_ms": end_ms}));
+            rt.invalidate();
+            rt.frame(1.0 / 30.0);
+            assert_eq!(rt.state.timeline_index.generation, initial_gen);
+        }
+        rt.state
+            .dispatch(json!({"command": "sync_position", "position_ms": 120_000}));
+        rt.state
+            .dispatch(json!({"command": "set_chat_delay", "delay_ms": -12_000}));
+        rt.set_viewport((1200.0, 310.0), 1.0);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        assert_eq!(rt.state.timeline_index.generation, initial_gen);
+        assert_matches_fresh_timeline(&mut rt, 1200.0, "post_pan_and_delay");
+
+        // Source mutation (add marker -> bumps project_revision) rebuilds TimelineIndex.
+        rt.state.dispatch(json!({
+            "command": "add_marker",
+            "start_ms": 50_000,
+            "end_ms": 60_000,
+            "label": "Moment"
+        }));
+        assert_eq!(rt.state.timeline_index.generation, initial_gen + 1);
+        assert_matches_fresh_timeline(&mut rt, 1200.0, "post_marker");
+
+        // Replacing the project rebuilds TimelineIndex for this window only.
+        let mut rt_other = timeline_runtime(Engine::demo().snapshot().project, 1480.0);
+        let other_gen = rt_other.state.timeline_index.generation;
+        project_a.id = "distinct-source-b".into();
+        project_a.chat.truncate(5);
+        rt.state.dispatch(
+            json!({"command": "import_project", "project": project_a,"discard_unsaved":true}),
+        );
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        assert_eq!(rt.state.timeline_index.generation, initial_gen + 2);
+        assert_eq!(rt_other.state.timeline_index.generation, other_gen);
+        assert_matches_fresh_timeline(&mut rt, 1200.0, "post_replace_a");
+        assert_matches_fresh_timeline(&mut rt_other, 1480.0, "post_replace_other");
+    }
+
+    #[test]
+    fn cold_30s_pan_work_and_output_stay_bounded_while_preserving_keys_and_a11y() {
+        let project = synthetic_4h_demo_project();
+        let mut rt = timeline_runtime(project.clone(), 1480.0);
+        let index_gen = rt.state.timeline_index.generation;
+
+        // Deterministic algorithmic work bounds on 4h VOD (100k chat, 33k classifications) at 30s zoom:
+        let start = 7_200_333_u64;
+        let end = start + 30_000;
+        let visible_buckets = rt
+            .state
+            .timeline_index
+            .chat_buckets_in_range(1_000, 0, start, end)
+            .unwrap();
+        assert!(
+            visible_buckets.len() <= 31,
+            "30s window must allocate <=31 buckets, not 14,400: got {}",
+            visible_buckets.len()
+        );
+        let visited_bands = rt
+            .state
+            .timeline_index
+            .visited_classification_bands(start, end);
+        assert!(
+            visited_bands <= 256,
+            "30s window must visit only overlapping classification blocks out of 33,000 bands: got {visited_bands}"
+        );
+
+        // Pan across 10 distinct 30s windows, verifying index reuse, bounded instances,
+        // automation keys, slider a11y values, and exact match to fresh uncached render.
+        let viewports = cold_pan_30s_viewports(10);
+        for (step, &(pan_start, pan_end)) in viewports.iter().enumerate() {
+            let playhead = pan_start + 5_000;
+            rt.state
+                .dispatch(json!({"command": "set_zoom", "start_ms": pan_start, "end_ms": pan_end}));
+            rt.state
+                .dispatch(json!({"command": "seek", "position_ms": playhead}));
+            rt.invalidate();
+            rt.frame(1.0 / 30.0);
+
+            assert_eq!(
+                rt.state.timeline_index.generation, index_gen,
+                "cold pan step {step} must not rebuild source-revision TimelineIndex"
+            );
+            assert_eq!(slider_a11y_values(&rt), vec![playhead as f64; 3]);
+            assert!(
+                rt.instances().len() < 3_000,
+                "bounded GPU instances during 30s cold pan: {}",
+                rt.instances().len()
+            );
+        }
+        for key in [
+            "timeline",
+            "zoom-out",
+            "zoom-in",
+            "zoom-fit",
+            "waveform",
+            "activity",
+            "engagement",
+            "navigator",
+            "waveform-class-legend",
+        ] {
+            assert!(
+                rt.find(key).is_some(),
+                "Expected automation key {key} after cold pan"
+            );
+        }
+        assert_matches_fresh_timeline(&mut rt, 1480.0, "cold_30s_pan_final");
     }
 
     /// Build a representative synthetic 4-hour VOD project (14,400,000 ms).
@@ -1246,6 +1889,238 @@ mod tests {
                 .unwrap();
             rt.state.refresh();
             measure_warm_frames("full_app_zoom_30s", &mut rt, 7_205_000, 30);
+        }
+    }
+
+    fn summarize_samples(
+        label: &str,
+        cpu_samples_ms: &mut [f64],
+        wall_samples_ms: &mut [f64],
+        instances: Option<usize>,
+    ) {
+        let frames = cpu_samples_ms.len();
+        let total_cpu_ms: f64 = cpu_samples_ms.iter().sum();
+        let total_wall_ms: f64 = wall_samples_ms.iter().sum();
+        cpu_samples_ms.sort_by(f64::total_cmp);
+        wall_samples_ms.sort_by(f64::total_cmp);
+        let median_cpu = cpu_samples_ms[frames / 2];
+        let p95_cpu = cpu_samples_ms[(frames * 95) / 100];
+        let median_wall = wall_samples_ms[frames / 2];
+        let mean_cpu = total_cpu_ms / frames as f64;
+        let mean_wall = total_wall_ms / frames as f64;
+        if let Some(instances) = instances {
+            eprintln!(
+                "[BENCH-COLD] {label} ({frames}f): mean_cpu={mean_cpu:.3}ms median_cpu={median_cpu:.3}ms p95_cpu={p95_cpu:.3}ms mean_wall={mean_wall:.3}ms median_wall={median_wall:.3}ms | instances={instances}"
+            );
+        } else {
+            eprintln!(
+                "[BENCH-STAGE] {label} ({frames}f): mean_cpu={mean_cpu:.3}ms median_cpu={median_cpu:.3}ms p95_cpu={p95_cpu:.3}ms mean_wall={mean_wall:.3}ms median_wall={median_wall:.3}ms"
+            );
+        }
+    }
+
+    fn measure_cold_viewports(label: &str, rt: &mut Runtime<State>, viewports: &[(u64, u64)]) {
+        // Warm up initial font shaping and layout once before measuring pan/zoom misses.
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+
+        let mut cpu_samples_ms = Vec::with_capacity(viewports.len());
+        let mut wall_samples_ms = Vec::with_capacity(viewports.len());
+        for &(start_ms, end_ms) in viewports {
+            rt.state
+                .engine
+                .execute_json(
+                    json!({"command": "set_zoom", "start_ms": start_ms, "end_ms": end_ms}),
+                )
+                .unwrap();
+            rt.state.refresh();
+            rt.invalidate();
+            let f_wall = Instant::now();
+            let f_cpu = thread_cpu_mark();
+            rt.frame(1.0 / 30.0);
+            let f_cpu_ms = f_cpu.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0;
+            cpu_samples_ms.push(f_cpu_ms);
+            wall_samples_ms.push(f_wall.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let instances = rt.instances().len();
+        summarize_samples(
+            label,
+            &mut cpu_samples_ms,
+            &mut wall_samples_ms,
+            Some(instances),
+        );
+    }
+
+    fn cold_pan_full_4h_viewports(duration_ms: u64, frames: usize) -> Vec<(u64, u64)> {
+        let span = duration_ms - 60_000;
+        (0..frames)
+            .map(|step| {
+                let start_ms = (step as u64 + 1) * 2_000;
+                (start_ms, start_ms + span)
+            })
+            .collect()
+    }
+
+    fn cold_pan_30s_viewports(frames: usize) -> Vec<(u64, u64)> {
+        (0..frames)
+            .map(|step| {
+                let start_ms = 1_000_000 + step as u64 * 100_000 + (step as u64 * 137) % 997;
+                (start_ms, start_ms + 30_000)
+            })
+            .collect()
+    }
+
+    fn cold_zoom_sweep_viewports(duration_ms: u64, frames: usize) -> Vec<(u64, u64)> {
+        let center = duration_ms / 2;
+        let min_span = 30_000_f64;
+        let max_span = duration_ms as f64;
+        (0..frames)
+            .map(|step| {
+                let t = step as f64 / (frames.saturating_sub(1).max(1)) as f64;
+                let span = (max_span * (min_span / max_span).powf(t))
+                    .round()
+                    .clamp(min_span, max_span) as u64;
+                let start_ms = center.saturating_sub(span / 2).min(duration_ms - span);
+                (start_ms, start_ms + span)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --ignored --nocapture for 4h VOD cold pan/zoom benchmark measurements"]
+    fn benchmark_4h_timeline_cold_pan_zoom() {
+        let project = synthetic_4h_demo_project();
+        let full_4h_pan = cold_pan_full_4h_viewports(project.duration_ms, 30);
+        let zoom_30s_pan = cold_pan_30s_viewports(30);
+        let zoom_sweep = cold_zoom_sweep_viewports(project.duration_ms, 30);
+
+        eprintln!(
+            "[BENCH-COLD] dataset: duration={}ms chat={} waveform={} levels={} classifications={} markers={} profile={}",
+            project.duration_ms,
+            project.chat.len(),
+            project.waveform.len(),
+            project.waveform_levels.len(),
+            project.classifications.len(),
+            project.markers.len(),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+
+        // 1. Isolated timeline Runtime (1480x310).
+        {
+            let mut rt = Runtime::new(
+                make_state(project.clone()),
+                |s: &State, cx: &mut Cx<State>| super::super::view(s, cx.window_size().0),
+                (1480.0, 310.0),
+                Env::new(true, 1.0),
+            );
+            measure_cold_viewports("timeline_only_full_4h_cold_pan", &mut rt, &full_4h_pan);
+            measure_cold_viewports("timeline_only_30s_cold_pan", &mut rt, &zoom_30s_pan);
+            measure_cold_viewports("timeline_only_cold_zoom_sweep", &mut rt, &zoom_sweep);
+        }
+
+        // 2. Full Studio app view Runtime (1480x940).
+        {
+            let mut rt = Runtime::new(
+                make_state(project.clone()),
+                super::super::super::view,
+                (1480.0, 940.0),
+                Env::new(true, 1.0),
+            );
+            measure_cold_viewports("full_app_full_4h_cold_pan", &mut rt, &full_4h_pan);
+            measure_cold_viewports("full_app_30s_cold_pan", &mut rt, &zoom_30s_pan);
+        }
+
+        // 3. Stage-level isolated attribution on the exact same viewports (graph_w = 1320.0).
+        let graph_w = 1320.0_f32;
+        let snapshot = Engine::new(project.clone()).snapshot();
+        let build_wall = Instant::now();
+        let build_cpu = thread_cpu_mark();
+        let index = TimelineIndex::new(&snapshot);
+        let build_cpu_ms = build_cpu.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0;
+        let build_wall_ms = build_wall.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!(
+            "[BENCH-STAGE] timeline_index_build (1x per source revision): cpu={build_cpu_ms:.3}ms wall={build_wall_ms:.3}ms"
+        );
+
+        for (name, viewports) in [
+            ("full_4h_cold_pan", &full_4h_pan),
+            ("30s_cold_pan", &zoom_30s_pan),
+        ] {
+            let mut chat_idx_cpu = Vec::with_capacity(viewports.len());
+            let mut chat_idx_wall = Vec::with_capacity(viewports.len());
+            let mut chat_win_cpu = Vec::with_capacity(viewports.len());
+            let mut chat_win_wall = Vec::with_capacity(viewports.len());
+            let mut cls_cpu = Vec::with_capacity(viewports.len());
+            let mut cls_wall = Vec::with_capacity(viewports.len());
+            let mut wave_cpu = Vec::with_capacity(viewports.len());
+            let mut wave_wall = Vec::with_capacity(viewports.len());
+            let mut sink = 0usize;
+
+            for &(start, end) in viewports {
+                let span = (end - start) as f64;
+                let bucket_ms = ((span / 160.0) as u64).max(1_000);
+
+                let w = Instant::now();
+                let c = thread_cpu_mark();
+                let vis = index
+                    .chat_buckets_in_range(bucket_ms, 0, start, end)
+                    .unwrap();
+                sink = sink.wrapping_add(vis.len());
+                chat_idx_cpu.push(c.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0);
+                chat_idx_wall.push(w.elapsed().as_secs_f64() * 1_000.0);
+
+                let w = Instant::now();
+                let c = thread_cpu_mark();
+                let vis_win = chat_buckets_in_range(&project, bucket_ms, 0, start, end).unwrap();
+                sink = sink.wrapping_add(vis_win.len());
+                chat_win_cpu.push(c.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0);
+                chat_win_wall.push(w.elapsed().as_secs_f64() * 1_000.0);
+
+                let w = Instant::now();
+                let c = thread_cpu_mark();
+                let classes = index.summarize_visible_classes(start, end, graph_w);
+                sink = sink.wrapping_add(classes.runs.len());
+                cls_cpu.push(c.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0);
+                cls_wall.push(w.elapsed().as_secs_f64() * 1_000.0);
+
+                let w = Instant::now();
+                let c = thread_cpu_mark();
+                let peaks = select_waveform_peaks(&project, end - start, graph_w);
+                let vis_peaks = visible_waveform_slice(peaks, start, end);
+                let cols = project_waveform_columns(vis_peaks, start, end, graph_w);
+                sink = sink.wrapping_add(cols.len());
+                wave_cpu.push(c.and_then(thread_cpu_since).unwrap_or(0.0) / 1_000_000.0);
+                wave_wall.push(w.elapsed().as_secs_f64() * 1_000.0);
+            }
+            assert!(sink > 0);
+            summarize_samples(
+                &format!("{name}/chat_analytics_indexed"),
+                &mut chat_idx_cpu,
+                &mut chat_idx_wall,
+                None,
+            );
+            summarize_samples(
+                &format!("{name}/chat_analytics_windowed_unindexed"),
+                &mut chat_win_cpu,
+                &mut chat_win_wall,
+                None,
+            );
+            summarize_samples(
+                &format!("{name}/classifications_indexed"),
+                &mut cls_cpu,
+                &mut cls_wall,
+                None,
+            );
+            summarize_samples(
+                &format!("{name}/waveform"),
+                &mut wave_cpu,
+                &mut wave_wall,
+                None,
+            );
         }
     }
 }

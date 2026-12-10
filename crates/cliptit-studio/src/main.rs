@@ -16,7 +16,28 @@ impl Drop for ShutdownJobs {
         if !self.0.shutdown_jobs() {
             eprintln!("Some analysis jobs did not stop within the shutdown deadline.");
         }
+        // Keep unsaved work for the next session. A clean project removes the snapshot.
+        match self.0.finish_recovery() {
+            Ok(status) if status.written_revision.is_some() => eprintln!(
+                "Unsaved project changes were kept for recovery: {}",
+                status.path.unwrap_or_default()
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("{error}"),
+        }
     }
+}
+
+fn recovery_dir(settings_path: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("CLIPTIT_RECOVERY_DIR")
+        .map(Into::into)
+        .unwrap_or_else(|| {
+            settings_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("recovery")
+        })
 }
 
 fn main() {
@@ -56,7 +77,18 @@ fn run() -> Result<()> {
         helpers.work_dir = path.into();
     }
     let engine = Engine::with_settings(project, settings).with_helper_config(helpers);
+    let mut startup_error = None;
+    if let Err(error) = engine.enable_recovery(recovery_dir(&settings_path)) {
+        let message = format!("Crash recovery is unavailable: {error}");
+        eprintln!("{message}");
+        startup_error = Some(message);
+    }
     let _shutdown = ShutdownJobs(engine.clone());
+    if options.doctor {
+        let report = engine.execute_json(serde_json::json!({"command":"check_setup"}))?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let (signal_tx, signal_rx) = std::sync::mpsc::channel();
     if options.headless || options.wait {
         ctrlc::set_handler(move || {
@@ -119,6 +151,11 @@ fn run() -> Result<()> {
         if engine.status().settings != Settings::load(&settings_path)? {
             engine.status().settings.save(&settings_path)?;
         }
+        if let Some(path) = &options.save {
+            let saved =
+                engine.execute_json(serde_json::json!({"command":"save_project","path":path}))?;
+            result = serde_json::json!({"result":result,"saved_project":saved["path"]});
+        }
         println!("{}", serde_json::to_string(&result)?);
         if !options.scripting_api {
             return Ok(());
@@ -128,7 +165,6 @@ fn run() -> Result<()> {
     if options.headless && !api_enabled {
         bail!("--headless requires --scripting-api, an enabled API setting, or --command");
     }
-    let mut startup_error = None;
     let server = if api_enabled {
         let port = options
             .api_port
@@ -152,6 +188,17 @@ fn run() -> Result<()> {
 
     if options.headless {
         eprintln!("CliptIt Studio headless. Press Ctrl+C to stop.");
+        let orphaned = engine
+            .recovery_entries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !entry.owner_active)
+            .count();
+        if orphaned > 0 {
+            eprintln!(
+                "{orphaned} recovery snapshot(s) found. Use list_recovery and recover_project or discard_recovery."
+            );
+        }
         let mut saved = engine.status().settings;
         let mut server = server;
         loop {

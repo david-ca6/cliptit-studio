@@ -44,6 +44,8 @@ pub use timing::{
 /// Configuration for running end-to-end media transcription through `ffmpeg` and `transcribe-cpp`.
 #[derive(Clone, Debug)]
 pub struct TranscribeRequest {
+    /// Optional editor clock. Decode pads or trims to this exact duration.
+    pub source_duration_ms: Option<u64>,
     pub input_path: PathBuf,
     pub model_path: PathBuf,
     pub family: ModelFamily,
@@ -64,11 +66,28 @@ pub struct PipelineConfig {
     pub model_revision: Option<String>,
 }
 
+/// Measured pipeline work for the helper stderr protocol. Loading has no source time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PipelineProgress {
+    pub phase: &'static str,
+    pub processed_ms: Option<u64>,
+    pub chunks_processed: u64,
+}
+
 /// Transcribes `request.input_path` by decoding 16 kHz mono PCM via `ffmpeg` and running
 /// native `TimestampLevel::Word` inference through `TranscribeCppBackend`.
 pub fn transcribe_media(
     request: &TranscribeRequest,
     cancel: Option<&CancelFlag>,
+) -> Result<HelperArtifact, AsrError> {
+    transcribe_media_with_progress(request, cancel, &mut |_| {})
+}
+
+/// Transcribes local media and reports phase changes without estimating percentages.
+pub fn transcribe_media_with_progress(
+    request: &TranscribeRequest,
+    cancel: Option<&CancelFlag>,
+    progress: &mut impl FnMut(PipelineProgress),
 ) -> Result<HelperArtifact, AsrError> {
     validate_source_id(&request.source_id)?;
     let _ = chunk_ms_to_samples(request.chunk_ms)?;
@@ -82,6 +101,11 @@ pub fn transcribe_media(
         flag.check()?;
     }
 
+    progress(PipelineProgress {
+        phase: "load_model",
+        processed_ms: None,
+        chunks_processed: 0,
+    });
     let mut backend = TranscribeCppBackend::load(
         &request.model_path,
         request.family,
@@ -93,7 +117,16 @@ pub fn transcribe_media(
         flag.check()?;
     }
 
-    let pcm_stream = FfmpegPcmStream::spawn(&request.ffmpeg_program, &request.input_path)?;
+    progress(PipelineProgress {
+        phase: "decode",
+        processed_ms: Some(0),
+        chunks_processed: 0,
+    });
+    let pcm_stream = FfmpegPcmStream::spawn_with_duration(
+        &request.ffmpeg_program,
+        &request.input_path,
+        request.source_duration_ms,
+    )?;
     let config = PipelineConfig {
         source_id: request.source_id.clone(),
         chunk_ms: request.chunk_ms,
@@ -101,7 +134,7 @@ pub fn transcribe_media(
         model_revision: request.model_revision.clone(),
     };
 
-    transcribe_pcm_stream(pcm_stream, &mut backend, &config, cancel)
+    transcribe_pcm_stream_with_progress(pcm_stream, &mut backend, &config, cancel, progress)
 }
 
 /// Runs the bounded chunking, padding, inference, exact sample-offset projection, and
@@ -111,6 +144,17 @@ pub fn transcribe_pcm_stream<S: PcmSource, B: AsrBackend>(
     backend: &mut B,
     config: &PipelineConfig,
     cancel: Option<&CancelFlag>,
+) -> Result<HelperArtifact, AsrError> {
+    transcribe_pcm_stream_with_progress(source, backend, config, cancel, &mut |_| {})
+}
+
+/// Runs the PCM pipeline with measured chunk and decode notifications.
+pub fn transcribe_pcm_stream_with_progress<S: PcmSource, B: AsrBackend>(
+    source: S,
+    backend: &mut B,
+    config: &PipelineConfig,
+    cancel: Option<&CancelFlag>,
+    progress: &mut impl FnMut(PipelineProgress),
 ) -> Result<HelperArtifact, AsrError> {
     validate_source_id(&config.source_id)?;
     let requested_chunk_samples = chunk_ms_to_samples(config.chunk_ms)?;
@@ -145,10 +189,27 @@ pub fn transcribe_pcm_stream<S: PcmSource, B: AsrBackend>(
     let mut chunks_processed = 0_u64;
     let mut detected_language: Option<String> = model_info.effective_language_hint.clone();
 
-    while let Some(chunk) = chunker.next_chunk(cancel)? {
+    let mut processed_ms = 0;
+    loop {
         if let Some(flag) = cancel {
             flag.check()?;
         }
+        progress(PipelineProgress {
+            phase: "decode",
+            processed_ms: Some(processed_ms),
+            chunks_processed,
+        });
+        let Some(chunk) = chunker.next_chunk(cancel)? else {
+            break;
+        };
+        if let Some(flag) = cancel {
+            flag.check()?;
+        }
+        progress(PipelineProgress {
+            phase: "transcribe",
+            processed_ms: Some(processed_ms),
+            chunks_processed,
+        });
         let padded = pad_chunk_for_inference(&chunk.samples, model_info.trailing_silence_samples);
         let raw = backend.transcribe_chunk(&padded, cancel)?;
 
@@ -165,10 +226,21 @@ pub fn transcribe_pcm_stream<S: PcmSource, B: AsrBackend>(
         let spans = projector.project_chunk(chunk.start_sample, chunk.samples.len(), &raw)?;
         transcript.extend(spans);
         chunks_processed += 1;
+        processed_ms = samples_to_ms_floor(chunk.start_sample + chunk.samples.len() as u64);
+        progress(PipelineProgress {
+            phase: "transcribe",
+            processed_ms: Some(processed_ms),
+            chunks_processed,
+        });
     }
 
     let total_samples = chunker.finish()?;
     let source_duration_ms = samples_to_ms_ceil(total_samples);
+    progress(PipelineProgress {
+        phase: "finalize",
+        processed_ms: Some(source_duration_ms),
+        chunks_processed,
+    });
 
     let provenance = Provenance {
         model_id: model_info.model_id,
@@ -213,7 +285,17 @@ pub fn run_and_write(
     output_path: &Path,
     cancel: Option<&CancelFlag>,
 ) -> Result<HelperArtifact, AsrError> {
-    let artifact = transcribe_media(request, cancel)?;
+    run_and_write_with_progress(request, output_path, cancel, &mut |_| {})
+}
+
+/// Transcribes and writes an artifact while reporting helper progress.
+pub fn run_and_write_with_progress(
+    request: &TranscribeRequest,
+    output_path: &Path,
+    cancel: Option<&CancelFlag>,
+    progress: &mut impl FnMut(PipelineProgress),
+) -> Result<HelperArtifact, AsrError> {
+    let artifact = transcribe_media_with_progress(request, cancel, progress)?;
     write_artifact_atomic(output_path, &artifact)?;
     Ok(artifact)
 }
@@ -347,8 +429,34 @@ mod tests {
             model_revision: Some("7e948f21".to_owned()),
         };
 
-        let artifact =
-            transcribe_pcm_stream(SlicePcmSource::new(&pcm), &mut backend, &config, None).unwrap();
+        let mut progress = Vec::new();
+        let artifact = transcribe_pcm_stream_with_progress(
+            SlicePcmSource::new(&pcm),
+            &mut backend,
+            &config,
+            None,
+            &mut |update| progress.push(update),
+        )
+        .unwrap();
+
+        assert_eq!(progress[0].phase, "decode");
+        assert_eq!(progress[0].processed_ms, Some(0));
+        let completed: Vec<_> = progress
+            .iter()
+            .filter(|p| p.phase == "transcribe")
+            .map(|p| (p.processed_ms, p.chunks_processed))
+            .collect();
+        assert_eq!(
+            completed,
+            vec![
+                (Some(0), 0),
+                (Some(30_000), 1),
+                (Some(30_000), 1),
+                (Some(30_500), 2)
+            ]
+        );
+        assert_eq!(progress.last().unwrap().phase, "finalize");
+        assert_eq!(progress.last().unwrap().processed_ms, Some(30_500));
 
         // Unified English appended 6,400 samples on both chunks, and padded short chunk 1 to 24,000 + 6,400.
         assert_eq!(backend.seen_chunk_lens, vec![486_400, 30_400]);

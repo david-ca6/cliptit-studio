@@ -1,8 +1,10 @@
 use crate::{
     ChatMessage, ClassificationBand, CoreError, Engine, ErrorCode, MAX_PROJECT_BYTES, Project,
     Provenance, TranscriptSpan, WaveformLevel, WaveformPeak,
+    engine::MediaGuard,
     model::random_id,
     persistence::{atomic_json, read_json},
+    recovery::RecoveredArtifact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,11 +14,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug)]
@@ -117,6 +119,9 @@ pub struct JobRequest {
     pub device: Option<String>,
     #[serde(default)]
     pub transcript_mode: Option<String>,
+    /// Let a media job replace unsaved work. The helper never receives it.
+    #[serde(default, skip_serializing)]
+    pub discard_unsaved: bool,
 }
 
 impl JobRequest {
@@ -136,6 +141,7 @@ impl JobRequest {
             revision: None,
             device: None,
             transcript_mode: None,
+            discard_unsaved: false,
         }
     }
 
@@ -236,6 +242,84 @@ pub enum JobStatus {
     Stale,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPhase {
+    Starting,
+    Download,
+    LoadModel,
+    Decode,
+    Transcribe,
+    Classify,
+    Chat,
+    PlaybackProxy,
+    Finalize,
+}
+
+/// Measured work only. An absent processed_ms means the phase is indeterminate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JobProgress {
+    pub phase: JobPhase,
+    pub processed_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub messages: Option<u64>,
+    pub chunks_processed: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ChatResult {
+    pub availability: Option<String>,
+    pub message_count: u64,
+    pub skipped_without_source_time: u64,
+    pub duplicate_messages: u64,
+    pub skipped_outside_source: u64,
+    pub limited: bool,
+    pub existing_chat_preserved: bool,
+    pub provider: Option<String>,
+    pub provider_messages: u64,
+    pub ignored_provider_actions: u64,
+    pub stop_reason: Option<String>,
+    pub limit_reached: bool,
+    pub adapter: Option<Value>,
+}
+
+impl ChatResult {
+    pub fn summary(&self) -> String {
+        let mut message = if self.message_count > 0 {
+            format!("Imported {} replay chat messages.", self.message_count)
+        } else if self.skipped_outside_source > 0 {
+            "No replay chat messages fall inside the source duration.".into()
+        } else if self.skipped_without_source_time > 0 {
+            "No replay chat messages have usable source timestamps.".into()
+        } else {
+            "Replay chat is empty or unavailable.".into()
+        };
+        if self.skipped_outside_source > 0 {
+            message.push_str(&format!(
+                " Skipped {} outside the source.",
+                self.skipped_outside_source
+            ));
+        }
+        if self.skipped_without_source_time > 0 {
+            message.push_str(&format!(
+                " Skipped {} without source timestamps.",
+                self.skipped_without_source_time
+            ));
+        }
+        if self.duplicate_messages > 0 {
+            message.push_str(&format!(" Removed {} duplicates.", self.duplicate_messages));
+        }
+        if self.limited {
+            message.push_str(" Retrieval used a message limit.");
+        }
+        if self.existing_chat_preserved {
+            message.push_str(" Existing chat was kept.");
+        }
+        message
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Job {
     pub id: String,
@@ -245,6 +329,10 @@ pub struct Job {
     pub started_at_ms: u64,
     pub finished_at_ms: Option<u64>,
     pub diagnostics: String,
+    #[serde(default)]
+    pub progress: Option<JobProgress>,
+    #[serde(default)]
+    pub chat_result: Option<ChatResult>,
     pub error: Option<CoreError>,
     pub artifact_path: Option<String>,
 }
@@ -257,6 +345,7 @@ struct JobExecution {
     request_path: PathBuf,
     artifact_path: PathBuf,
     generation: u64,
+    duration_ms: u64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -302,6 +391,8 @@ fn helper_error(error: Value) -> CoreError {
 #[derive(Deserialize)]
 struct ChatData {
     chat: Vec<ChatMessage>,
+    #[serde(flatten)]
+    result: ChatResult,
 }
 #[derive(Deserialize)]
 struct TranscriptData {
@@ -333,20 +424,42 @@ struct MediaData {
     synthetic: bool,
 }
 
+#[derive(Default)]
+struct ArtifactContext<'a> {
+    generation: Option<u64>,
+    cancel: Option<&'a AtomicBool>,
+    completion: Option<JobCompletion<'a>>,
+    discard_unsaved: bool,
+}
+
 impl Engine {
-    pub(crate) fn import_artifact(&self, path: PathBuf) -> Result<Value, CoreError> {
+    pub(crate) fn import_artifact(
+        &self,
+        path: PathBuf,
+        discard_unsaved: bool,
+    ) -> Result<Value, CoreError> {
         let artifact: Artifact = serde_json::from_value(read_json(&path, MAX_PROJECT_BYTES)?)?;
-        self.apply_artifact(artifact, None, None, None)?;
-        Ok(json!({"path":path,"revision":self.snapshot().revision}))
+        let chat_result = self.apply_artifact(
+            artifact,
+            ArtifactContext {
+                discard_unsaved,
+                ..ArtifactContext::default()
+            },
+        )?;
+        Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
     }
 
     fn apply_artifact(
         &self,
         artifact: Artifact,
-        generation: Option<u64>,
-        cancel: Option<&AtomicBool>,
-        completion: Option<JobCompletion<'_>>,
-    ) -> Result<(), CoreError> {
+        context: ArtifactContext<'_>,
+    ) -> Result<Option<ChatResult>, CoreError> {
+        let ArtifactContext {
+            generation,
+            cancel,
+            completion,
+            discard_unsaved,
+        } = context;
         if artifact.format_version != 1 {
             return Err(CoreError::new(
                 ErrorCode::UnsupportedVersion,
@@ -368,8 +481,28 @@ impl Engine {
                 "The helper result belongs to a source that is no longer active",
             ));
         }
-        let mut project = state.project.clone();
         let media = artifact.kind == "media";
+        let mut chat_result = None;
+        if media && completion.is_none() {
+            state.unsaved_work_guard(discard_unsaved)?;
+        }
+        // A media result replaces the project. Unsaved edits made after the
+        // job started were not covered by the start-time confirmation.
+        if media
+            && let Some(completion) = &completion
+            && let Some(guard) = state.media_guards.get(completion.id)
+            && ((guard.revision != state.project_revision && state.dirty())
+                || state
+                    .controls
+                    .keys()
+                    .any(|id| id != completion.id && !guard.approved_jobs.contains(id)))
+        {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The project changed or another job started while the media job ran. Save or discard it, then import again.",
+            ));
+        }
+        let mut project = state.project.clone();
         match artifact.kind.as_str() {
             "media" => {
                 let data: MediaData = serde_json::from_value(artifact.data)?;
@@ -396,7 +529,14 @@ impl Engine {
                 };
             }
             "chat" => {
-                project.chat = serde_json::from_value::<ChatData>(artifact.data)?.chat;
+                let mut data: ChatData = serde_json::from_value(artifact.data)?;
+                data.result.message_count = data.chat.len() as u64;
+                data.result.existing_chat_preserved =
+                    data.chat.is_empty() && !project.chat.is_empty();
+                if !data.chat.is_empty() {
+                    project.chat = data.chat;
+                }
+                chat_result = Some(data.result);
             }
             "transcript" => {
                 let data: TranscriptData = serde_json::from_value(artifact.data)?;
@@ -422,17 +562,66 @@ impl Engine {
             }
         }
         project.validate()?;
-        // Remove the successful worker before source replacement cancels peers.
-        if let Some(completion) = &completion {
-            state.controls.remove(completion.id);
-        }
+        // A media job replaces the source itself. Exclude its control only
+        // while replace_project cancels peers, then retain it until durable
+        // completion so cancellation and shutdown still see the worker.
+        let own_control = if media {
+            completion
+                .as_ref()
+                .and_then(|completion| state.controls.remove(completion.id))
+        } else {
+            None
+        };
         if media {
             state.replace_project(project, None);
-        } else {
+        } else if chat_result
+            .as_ref()
+            .is_none_or(|result| result.message_count > 0)
+        {
             state.project = project;
             state.rebuild_index();
-            state.revision = state.revision.wrapping_add(1);
-            state.project_revision = state.project_revision.wrapping_add(1);
+            state.touch_project();
+        }
+        if let (Some(completion), Some(control)) = (&completion, own_control) {
+            state.controls.insert(completion.id.to_string(), control);
+        }
+        if let Some(completion) = &completion {
+            let job = state.jobs.iter().find(|job| job.id == completion.id);
+            let record = job.map(|job| RecoveredArtifact {
+                job_id: job.id.clone(),
+                operation: job.operation,
+                source_id: job.source_id.clone(),
+                artifact_path: completion.artifact_path.to_string_lossy().into_owned(),
+                finished_at_ms: Some(now_ms()),
+            });
+            if let (Some(recovery), Some(record)) = (&mut state.recovery, record)
+                && !recovery
+                    .carried_artifacts
+                    .iter()
+                    .any(|artifact| artifact.job_id == record.job_id)
+            {
+                recovery.carried_artifacts.push(record);
+            }
+        }
+        let committed_generation = state.generation;
+        drop(state);
+        // Never expose Succeeded before the source identity and result exist
+        // in recovery (or in a current user save). Ordinary edits stay debounced.
+        self.flush_recovery().map_err(|error|CoreError::new(error.code,format!(
+            "The result is in the editor, but its recovery checkpoint failed: {error}. Save the project to keep this result."
+        )))?;
+        let mut state = self.lock();
+        if state.generation != committed_generation
+            || cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The source changed or the job was cancelled before durable completion",
+            ));
+        }
+        if let Some(completion) = &completion {
+            state.controls.remove(completion.id);
+            state.media_guards.remove(completion.id);
         }
         if let Some(completion) = completion
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == completion.id)
@@ -440,13 +629,19 @@ impl Engine {
             job.status = JobStatus::Succeeded;
             job.finished_at_ms = Some(now_ms());
             job.diagnostics = completion.diagnostics.into();
+            job.chat_result = chat_result.clone();
             job.error = None;
             job.artifact_path = Some(completion.artifact_path.to_string_lossy().into_owned());
         }
-        Ok(())
+        state.revision = state.revision.wrapping_add(1);
+        Ok(chat_result)
     }
 
     pub(crate) fn start_job(&self, mut request: JobRequest) -> Result<Value, CoreError> {
+        let replaces_project = matches!(
+            request.operation,
+            HelperOperation::ProbeMedia | HelperOperation::DownloadVod
+        );
         let (source_id, generation, duration_ms, config) = {
             let state = self.lock();
             if state.jobs_shutdown {
@@ -454,6 +649,9 @@ impl Engine {
                     ErrorCode::Conflict,
                     "The application is shutting down",
                 ));
+            }
+            if replaces_project {
+                state.unsaved_work_guard(request.discard_unsaved)?;
             }
             if request.input_path.is_none() {
                 request.input_path = state.project.media_path.clone();
@@ -486,7 +684,12 @@ impl Engine {
         }
         request.validate()?;
         if request.uses_native_asr() {
-            if !config.native_asr_program.is_file() {
+            // A bare program name uses PATH, just like the setup checker and
+            // Command::spawn. Explicit paths can fail before queuing a job.
+            if (config.native_asr_program.is_absolute()
+                || config.native_asr_program.components().count() > 1)
+                && !config.native_asr_program.is_file()
+            {
                 return Err(CoreError::new(
                     ErrorCode::NotFound,
                     format!(
@@ -519,46 +722,19 @@ impl Engine {
         object.insert("duration_ms".into(), json!(duration_ms));
         atomic_json(&request_path, &payload)?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job_source_id = source_id.clone();
-        {
-            let mut state = self.lock();
-            if state.jobs_shutdown {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
-                    "The application is shutting down",
-                ));
-            }
-            if state.generation != generation || state.project.id != source_id {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
-                    "The active source changed before the job could start",
-                ));
-            }
-            state.controls.insert(id.clone(), cancel.clone());
-            state.jobs.push(Job {
-                id: id.clone(),
-                source_id,
-                operation: request.operation,
-                status: JobStatus::Queued,
-                started_at_ms: now_ms(),
-                finished_at_ms: None,
-                diagnostics: String::new(),
-                error: None,
-                artifact_path: None,
-            });
-            state.revision = state.revision.wrapping_add(1);
-        }
-        let engine = self.clone();
         let execution = JobExecution {
             id: id.clone(),
             request,
-            source_id: job_source_id,
+            source_id,
             config,
             request_path,
             artifact_path,
             generation,
+            duration_ms,
             cancel,
         };
+        self.register_job(&execution)?;
+        let engine = self.clone();
         let thread_result = thread::Builder::new()
             .name(format!("cliptit-job-{id}"))
             .spawn(move || {
@@ -589,6 +765,60 @@ impl Engine {
         Ok(json!({"job_id":id}))
     }
 
+    fn register_job(&self, execution: &JobExecution) -> Result<(), CoreError> {
+        let JobExecution {
+            id,
+            request,
+            source_id,
+            generation,
+            cancel,
+            ..
+        } = execution;
+        let replaces_project = matches!(
+            request.operation,
+            HelperOperation::ProbeMedia | HelperOperation::DownloadVod
+        );
+        {
+            let mut state = self.lock();
+            if state.jobs_shutdown {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The application is shutting down",
+                ));
+            }
+            if state.generation != *generation || state.project.id != *source_id {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The active source changed before the job could start",
+                ));
+            }
+            if replaces_project {
+                state.unsaved_work_guard(request.discard_unsaved)?;
+                let guard = MediaGuard {
+                    revision: state.project_revision,
+                    approved_jobs: state.controls.keys().cloned().collect(),
+                };
+                state.media_guards.insert(id.clone(), guard);
+            }
+            state.controls.insert(id.clone(), cancel.clone());
+            state.jobs.push(Job {
+                id: id.clone(),
+                source_id: source_id.clone(),
+                operation: request.operation,
+                status: JobStatus::Queued,
+                started_at_ms: now_ms(),
+                finished_at_ms: None,
+                diagnostics: String::new(),
+                progress: None,
+                chat_result: None,
+                error: None,
+                artifact_path: None,
+            });
+            state.revision = state.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     fn run_helper(&self, execution: &JobExecution) -> Result<(), (CoreError, String)> {
         let JobExecution {
             id,
@@ -598,6 +828,7 @@ impl Engine {
             request_path,
             artifact_path,
             generation,
+            duration_ms,
             cancel,
         } = execution;
         if cancel.load(Ordering::Acquire) {
@@ -613,6 +844,8 @@ impl Engine {
                 family => family,
             };
             process
+                .arg("--source-duration-ms")
+                .arg(duration_ms.to_string())
                 .arg("--input")
                 .arg(
                     request
@@ -666,24 +899,42 @@ impl Engine {
             .map_err(|error| (error.into(), String::new()))?;
         {
             let mut state = self.lock();
-            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *id) {
+            if !cancel.load(Ordering::Acquire)
+                && state.generation == *generation
+                && let Some(job) = state.jobs.iter_mut().find(|job| job.id == *id)
+            {
                 job.status = JobStatus::Running;
+                job.progress = Some(JobProgress {
+                    phase: JobPhase::Starting,
+                    processed_ms: None,
+                    duration_ms: None,
+                    messages: None,
+                    chunks_processed: None,
+                });
                 state.revision = state.revision.wrapping_add(1);
             }
         }
-        // Drain both streams to prevent pipe backpressure. Retain bounded diagnostics only.
-        let stdout = child
-            .stdout
-            .take()
-            .map(|reader| thread::spawn(move || bounded_output(reader)));
-        let stderr = child
-            .stderr
-            .take()
-            .map(|reader| thread::spawn(move || bounded_output(reader)));
+        // Readers never acquire the engine lock or wait for a consumer/channel.
+        // Coalesce updates in one bounded buffer, then publish at most four times a second.
+        let output = Arc::new(Mutex::new(LiveOutput::default()));
+        let stdout = child.stdout.take().map(|mut reader| {
+            thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()))
+        });
+        let stderr = child.stderr.take().map(|reader| {
+            let output = output.clone();
+            let operation = request.operation;
+            let duration_ms = *duration_ms;
+            thread::spawn(move || read_diagnostics(reader, &output, operation, duration_ms))
+        });
+        let mut last_update = Instant::now() - LIVE_UPDATE_INTERVAL;
         let status = loop {
             if cancel.load(Ordering::Acquire) {
                 terminate_helper(&mut child);
                 break child.wait();
+            }
+            if last_update.elapsed() >= LIVE_UPDATE_INTERVAL {
+                self.publish_job_output(execution, &output);
+                last_update = Instant::now();
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -702,10 +953,13 @@ impl Engine {
         unsafe {
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
-        let diagnostics = stderr
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
+        let _ = stderr.map(|reader| reader.join());
         let _ = stdout.and_then(|reader| reader.join().ok());
+        self.publish_job_output(execution, &output);
+        let diagnostics = output
+            .lock()
+            .expect("Job output lock poisoned")
+            .diagnostics();
         let status = status.map_err(|error| (error.into(), diagnostics.clone()))?;
         if cancel.load(Ordering::Acquire) {
             return Err((
@@ -741,16 +995,49 @@ impl Engine {
         }
         self.apply_artifact(
             artifact,
-            Some(*generation),
-            Some(cancel),
-            Some(JobCompletion {
-                id,
-                diagnostics: &diagnostics,
-                artifact_path,
-            }),
+            ArtifactContext {
+                generation: Some(*generation),
+                cancel: Some(cancel),
+                completion: Some(JobCompletion {
+                    id,
+                    diagnostics: &diagnostics,
+                    artifact_path,
+                }),
+                discard_unsaved: request.discard_unsaved,
+            },
         )
         .map_err(|error| (error, diagnostics.clone()))?;
         Ok(())
+    }
+
+    fn publish_job_output(&self, execution: &JobExecution, output: &Mutex<LiveOutput>) {
+        let update = {
+            let Ok(mut output) = output.try_lock() else {
+                return;
+            };
+            if !output.dirty {
+                return;
+            }
+            output.dirty = false;
+            (output.diagnostics(), output.progress.clone())
+        };
+        let mut state = self.lock();
+        if execution.cancel.load(Ordering::Acquire)
+            || state.generation != execution.generation
+            || state.project.id != execution.source_id
+        {
+            return;
+        }
+        if let Some(job) = state.jobs.iter_mut().find(|job| job.id == execution.id)
+            && job.status == JobStatus::Running
+            && (job.diagnostics != update.0 || (update.1.is_some() && job.progress != update.1))
+        {
+            job.diagnostics = update.0;
+            if update.1.is_some() {
+                job.progress = update.1;
+            }
+            state.revision = state.revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn cancel_job(&self, id: &str) -> Result<Value, CoreError> {
@@ -794,6 +1081,7 @@ impl Engine {
     ) {
         let mut state = self.lock();
         state.controls.remove(id);
+        state.media_guards.remove(id);
         if let Some(job) = state.jobs.iter_mut().find(|job| job.id == id) {
             job.status = status;
             job.finished_at_ms = Some(now_ms());
@@ -815,7 +1103,7 @@ fn absolute_local_path(path: &str) -> Result<String, CoreError> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-fn terminate_helper(child: &mut std::process::Child) {
+pub(crate) fn terminate_helper(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // Let Python stop and reap its decoder/provider children first.
@@ -844,34 +1132,365 @@ fn terminate_helper(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-fn bounded_output(mut reader: impl Read) -> String {
-    let mut bytes = [0; 4_096];
-    let mut retained = Vec::new();
-    loop {
-        match reader.read(&mut bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                // Keep recent progress and terminal failures after long jobs.
-                let excess = retained
-                    .len()
-                    .saturating_add(count)
-                    .saturating_sub(32 * 1_024);
-                retained.drain(..excess);
-                retained.extend_from_slice(&bytes[..count]);
+const MAX_DIAGNOSTIC_BYTES: usize = 32 * 1_024;
+const MAX_PROGRESS_LINE_BYTES: usize = 8 * 1_024;
+const LIVE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct LiveOutput {
+    tail: Vec<u8>,
+    line: Vec<u8>,
+    oversized_line: bool,
+    progress: Option<JobProgress>,
+    dirty: bool,
+}
+
+impl LiveOutput {
+    fn push(&mut self, bytes: &[u8], operation: HelperOperation, duration_ms: u64) {
+        let excess = self
+            .tail
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(MAX_DIAGNOSTIC_BYTES);
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(MAX_DIAGNOSTIC_BYTES)..]);
+        self.dirty = true;
+        for &byte in bytes {
+            if byte == b'\n' {
+                if !self.oversized_line
+                    && let Some(progress) = parse_progress(&self.line, operation, duration_ms)
+                {
+                    self.progress = Some(progress);
+                }
+                self.line.clear();
+                self.oversized_line = false;
+            } else if !self.oversized_line {
+                if self.line.len() < MAX_PROGRESS_LINE_BYTES {
+                    self.line.push(byte);
+                } else {
+                    self.line.clear();
+                    self.oversized_line = true;
+                }
             }
         }
     }
-    String::from_utf8_lossy(&retained).into_owned()
+
+    fn diagnostics(&self) -> String {
+        // Lossy decoding can expand invalid bytes. Bound the resulting UTF-8 too.
+        let mut text = String::from_utf8_lossy(&self.tail).into_owned();
+        if text.len() > MAX_DIAGNOSTIC_BYTES {
+            let mut start = text.len() - MAX_DIAGNOSTIC_BYTES;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text.drain(..start);
+        }
+        text
+    }
+}
+
+fn parse_progress(
+    line: &[u8],
+    operation: HelperOperation,
+    duration_ms: u64,
+) -> Option<JobProgress> {
+    let record: Value = serde_json::from_slice(line).ok()?;
+    if record["format_version"].as_u64() != Some(1)
+        || !matches!(
+            record["helper"].as_str(),
+            Some("ClipTit helper" | "cliptit-asr")
+        )
+        || record["event"] != "progress"
+    {
+        return None;
+    }
+    let phase = match record["phase"].as_str() {
+        Some("download") => JobPhase::Download,
+        Some("load_model") => JobPhase::LoadModel,
+        Some("decode") => JobPhase::Decode,
+        Some("transcribe") => JobPhase::Transcribe,
+        Some("classify") => JobPhase::Classify,
+        Some("chat") => JobPhase::Chat,
+        Some("playback_proxy") => JobPhase::PlaybackProxy,
+        Some("finalize") => JobPhase::Finalize,
+        Some(_) => return None,
+        None => match operation {
+            HelperOperation::ProbeMedia | HelperOperation::Waveform => JobPhase::Decode,
+            HelperOperation::DownloadVod => JobPhase::Download,
+            HelperOperation::DownloadChat => JobPhase::Chat,
+            HelperOperation::Transcribe => JobPhase::Transcribe,
+            HelperOperation::Classify => JobPhase::Classify,
+        },
+    };
+    let indeterminate = matches!(phase, JobPhase::LoadModel | JobPhase::Download);
+    let processed_ms = (!indeterminate)
+        .then(|| {
+            record["processed_ms"]
+                .as_u64()
+                .or_else(|| record["decoded_ms"].as_u64())
+        })
+        .flatten();
+    let total = (!indeterminate)
+        .then(|| {
+            record["duration_ms"]
+                .as_u64()
+                .filter(|&ms| ms > 0)
+                .or((duration_ms > 0).then_some(duration_ms))
+        })
+        .flatten();
+    Some(JobProgress {
+        phase,
+        processed_ms,
+        duration_ms: total,
+        messages: record["messages"].as_u64(),
+        chunks_processed: record["chunks_processed"].as_u64(),
+    })
+}
+
+fn read_diagnostics(
+    mut reader: impl Read,
+    output: &Mutex<LiveOutput>,
+    operation: HelperOperation,
+    duration_ms: u64,
+) {
+    let mut bytes = [0; 4_096];
+    loop {
+        match reader.read(&mut bytes) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                output.lock().expect("Job output lock poisoned").push(
+                    &bytes[..count],
+                    operation,
+                    duration_ms,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_jsonl_recovers_after_native_logs_and_oversized_lines() {
+        let mut output = LiveOutput::default();
+        let native = b"ggml: loading weights\nnot json\n\xff\xfe\n";
+        output.push(native, HelperOperation::Transcribe, 9_000);
+        let record = br#"{"format_version":1,"helper":"cliptit-asr","event":"progress","phase":"load_model","processed_ms":100}"#;
+        for byte in record {
+            output.push(&[*byte], HelperOperation::Transcribe, 9_000);
+        }
+        output.push(b"\n", HelperOperation::Transcribe, 9_000);
+        let loading = output.progress.clone().unwrap();
+        assert_eq!(loading.phase, JobPhase::LoadModel);
+        assert_eq!((loading.processed_ms, loading.duration_ms), (None, None));
+        output.push(&vec![b'x'; 100_000], HelperOperation::Transcribe, 9_000);
+        assert!(output.line.is_empty());
+        output.push(b"\n{\"format_version\":1,\"helper\":\"ClipTit helper\",\"event\":\"progress\",\"decoded_ms\":1234}\n", HelperOperation::Transcribe, 9_000);
+        let measured = output.progress.clone().unwrap();
+        assert_eq!(measured.phase, JobPhase::Transcribe);
+        assert_eq!(
+            (measured.processed_ms, measured.duration_ms),
+            (Some(1234), Some(9_000))
+        );
+        assert!(output.tail.len() <= MAX_DIAGNOSTIC_BYTES);
+        output.push(&vec![0xff; 40_000], HelperOperation::Transcribe, 0);
+        assert!(output.diagnostics().len() <= MAX_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn unrelated_or_malformed_records_cannot_set_progress() {
+        for record in [
+            json!({"event":"progress","processed_ms":5}),
+            json!({"format_version":2,"helper":"cliptit-asr","event":"progress"}),
+            json!({"format_version":1,"helper":"another tool","event":"progress"}),
+            json!({"format_version":1,"helper":"cliptit-asr","event":"diagnostic","processed_ms":5}),
+            json!({"format_version":1,"helper":"cliptit-asr","event":"progress","phase":"unknown"}),
+            json!([1, 2]),
+        ] {
+            assert!(
+                parse_progress(
+                    &serde_json::to_vec(&record).unwrap(),
+                    HelperOperation::Waveform,
+                    0
+                )
+                .is_none()
+            );
+        }
+        let record = json!({"format_version":1,"helper":"cliptit-asr","event":"progress","processed_ms":-1,"duration_ms":"NaN","messages":1.5});
+        let progress = parse_progress(
+            &serde_json::to_vec(&record).unwrap(),
+            HelperOperation::Waveform,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                progress.processed_ms,
+                progress.duration_ms,
+                progress.messages
+            ),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn long_jobs_keep_the_terminal_error_in_bounded_diagnostics() {
         let mut output = vec![b'.'; 100_000];
         output.extend_from_slice(b"\nmodel failed near source end\n");
-        let retained = super::bounded_output(std::io::Cursor::new(output));
+        let buffer = std::sync::Mutex::new(super::LiveOutput::default());
+        super::read_diagnostics(
+            std::io::Cursor::new(output),
+            &buffer,
+            super::HelperOperation::Transcribe,
+            0,
+        );
+        let retained = buffer.lock().unwrap().diagnostics();
         assert_eq!(retained.len(), 32 * 1_024);
         assert!(retained.ends_with("model failed near source end\n"));
+    }
+}
+
+#[cfg(test)]
+mod replacement_commit_tests {
+    use super::*;
+
+    fn engine() -> Engine {
+        Engine::new(Project {
+            duration_ms: 1_000,
+            ..Project::default()
+        })
+    }
+
+    fn execution(
+        engine: &Engine,
+        id: &str,
+        operation: HelperOperation,
+        discard_unsaved: bool,
+    ) -> JobExecution {
+        let state = engine.lock();
+        let mut request = JobRequest::new(operation);
+        request.discard_unsaved = discard_unsaved;
+        JobExecution {
+            id: id.into(),
+            request,
+            source_id: state.project.id.clone(),
+            config: HelperConfig::default(),
+            request_path: PathBuf::new(),
+            artifact_path: PathBuf::from("unused-artifact.json"),
+            generation: state.generation,
+            duration_ms: state.project.duration_ms,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn media(engine: &Engine, path: &Path) -> Artifact {
+        Artifact {
+            format_version: 1,
+            kind: "media".into(),
+            source_id: engine.snapshot().project.id,
+            data: json!({"media_path":path,"duration_ms":1000,"title":"replacement"}),
+            error: None,
+        }
+    }
+
+    fn media_file() -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cliptit-replacement-{}.mp4", random_id().unwrap()));
+        fs::write(&path, b"local media fixture").unwrap();
+        path
+    }
+
+    #[test]
+    fn manual_media_commit_rechecks_unsaved_work_after_preflight() {
+        let engine = engine();
+        engine.lock().unsaved_work_guard(false).unwrap();
+        let file = media_file();
+        engine
+            .execute_json(json!({"command":"add_marker","start_ms":10,"end_ms":20,"label":"keep"}))
+            .unwrap();
+        let before = engine.snapshot().project;
+        let error = engine
+            .apply_artifact(media(&engine, &file), ArtifactContext::default())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.details.unwrap()["reason"], "unsaved_work");
+        assert_eq!(engine.snapshot().project, before);
+        engine
+            .apply_artifact(
+                media(&engine, &file),
+                ArtifactContext {
+                    discard_unsaved: true,
+                    ..ArtifactContext::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.snapshot().project.title, "replacement");
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn media_registration_rechecks_jobs_that_started_during_preparation() {
+        let engine = engine();
+        let media = execution(&engine, "media", HelperOperation::ProbeMedia, false);
+        engine.lock().unsaved_work_guard(false).unwrap();
+        let peer = execution(&engine, "peer", HelperOperation::Waveform, false);
+        engine.register_job(&peer).unwrap();
+        let error = engine.register_job(&media).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.details.unwrap()["active_jobs"], 1);
+        assert!(!engine.lock().controls.contains_key("media"));
+        assert!(!peer.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn media_completion_preserves_jobs_started_after_registration() {
+        let engine = engine();
+        let peer = execution(&engine, "approved", HelperOperation::Waveform, false);
+        engine.register_job(&peer).unwrap();
+        let media_job = execution(&engine, "media", HelperOperation::ProbeMedia, true);
+        engine.register_job(&media_job).unwrap();
+        let later = execution(&engine, "later", HelperOperation::Waveform, false);
+        engine.register_job(&later).unwrap();
+        let before = engine.snapshot().project;
+        let file = media_file();
+        let context = || ArtifactContext {
+            generation: Some(media_job.generation),
+            cancel: Some(&media_job.cancel),
+            completion: Some(JobCompletion {
+                id: "media",
+                diagnostics: "",
+                artifact_path: &media_job.artifact_path,
+            }),
+            discard_unsaved: true,
+        };
+        let error = engine
+            .apply_artifact(media(&engine, &file), context())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(engine.snapshot().project, before);
+        assert!(!peer.cancel.load(Ordering::Acquire));
+        assert!(!later.cancel.load(Ordering::Acquire));
+        // Once that peer finishes, only the jobs approved at registration remain.
+        engine.finish_job("later", JobStatus::Succeeded, String::new(), None, None);
+        engine
+            .apply_artifact(media(&engine, &file), context())
+            .unwrap();
+        assert_eq!(engine.snapshot().project.title, "replacement");
+        assert!(peer.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            engine
+                .status()
+                .jobs
+                .iter()
+                .find(|job| job.id == "media")
+                .unwrap()
+                .status,
+            JobStatus::Succeeded
+        );
+        fs::remove_file(file).unwrap();
     }
 }

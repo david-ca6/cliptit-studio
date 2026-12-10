@@ -6,8 +6,8 @@ the UI. Importing the module does not load a model or start inference.
 
 The base helper uses Python 3.11 or later and the standard library. Install
 ffmpeg and ffprobe separately. The ML packages have their own Python, operating
-system, and accelerator requirements. Use a Python 3.11 environment for the
-widest current compatibility. Set the application's helper Python path to that
+system, and accelerator requirements. Python 3.12 is the tested environment
+for the downloads and YAMNet extras. Set the application's helper Python path to that
 environment's interpreter.
 
 ## Installation
@@ -15,11 +15,13 @@ environment's interpreter.
 Install only the extras you need, from the repository root:
 
 ```sh
-python3.11 -m venv .venv-helpers
-.venv-helpers/bin/python -m pip install './helpers[downloads]'
-.venv-helpers/bin/python -m pip install './helpers[cohere]'
-.venv-helpers/bin/python -m pip install './helpers[parakeet]'
-.venv-helpers/bin/python -m pip install './helpers[yamnet]'
+python3.12 -m venv .venv
+.venv/bin/python -m pip install './helpers[downloads]'
+.venv/bin/python -m pip install './helpers[cohere]'
+.venv/bin/python -m pip install './helpers[parakeet]'
+.venv/bin/python -m pip install './helpers[yamnet]'
+export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
+cargo run -p cliptit-studio -- --doctor
 ```
 
 Each line after the environment command is optional. The helper does not run
@@ -40,6 +42,24 @@ user action. This permits the selected runtime to fetch its official model.
 It does not upload the recording. The default is `false`. Cohere passes
 `local_files_only: true` and `trust_remote_code: false` by default. There is no
 automatic first-run inference or weight download.
+
+The native UI starts each inference action with download consent off. Use its
+separate **Allow this action to download missing model weights** control when
+needed. Changing the action or speech model resets consent. Local GGUF files
+use the native helper and do not need the large NeMo or Transformers extras.
+
+The standalone `doctor` operation prints a JSON setup report:
+
+```sh
+.venv/bin/python helpers/cliptit_helper.py doctor --native-asr target/debug/cliptit-asr
+```
+
+It checks executable paths and package installation. It does not import model
+libraries, load weights, run inference, or contact a provider. Core command
+`check_setup` runs it with the application's selected helper configuration.
+The YAMNet extra pins TF Hub 0.16.1 with setuptools below 82 because that Hub
+release still imports `pkg_resources`. See [setup.md](setup.md) for the verified
+environment and pinned model downloads.
 
 ## Invocation and protocol
 
@@ -91,8 +111,9 @@ the error envelope when it has validated an output path:
 
 Error codes include `invalid_request`, `invalid_url`, `missing_dependency`,
 `missing_program`, `model_not_provisioned`, `unsupported_runtime`,
-`download_failed`, `chat_unavailable`, `probe_failed`, `decode_failed`,
-`missing_audio`, `missing_word_timestamps`, `invalid_word_timestamps`, and `cancelled`.
+`download_failed`, `unsupported_source`, `chat_unavailable`, `chat_provider_error`,
+`chat_parse_failed`, `probe_failed`, `decode_failed`, `missing_audio`,
+`missing_word_timestamps`, `invalid_word_timestamps`, and `cancelled`.
 Preserve the code, message, and upstream details in the job error display.
 
 Stdout is empty during an operation. Stderr contains JSON Lines with
@@ -105,6 +126,20 @@ stops provider descendants found through a `ps` argument array. Every child
 inherits the helper's process group. Rust must create that group, send SIGTERM
 to the helper first, then kill the entire group if the helper is blocked in
 native model code. Child processes do not start separate sessions.
+
+Progress records can contain `phase`, integer `processed_ms` (or the older
+`decoded_ms`), `duration_ms`, `messages`, and `chunks_processed`. Phases are
+`download`, `load_model`, `decode`, `transcribe`, `classify`, `chat`,
+`playback_proxy`, and `finalize`. Missing source time means indeterminate work.
+Loading a model never reports a percentage. Source time measures completed
+work, not elapsed wall time. Core also accepts native ASR records with
+`helper: "cliptit-asr"` and tolerates plain native library stderr.
+
+Core keeps the last 32 KiB of diagnostics during and after the job. It parses
+complete JSON lines up to 8 KiB. Invalid UTF-8, malformed JSON, unknown phases,
+and oversized lines remain diagnostics and cannot break the job. Live updates
+are coalesced at 250 ms intervals. Pipe readers do not wait for the UI or hold
+the engine lock. Terminal updates publish the final diagnostic tail.
 
 All source times use integer milliseconds. Ranges are half-open. Conversion
 from provider seconds rounds to the nearest millisecond, with halves rounded
@@ -133,10 +168,24 @@ automatic language detection.
 {"media_path":"/absolute/source.mp4","title":"source.mp4","duration_ms":3000,"synthetic":false}
 ```
 
-It does not copy or upload the recording. A source without a finite positive
-duration is rejected. ffmpeg and ffprobe disable network input protocols.
-`source_start_seconds` records the original container start timestamp. The
-application timeline starts at that timestamp and uses the source duration.
+It does not upload or modify the recording. Compatible H.264/AAC MP4 video
+loads directly. Other local video formats, including MKV and WebM, use the
+same managed playback conversion as VOD downloads. Nonzero container origins
+also require a normalized proxy. The completed proxy stays in the durable job
+directory at `output_dir/media/playback-proxy.mp4`. Conversion first writes to
+a temporary sibling directory and publishes the completed file atomically.
+Failed or cancelled conversions do not publish a partial proxy.
+
+`playback_proxy` identifies conversion. `original_media_path`,
+`original_source_start_seconds`, and `original_duration_ms` retain the input
+details. `source_start_seconds` describes the playable file. The application
+uses the playable file's duration; frame rounding can change its end by up to
+100 ms, recorded in `proxy_duration_adjustment_ms`. A larger change fails.
+The original input remains available at its existing path.
+
+A source without a finite positive duration is rejected. ffmpeg and ffprobe
+disable network input protocols. The application timeline starts at the
+container origin and uses the source duration.
 For Matroska and WebM, the reported container duration is an end timestamp,
 so the helper subtracts the origin, including a negative origin. Other formats
 use the reported duration as a length.
@@ -155,6 +204,17 @@ format after download. If the fallback is not native H.264/AAC MP4, it runs a
 managed ffmpeg conversion with `libx264`, 8-bit `yuv420p`, and AAC. Conversion
 reports `playback_proxy` progress. It preserves source timestamps through the
 shared normalization policy and pads or trims to the source duration.
+The AAC encoder uses `-aac_coder fast`. This avoids an FFmpeg 9.1 rate-control
+loop on mono 48 kHz audio at 192 kb/s after silence. Proxy audio and PCM
+analysis use the same leading-silence padding and internal-gap resampling.
+
+A conversion that advances neither encoded frames nor output time for 120
+seconds fails with `proxy_stalled`. The helper stops the conversion process
+and its descendants. Repeated zero-time progress records do not reset this
+deadline. There is no fixed limit on the total conversion time. Proxies keep
+their MP4 index at the end. They are published only when complete and played
+locally, so no faststart relocation pass is needed. This avoids treating a
+healthy large-file rewrite as an encoding stall.
 
 The completed playable file goes to `output_dir/media/source.mp4`. If conversion
 was needed, the original remains at `output_dir/media/original.<extension>`.
@@ -164,7 +224,7 @@ must use a fresh directory. The result adds `provider_id` and `provider_url`
 to the media fields above. The actual downloaded file is probed for its source
 duration and start timestamp; `provider_duration_ms` keeps the provider's
 duration separately. The playable file's probed duration is authoritative.
-Video frame rounding can change its end by up to 100 ms; a larger duration
+Video frame and AAC packet rounding can change its end by up to 100 ms; a larger duration
 change fails conversion. `proxy_duration_adjustment_ms` records this delta.
 No timestamp interpolation is used. The helper never
 passes user cookies or helper arguments.
@@ -181,16 +241,46 @@ application. The helper does not use `-start_at_zero`, because MPEG-TS input
 can otherwise rebase to the selected audio stream instead of the container.
 These filter arguments contain only validated numeric metadata.
 
+For analysis jobs, the Rust engine supplies the active project's `duration_ms`.
+The decoder uses that clock, including for a low-level `import_media` call
+whose explicit duration differs from container metadata. It crops or pads the
+decoded audio to that duration before waveform, transcription, or YAMNet work.
+Standalone helper calls without that field use the probed container length.
+
 ### Replay chat
 
-`download-chat` calls `ChatDownloader().get_chat()` for an allowed replay URL.
-It keeps provider message IDs, author IDs, display names, message text, and
-`time_in_seconds`. It uses the source-relative time, never the wall-clock
-timestamp. Negative pre-roll entries and messages without a usable source
-time are skipped and counted. A temporary SQLite table removes duplicate
-provider IDs and sorts by source time without keeping all messages in RAM.
-`duration_ms` must be a positive integer from the active source. Messages at
-or beyond that end are skipped and counted in `skipped_outside_source`.
+`download-chat` selects an adapter from the validated replay URL. Neither
+adapter reads cookies, browser profiles, credentials, or configuration files,
+and neither downloads media.
+
+- YouTube uses the maintained yt-dlp `live_chat` JSON subtitle downloader
+  in-process. Each replay page is normalized as it arrives. The raw chat file
+  stays empty, and each page file is removed after it is read, so a long replay
+  does not leave gigabytes of raw chat on disk. The time is the exact integer
+  `replayChatItemAction.videoOffsetTimeMsec`. Text and paid messages keep the
+  renderer `id`, `authorExternalChannelId`, and `authorName.simpleText`. Text
+  joins `message.runs[].text`; an emoji run uses `emoji.shortcuts[0]`, or
+  `emojiId` when it has no shortcut. Notices, tickers, and placeholders are
+  counted in `ignored_provider_actions`. A video that is live or upcoming
+  returns `unsupported_source`, because its chat would not end.
+- Twitch uses chat-downloader 0.2.8 with two repairs. Its retired
+  `VideoMetadata` persisted-query hash is replaced with the hash from the
+  installed yt-dlp `TwitchBaseIE`. If that yt-dlp does not have the hash, the
+  helper returns `missing_dependency` with the installed version. The comments
+  query hash is unchanged. Retries are not interactive, use at most two
+  attempts with a one-second wait, and every HTTP request has a 20-second
+  timeout. The helper never passes chat-downloader `timeout`, because that
+  option ends the whole replay after that many seconds.
+
+Both adapters keep provider message IDs, author IDs, display names, and text.
+They use the source-relative time, never the wall-clock timestamp. Negative
+pre-roll entries and messages without a usable source time are skipped and
+counted. A temporary SQLite table removes duplicate provider IDs and sorts by
+source time without keeping all messages in RAM. `duration_ms` must be a
+positive integer from the active source. Messages at or beyond that end are
+skipped and counted in `skipped_outside_source`. Replay pages arrive in source
+order, so retrieval stops after the first Twitch message, or the first whole
+YouTube page, at or beyond that end.
 
 ```json
 {
@@ -203,14 +293,43 @@ or beyond that end are skipped and counted in `skipped_outside_source`.
   "limited": false,
   "provider_url": "https://www.twitch.tv/videos/123456789",
   "chat_delay_ms": 0,
-  "synthetic": false
+  "synthetic": false,
+  "provider": "twitch",
+  "provider_messages": 1,
+  "ignored_provider_actions": 0,
+  "stop_reason": "complete",
+  "limit_reached": false,
+  "adapter": {"name": "chat-downloader", "version": "0.2.8", "yt_dlp_version": "2026.12.06", "video_metadata_query": "yt-dlp TwitchBaseIE"}
 }
 ```
 
-An empty successful response reports `empty_or_unavailable`. A provider error
-reports `chat_unavailable` with details. A `limit` from 1 to 10000000 bounds
-upstream retrieval and marks the result as limited. The helper does not apply
-chat delay to saved timestamps.
+An empty successful response reports `outside_source` when source-end filtering
+removed messages, `no_source_time` when messages have no usable source times,
+or `empty_or_unavailable` when the provider returned no messages.
+
+`provider_messages` counts chat messages that the provider returned, before
+filtering. A replay that exists but has no messages completes with
+`availability: "empty_or_unavailable"` and `provider_messages: 0`. Failures
+use distinct codes. `chat_unavailable` means the provider has no replay chat
+for the video: no YouTube `live_chat` track, a refused or removed video, or a
+Twitch replay that is deleted or disabled. `chat_provider_error` means a
+network, HTTP, or retry failure. `chat_parse_failed` means the provider
+returned replay data that could not be parsed. Details keep the upstream text.
+
+A `limit` from 1 to 10000000 bounds the number of unique, in-source messages
+that are stored. Retrieval stops when it is reached. `limited` records that a
+limit was set, `limit_reached` records that it stopped retrieval, and
+`stop_reason` is `complete`, `limit`, or `source_end`. Progress records use
+`phase: "chat"` every 1000 provider messages. Cancellation is checked for each
+message and page, because yt-dlp wraps unexpected exceptions from a network
+call and retries it. The helper does not apply chat delay to saved timestamps.
+
+The `complete` diagnostic record retains availability, counts, the limit flag,
+and a readable summary. Core exposes this metadata as `job.chat_result`, with
+the imported count and `existing_chat_preserved`. An empty chat artifact keeps
+existing chat and does not advance the project revision. A nonempty artifact
+replaces chat after validation. The native inspector explains empty results,
+skipped messages, duplicates, and limited retrieval.
 
 ### Waveform
 
@@ -340,10 +459,24 @@ conversion, final-word frame tails, finite model input, replay end filtering,
 graceful descendant cleanup, and forced process-group cancellation while a
 simulated model worker ignores SIGTERM. No live provider download is needed.
 
-External VOD and replay-chat downloads and real model inference require their
-optional packages, provider availability, local weights or an explicit weight
-download, and suitable hardware. They have not been exercised by the offline
-smoke tests. The Rust importer can impose a project artifact size limit; very
+`helpers/test_chat_providers.py` checks both replay chat adapters with captured,
+redacted provider responses in `helpers/fixtures`. See its README for their
+source. The tests cover exact offsets, IDs, authors, emoji text, empty and
+unavailable replays, limits, source end, error codes, the maintained Twitch
+hash, and SIGTERM while a provider swallows the cancel exception. When yt-dlp
+and chat-downloader are installed, the tests also run the installed yt-dlp
+live chat downloader and chat-downloader parser on those fixtures offline.
+Small public replay checks run only on request:
+
+```sh
+CLIPTIT_LIVE_PROVIDER_TESTS=1 .venv-helpers/bin/python -m unittest discover -s helpers -p 'test_chat_providers.py' -v
+```
+
+External VOD downloads and real model inference require their optional
+packages, provider availability, local weights or an explicit weight download,
+and suitable hardware. They have not been exercised by the offline smoke tests.
+The live replay chat checks above passed on 2026-12-10 with yt-dlp 2026.12.06
+and chat-downloader 0.2.8. Providers can change their responses at any time. The Rust importer can impose a project artifact size limit; very
 large chat or inference artifacts can exceed it even though helper audio
 decoding and result writing use bounded memory.
 
@@ -357,6 +490,7 @@ Official API references verified on 2026-12-10:
 - [YAMNet source parameters](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/params.py)
 - [Chat Downloader Python usage](https://github.com/xenova/chat-downloader)
 - [yt-dlp usage](https://github.com/yt-dlp/yt-dlp)
+- [yt-dlp YouTube live chat downloader](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/downloader/youtube_live_chat.py)
 - [FFmpeg timestamp resampling options](https://ffmpeg.org/ffmpeg-resampler.html#Resampler-Options)
 
 ELI5 TL;DR: The Rust app starts one helper when you ask it to process a source.

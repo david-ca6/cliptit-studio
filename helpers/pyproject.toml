@@ -10,7 +10,8 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-downloads = ["yt-dlp>=2025.1.26", "chat-downloader>=0.2.8"]
+# Replay chat uses yt-dlp internals and patches chat-downloader 0.2.8. Review both on update.
+downloads = ["yt-dlp>=2026.12.6", "chat-downloader==0.2.8"]
 parakeet = ["nemo_toolkit[asr]>=2.4", "torch>=2.5"]
 # Cohere Transcribe 2 was not in a stable Transformers release on 2026-12-10.
 # Pin the reviewed upstream implementation, rather than following a moving main.
@@ -18,7 +19,8 @@ cohere = [
   "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@4d435fb1f99593740a03a76a8a2f66d22edec7ab",
   "torchaudio", "accelerate", "sentencepiece", "protobuf",
 ]
-yamnet = ["tensorflow>=2.16", "tensorflow-hub>=0.16", "numpy>=1.26"]
+# TF Hub 0.16.1 still imports pkg_resources, removed from setuptools 82.
+yamnet = ["tensorflow>=2.16", "tensorflow-hub==0.16.1", "numpy>=1.26", "setuptools>=68,<82"]
 
 [project.scripts]
 cliptit-helper = "cliptit_helper:main"

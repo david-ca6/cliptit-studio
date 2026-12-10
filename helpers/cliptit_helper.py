@@ -9,6 +9,7 @@ import contextlib
 import csv
 import importlib
 import importlib.metadata
+import importlib.util
 import io
 import json
 import math
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 from collections import deque
 from dataclasses import dataclass, field
@@ -33,6 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 FORMAT_VERSION = 1
 SAMPLE_RATE = 16000
 MAX_REQUEST_BYTES = 1024 * 1024
+PROXY_STALL_SECONDS = 120
 MODEL_IDS = {
     "parakeet-v3": "nvidia/parakeet-tdt-0.6b-v3",
     "cohere-transcribe-2": "CohereLabs/cohere-transcribe-2.0",
@@ -53,11 +56,22 @@ KINDS = {
     "classify": "classifications",
 }
 ACTIVE_PROCESSES: set[subprocess.Popen] = set()
+CANCEL_REQUESTED = threading.Event()
 DIAGNOSTIC_STREAM = sys.stderr
 DIAGNOSTIC_LOCK = threading.RLock()
 TIMESTAMP_TAIL_TOLERANCE_MS = {"nemo": 80, "cohere": 10}
 VOD_FORMAT = ("bv[vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/"
               "b[vcodec^=avc1][acodec^=mp4a][ext=mp4]/bv*+ba/b")
+DOWNLOADS_INSTALL = "python -m pip install './helpers[downloads]'"
+MIN_YT_DLP_VERSION = "2026.12.6"
+CHAT_DOWNLOADER_VERSION = "0.2.8"
+CHAT_REQUEST_TIMEOUT_SECONDS = 20
+CHAT_RETRY_ATTEMPTS = 2
+CHAT_RETRY_WAIT_SECONDS = 1
+CHAT_PROGRESS_INTERVAL = 1000
+YOUTUBE_CHAT_RENDERERS = ("liveChatTextMessageRenderer", "liveChatPaidMessageRenderer")
+TWITCH_UNAVAILABLE_ERRORS = ("VideoUnavailable", "VideoNotFound", "NoChatReplay", "ChatDisabled", "LoginRequired",
+                             "VideoUnplayable")
 
 
 class HelperError(Exception):
@@ -327,7 +341,15 @@ def descendant_pids(parent_pid: int) -> list[int]:
 
 
 def cancel(_number, _frame) -> None:
+    # Some provider libraries catch every exception from a network call and retry.
+    # The flag lets the next cancellation check stop the operation anyway.
+    CANCEL_REQUESTED.set()
     raise HelperError("cancelled", "The media operation was cancelled.")
+
+
+def check_cancelled() -> None:
+    if CANCEL_REQUESTED.is_set():
+        raise HelperError("cancelled", "The media operation was cancelled.")
 
 
 def diagnostic_tail(stream: BinaryIO, limit: int = 16384) -> str:
@@ -361,11 +383,13 @@ def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_R
             f"apad,atrim=end_sample={duration_ms * sample_rate // 1000}")
 
 
-def pcm_chunks(path: Path, frames_per_chunk: int, sample_format: str = "f32le") -> Iterator[bytes]:
+def pcm_chunks(path: Path, frames_per_chunk: int, sample_format: str = "f32le", duration_ms: int | None = None) -> Iterator[bytes]:
     """Decode on the container-relative source clock with bounded reads."""
     ffmpeg = require_program("ffmpeg")
     metadata = probe_metadata(path)
-    origin, duration_ms = source_timeline(metadata)
+    origin, probed_duration_ms = source_timeline(metadata)
+    duration_ms = (probed_duration_ms if duration_ms is None else
+                   strict_int(duration_ms, "duration_ms", 1, (2**63 - 1) // 16))
     if not any(value.get("codec_type") == "audio" for value in metadata.get("streams", [])):
         raise HelperError("missing_audio", "The source has no audio stream.")
     # Keep original PTS before subtracting the container origin. In particular,
@@ -461,7 +485,7 @@ def waveform(request: dict, directory: Path, stack: contextlib.ExitStack) -> dic
     bucket_ms = strict_int(request.get("bucket_ms", 100), "bucket_ms", 10, 60000)
     peaks = new_array(stack, directory)
     frame = 0
-    for raw in pcm_chunks(path, SAMPLE_RATE * bucket_ms // 1000):
+    for raw in pcm_chunks(path, SAMPLE_RATE * bucket_ms // 1000, "f32le", request.get("duration_ms")):
         values = normalized_samples(raw)
         peaks.append(peak_from_samples(values, frame))
         frame += len(values)
@@ -482,76 +506,374 @@ def waveform(request: dict, directory: Path, stack: contextlib.ExitStack) -> dic
             "peaks": peaks, "levels": levels, "normalization": "clip_to_unit", "synthetic": False}
 
 
+class ChatStop(Exception):
+    """Internal signal. It ends provider retrieval early without an error."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def chat_record(message_id: str, author_id: Any, author_name: Any, text: str, time_ms: int,
+                source_time_seconds: str) -> dict:
+    author = str(author_id or author_name or "unknown")
+    return {"id": message_id, "author": author, "author_id": author, "author_name": str(author_name or author),
+            "text": text, "time_ms": time_ms, "source_time_seconds": source_time_seconds}
+
+
 def normalize_chat(message: dict, index: int) -> dict | None:
+    """Normalize one chat-downloader message. Twitch uses this adapter."""
     time_seconds = message.get("time_in_seconds")
     if time_seconds is None:
         return None  # Absolute wall-clock timestamps are not source offsets.
     try:
         time_ms = seconds_to_ms(time_seconds)
     except HelperError:
-        return None  # YouTube pre-roll messages can have negative source offsets.
+        return None  # Pre-roll messages can have negative source offsets.
     author = message.get("author") or {}
     if not isinstance(author, dict):
         author = {"name": str(author)}
-    author_id = str(author.get("id") or author.get("name") or "unknown")
-    author_name = str(author.get("name") or author_id)
-    return {"id": str(message.get("message_id") or f"chat-{index}"), "author": author_id,
-            "author_id": author_id, "author_name": author_name, "text": str(message.get("message") or ""),
-            "time_ms": time_ms, "source_time_seconds": str(time_seconds)}
+    return chat_record(str(message.get("message_id") or f"chat-{index}"), author.get("id"), author.get("name"),
+                       str(message.get("message") or ""), time_ms, str(time_seconds))
+
+
+class ChatStore:
+    """Deduplicate and sort normalized messages in SQLite, so RAM stays bounded."""
+
+    def __init__(self, directory: Path, stack: contextlib.ExitStack, duration_ms: int, limit: int | None):
+        database_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".chat-", dir=directory)))
+        self.database = sqlite3.connect(database_dir / "messages.sqlite")
+        stack.callback(self.database.close)
+        self.database.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, time_ms INTEGER NOT NULL, value TEXT NOT NULL)")
+        self.duration_ms = duration_ms
+        self.limit = limit
+        self.adapter: dict = {}
+        self.provider_messages = 0
+        self.skipped = 0
+        self.duplicates = 0
+        self.outside_source = 0
+        self.ignored_actions = 0
+        self.stored = 0
+
+    def add(self, message: dict | None) -> None:
+        """Count one provider message. Raise ChatStop when the limit is reached."""
+        check_cancelled()
+        self.provider_messages += 1
+        if self.provider_messages % CHAT_PROGRESS_INTERVAL == 0:
+            self.database.commit()
+            emit("progress", phase="chat", messages=self.provider_messages, stored=self.stored)
+        if message is None:
+            self.skipped += 1
+            return
+        if message["time_ms"] >= self.duration_ms:
+            self.outside_source += 1
+            return
+        inserted = self.database.execute("INSERT OR IGNORE INTO messages VALUES (?, ?, ?)",
+                                         (message["id"], message["time_ms"], json.dumps(message, ensure_ascii=True)))
+        if inserted.rowcount == 0:
+            self.duplicates += 1
+            return
+        self.stored += 1
+        if self.limit is not None and self.stored >= self.limit:
+            raise ChatStop("limit")
+
+    def write(self, messages: JsonArray) -> None:
+        self.database.commit()
+        for (value,) in self.database.execute("SELECT value FROM messages ORDER BY time_ms, id"):
+            messages.append(json.loads(value))
+
+
+def twitch_video_metadata_hash() -> str:
+    """Read the VideoMetadata persisted-query hash that the installed yt-dlp maintains."""
+    twitch = optional_import("yt_dlp.extractor.twitch", "downloads")
+    hashes = getattr(getattr(twitch, "TwitchBaseIE", None), "_OPERATION_HASHES", None)
+    value = hashes.get("VideoMetadata") if isinstance(hashes, dict) else None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise HelperError("missing_dependency",
+                          f"yt-dlp {package_version('yt-dlp')} does not provide the Twitch VideoMetadata query hash.",
+                          f"Install yt-dlp {MIN_YT_DLP_VERSION} or later: {DOWNLOADS_INSTALL}")
+    return value
+
+
+def twitch_chat(url: str, store: ChatStore, _directory: Path, stack: contextlib.ExitStack) -> None:
+    module = optional_import("chat_downloader", "downloads")
+    sites = optional_import("chat_downloader.sites.twitch", "downloads")
+    errors = optional_import("chat_downloader.errors", "downloads")
+    version = package_version("chat-downloader")
+    base = getattr(sites, "TwitchChatDownloader", None)
+    hashes = getattr(base, "_OPERATION_HASHES", None)
+    if (not isinstance(hashes, dict) or "VideoCommentsByOffsetOrCursor" not in hashes
+            or not callable(getattr(base, "_session_post", None)) or not callable(getattr(base, "_session_get", None))):
+        raise HelperError("missing_dependency",
+                          f"chat-downloader {version} does not provide the Twitch replay interface this helper uses.",
+                          f"Install chat-downloader {CHAT_DOWNLOADER_VERSION}: {DOWNLOADS_INSTALL}")
+    metadata_hash = twitch_video_metadata_hash()
+
+    class MaintainedTwitchChat(base):
+        # chat-downloader 0.2.8 ships a retired VideoMetadata hash. Twitch answers it
+        # with PERSISTED_QUERY_NOT_FOUND. The comments query hash still works.
+        _OPERATION_HASHES = {**hashes, "VideoMetadata": metadata_hash}
+
+        def _session_post(self, url, **kwargs):
+            kwargs.setdefault("timeout", CHAT_REQUEST_TIMEOUT_SECONDS)
+            return super()._session_post(url, **kwargs)
+
+        def _session_get(self, url, **kwargs):
+            kwargs.setdefault("timeout", CHAT_REQUEST_TIMEOUT_SECONDS)
+            return super()._session_get(url, **kwargs)
+
+    # No cookies, credential files, or user-controlled helper arguments are passed.
+    downloader = module.ChatDownloader()
+    stack.callback(downloader.close)
+    sessions = getattr(downloader, "sessions", None)
+    if not isinstance(sessions, dict):
+        raise HelperError("missing_dependency", f"chat-downloader {version} does not expose replay sessions.",
+                          f"Install chat-downloader {CHAT_DOWNLOADER_VERSION}: {DOWNLOADS_INSTALL}")
+    sessions[base.__name__] = MaintainedTwitchChat(**getattr(downloader, "init_params", {}))
+    store.adapter = {"name": "chat-downloader", "version": version, "yt_dlp_version": package_version("yt-dlp"),
+                     "video_metadata_query": "yt-dlp TwitchBaseIE"}
+    unavailable = tuple(getattr(errors, name) for name in TWITCH_UNAVAILABLE_ERRORS if hasattr(errors, name))
+    parsing = tuple(getattr(errors, name) for name in ("ParsingError",) if hasattr(errors, name))
+    try:
+        # Never use chat-downloader's `timeout`: it ends the whole replay after that many
+        # seconds. Interactive retries call termios on stdin and fail without a terminal.
+        chat = downloader.get_chat(url=url, message_groups=["messages"], max_attempts=CHAT_RETRY_ATTEMPTS,
+                                   retry_timeout=CHAT_RETRY_WAIT_SECONDS, interruptible_retry=False)
+        for index, message in enumerate(chat):
+            normalized = normalize_chat(message, index)
+            store.add(normalized)
+            if normalized is not None and normalized["time_ms"] >= store.duration_ms:
+                raise ChatStop("source_end")  # Twitch returns comments in source-time order.
+    except (HelperError, ChatStop):
+        raise
+    except Exception as exc:
+        check_cancelled()
+        details = f"{type(exc).__name__}: {exc}"[:16384]
+        if isinstance(exc, unavailable):
+            raise HelperError("chat_unavailable", "Twitch reports that replay chat is not available for this video.",
+                              details) from exc
+        if isinstance(exc, parsing):
+            raise HelperError("chat_parse_failed", "Twitch returned replay chat data that could not be parsed.",
+                              details) from exc
+        raise HelperError("chat_provider_error", "The Twitch replay chat request failed.", details) from exc
+
+
+def chat_offset_ms(value: Any) -> int | None:
+    """Parse an exact provider millisecond offset. Return None when it is not an integer."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,19}", value):
+        return int(value)
+    return None
+
+
+def youtube_runs_text(message: Any) -> str:
+    runs = message.get("runs") if isinstance(message, dict) else None
+    parts = []
+    for run in runs if isinstance(runs, list) else []:
+        if not isinstance(run, dict):
+            continue
+        if isinstance(run.get("text"), str):
+            parts.append(run["text"])
+        elif isinstance(run.get("emoji"), dict):
+            emoji = run["emoji"]
+            shortcuts = emoji.get("shortcuts")
+            name = shortcuts[0] if isinstance(shortcuts, list) and shortcuts else emoji.get("emojiId")
+            if isinstance(name, str):
+                parts.append(name)
+    return "".join(parts)
+
+
+def normalize_youtube_action(action: Any) -> tuple[int | None, list[dict | None], int]:
+    """Normalize one yt-dlp live_chat JSON line.
+
+    Return the exact replay offset, one entry per chat message (None when the
+    message has no usable source time), and the count of non-message actions.
+    """
+    replay = action.get("replayChatItemAction") if isinstance(action, dict) else None
+    if not isinstance(replay, dict):
+        return None, [], 1
+    offset = chat_offset_ms(replay.get("videoOffsetTimeMsec"))
+    usable = offset is not None and 0 <= offset <= 2**63 - 1
+    messages: list[dict | None] = []
+    ignored = 0
+    actions = replay.get("actions")
+    for position, inner in enumerate(actions if isinstance(actions, list) else []):
+        added = inner.get("addChatItemAction") if isinstance(inner, dict) else None
+        item = added.get("item") if isinstance(added, dict) else None
+        renderer = next((item[name] for name in YOUTUBE_CHAT_RENDERERS
+                         if isinstance(item, dict) and isinstance(item.get(name), dict)), None)
+        if renderer is None:
+            ignored += 1
+            continue
+        if not usable:
+            messages.append(None)  # Negative offsets are pre-roll chat before the source starts.
+            continue
+        author_name = renderer.get("authorName")
+        author_name = author_name.get("simpleText") if isinstance(author_name, dict) else None
+        messages.append(chat_record(str(renderer.get("id") or f"chat-{offset}-{position}"),
+                                    renderer.get("authorExternalChannelId"), author_name,
+                                    youtube_runs_text(renderer.get("message")), offset,
+                                    str(Decimal(offset).scaleb(-3))))
+    return offset, messages, ignored
+
+
+def youtube_fragment_consumer(store: ChatStore):
+    def consume(fragment: bytes) -> None:
+        check_cancelled()
+        offsets = []
+        for line in fragment.splitlines():
+            if not line.strip():
+                continue
+            try:
+                action = json.loads(line)
+            except ValueError as exc:
+                raise HelperError("chat_parse_failed", "yt-dlp returned malformed YouTube replay chat data.",
+                                  str(exc)[:2048]) from exc
+            offset, messages, ignored = normalize_youtube_action(action)
+            store.ignored_actions += ignored
+            if offset is not None:
+                offsets.append(offset)
+            for message in messages:
+                store.add(message)
+        # Replay pages arrive in source-time order. Stop once a whole page is past the source.
+        if offsets and min(offsets) >= store.duration_ms:
+            raise ChatStop("source_end")
+    return consume
+
+
+class YtDlpLogger:
+    """Route yt-dlp messages to bounded diagnostic records."""
+
+    def debug(self, message: str) -> None:
+        if not str(message).startswith("[debug] "):
+            self.info(message)
+
+    def info(self, message: str) -> None:
+        emit("diagnostic", message=str(message)[:2048])
+
+    warning = info
+    error = info
+
+
+def youtube_error(exc: Exception, utils) -> HelperError:
+    """Map a yt-dlp failure. Expected extractor errors mean YouTube refused the video."""
+    cause = exc.exc_info[1] if isinstance(getattr(exc, "exc_info", None), tuple) else exc
+    details = f"{type(exc).__name__}: {exc}"[:16384]
+    if isinstance(cause, utils.ExtractorError) and cause.expected:
+        return HelperError("chat_unavailable", "YouTube reports that this video is not available.", details)
+    return HelperError("chat_provider_error", "The YouTube replay chat request failed.", details)
+
+
+def youtube_chat(url: str, store: ChatStore, directory: Path, stack: contextlib.ExitStack) -> None:
+    yt_dlp = optional_import("yt_dlp", "downloads")
+    live_chat = optional_import("yt_dlp.downloader.youtube_live_chat", "downloads")
+    version = package_version("yt-dlp")
+    base = getattr(live_chat, "YoutubeLiveChatFD", None)
+    if base is None or not all(callable(getattr(base, name, None))
+                               for name in ("download", "real_download", "_append_fragment", "_finish_frag_download")):
+        raise HelperError("missing_dependency",
+                          f"yt-dlp {version} does not provide the YouTube replay chat downloader this helper uses.",
+                          f"Install yt-dlp {MIN_YT_DLP_VERSION} or later: {DOWNLOADS_INSTALL}")
+    store.adapter = {"name": "yt-dlp", "version": version, "subtitle": "live_chat", "format": "json"}
+    consume = youtube_fragment_consumer(store)
+
+    class StreamingLiveChatFD(base):
+        """Normalize each replay page as it arrives. Raw chat is never kept on disk."""
+
+        def _append_fragment(self, ctx, frag_content):
+            try:
+                if frag_content:
+                    consume(bytes(frag_content))
+            except BaseException:
+                super()._append_fragment(ctx, b"")
+                ctx["dest_stream"].close()  # Retrieval ends here: limit, source end, or cancellation.
+                raise
+            super()._append_fragment(ctx, b"")  # Removes the page file and keeps yt-dlp state.
+
+        def _finish_frag_download(self, ctx, info_dict):
+            ctx["dest_stream"].close()
+            self.try_remove(ctx["tmpfilename"])
+            return True
+
+    staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".chat-download-", dir=directory)))
+    # No cookies, browser profiles, or configuration files are read. No media is downloaded.
+    params = {"logger": YtDlpLogger(), "quiet": True, "noprogress": True, "noplaylist": True, "skip_download": True,
+              "writesubtitles": True, "subtitleslangs": ["live_chat"], "subtitlesformat": "json",
+              "ignore_no_formats_error": True, "socket_timeout": CHAT_REQUEST_TIMEOUT_SECONDS,
+              "retries": CHAT_RETRY_ATTEMPTS - 1, "extractor_retries": CHAT_RETRY_ATTEMPTS - 1,
+              "fragment_retries": CHAT_RETRY_ATTEMPTS - 1, "paths": {"home": str(staging)}}
+    try:
+        ydl = stack.enter_context(yt_dlp.YoutubeDL(params))
+        info = ydl.extract_info(url, download=False)
+        if not isinstance(info, dict):
+            raise HelperError("chat_provider_error", "yt-dlp did not return YouTube video metadata.")
+        track = (info.get("requested_subtitles") or {}).get("live_chat")
+        if info.get("live_status") in ("is_live", "is_upcoming") or (
+                isinstance(track, dict) and track.get("protocol") == "youtube_live_chat"):
+            raise HelperError("unsupported_source", "Replay chat is available only after the live stream ends.")
+        if not isinstance(track, dict):
+            raise HelperError("chat_unavailable", "This YouTube video does not have a chat replay.",
+                              f"live_status: {info.get('live_status')}")
+        if track.get("protocol") != "youtube_live_chat_replay":
+            raise HelperError("chat_provider_error", "yt-dlp returned an unsupported YouTube chat protocol.",
+                              str(track.get("protocol"))[:256])
+        track = {**track, "video_id": track.get("video_id") or info.get("id")}
+        track.setdefault("http_headers", info.get("http_headers"))
+        result = StreamingLiveChatFD(ydl, ydl.params).download(str(staging / "replay.live_chat.json"), track,
+                                                               subtitle=True)
+    except (HelperError, ChatStop):
+        raise
+    except Exception as exc:
+        check_cancelled()
+        raise youtube_error(exc, yt_dlp.utils) from exc
+    check_cancelled()
+    if not (result[0] if isinstance(result, tuple) else result):
+        raise HelperError("chat_provider_error", "yt-dlp could not read the YouTube replay chat pages.")
+
+
+def chat_provider(url: str) -> str:
+    host = (urlsplit(url).hostname or "").lower()
+    return "twitch" if host in ("twitch.tv", "www.twitch.tv", "m.twitch.tv") else "youtube"
 
 
 def download_chat(request: dict, directory: Path, stack: contextlib.ExitStack) -> dict:
     url = validate_url(request.get("url"))
     duration_ms = strict_int(request.get("duration_ms"), "duration_ms", 1, 2**63 - 1)
-    module = optional_import("chat_downloader", "downloads")
-    messages = new_array(stack, directory)
-    database_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".chat-", dir=directory)))
-    database = sqlite3.connect(database_dir / "messages.sqlite")
-    stack.callback(database.close)
-    database.execute("CREATE TABLE messages (id TEXT PRIMARY KEY, time_ms INTEGER NOT NULL, value TEXT NOT NULL)")
     limit = request.get("limit")
     if limit is not None:
         strict_int(limit, "limit", 1, 10000000)
-    skipped = 0
-    duplicates = 0
-    received = 0
-    outside_source = 0
-    # No cookies, credential files, or user-controlled helper arguments are passed.
-    downloader = module.ChatDownloader()
-    stack.callback(downloader.close)
-    options = {"url": url, "message_groups": ["messages"]}
-    if limit:
-        options["max_messages"] = limit
+    provider = chat_provider(url)
+    store = ChatStore(directory, stack, duration_ms, limit)
+    messages = new_array(stack, directory)
+    stop_reason = "complete"
+    emit("progress", phase="chat", provider=provider, messages=0)
     try:
-        chat = downloader.get_chat(**options)
-        for index, message in enumerate(chat):
-            normalized = normalize_chat(message, index)
-            if normalized is None:
-                skipped += 1
-                continue
-            if normalized["time_ms"] >= duration_ms:
-                outside_source += 1
-                continue
-            inserted = database.execute("INSERT OR IGNORE INTO messages VALUES (?, ?, ?)",
-                                        (normalized["id"], normalized["time_ms"], json.dumps(normalized, ensure_ascii=True)))
-            if inserted.rowcount == 0:
-                duplicates += 1
-            received += 1
-            if received % 1000 == 0:
-                database.commit()
-                emit("progress", messages=received)
-    except Exception as exc:
-        if isinstance(exc, HelperError):
-            raise
-        raise HelperError("chat_unavailable", "Replay chat could not be downloaded.", str(exc)) from exc
-    database.commit()
-    for (value,) in database.execute("SELECT value FROM messages ORDER BY time_ms, id"):
-        messages.append(json.loads(value))
-    return {"chat": messages, "message_count": messages.count, "skipped_without_source_time": skipped,
-            "duplicate_messages": duplicates,
-            "skipped_outside_source": outside_source,
-            "availability": "available" if messages.count else "empty_or_unavailable",
-            "limited": limit is not None, "provider_url": url, "chat_delay_ms": 0, "synthetic": False}
+        CHAT_ADAPTERS[provider](url, store, directory, stack)
+    except ChatStop as stop:
+        stop_reason = stop.reason
+    store.write(messages)
+    return {"chat": messages, "message_count": messages.count, "skipped_without_source_time": store.skipped,
+            "duplicate_messages": store.duplicates,
+            "skipped_outside_source": store.outside_source,
+            "availability": ("available" if messages.count else "outside_source" if store.outside_source
+                             else "no_source_time" if store.skipped else "empty_or_unavailable"),
+            "limited": limit is not None, "provider_url": url, "chat_delay_ms": 0, "synthetic": False,
+            "provider": provider, "provider_messages": store.provider_messages,
+            "ignored_provider_actions": store.ignored_actions, "stop_reason": stop_reason,
+            "limit_reached": stop_reason == "limit", "adapter": store.adapter}
+
+
+CHAT_ADAPTERS = {"youtube": youtube_chat, "twitch": twitch_chat}
 
 
 def run_download(args: list[str]) -> list[str]:
@@ -669,24 +991,60 @@ def create_playback_proxy(source: Path, output: Path, metadata: dict, origin: De
             "-vf", video_filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-fps_mode", "vfr"]
     if any(value.get("codec_type") == "audio" for value in streams):
-        args += ["-af", audio_filters(origin, duration_ms, 48000), "-c:a", "aac", "-b:a", "192k"]
-    args += ["-t", duration, "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
+        # FFmpeg 9.1's default AAC coder can loop on mono 48 kHz audio at
+        # 192 kb/s after silence. The fast coder avoids that rate-control loop
+        # while keeping the same source-clock padding and internal gaps.
+        args += ["-af", audio_filters(origin, duration_ms, 48000), "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
+    # These complete files are played locally. Keep the MP4 index at the end
+    # so there is no faststart relocation pass with no encoded-time progress.
+    args += ["-t", duration, "-progress", "pipe:1", "-nostats", str(output)]
     emit("progress", phase="playback_proxy", duration_ms=duration_ms)
     process = start_process(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert process.stdout is not None and process.stderr is not None
     diagnostics = BoundedDiagnostics(process.stderr)
+    finished = threading.Event()
+    progress_lock = threading.Lock()
+    last_advance = time.monotonic()
+    outcome: list[int | Exception] = []
+
+    def monitor():
+        nonlocal last_advance
+        counters = {"out_time_us": 0, "frame": 0}
+        try:
+            while line := process.stdout.readline(8192):
+                key, separator, value = line.decode("utf-8", errors="replace").strip().partition("=")
+                if separator and key in counters:
+                    with contextlib.suppress(ValueError):
+                        counter = int(value)
+                        if counter > counters[key]:
+                            counters[key] = counter
+                            with progress_lock:
+                                last_advance = time.monotonic()
+                        if key == "out_time_us":
+                            emit("progress", phase="playback_proxy", processed_ms=min(duration_ms, max(0, counter // 1000)), duration_ms=duration_ms)
+            outcome.append(process.wait())
+        except Exception as exc:
+            outcome.append(exc)
+        finally:
+            finished.set()
+
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    monitor_thread.start()
     try:
-        while line := process.stdout.readline(8192):
-            key, separator, value = line.decode("utf-8", errors="replace").strip().partition("=")
-            if separator and key == "out_time_us":
-                with contextlib.suppress(ValueError):
-                    emit("progress", phase="playback_proxy", processed_ms=max(0, int(value) // 1000), duration_ms=duration_ms)
-        return_code = process.wait()
+        while not finished.wait(min(0.25, PROXY_STALL_SECONDS)):
+            with progress_lock:
+                stalled = time.monotonic() - last_advance >= PROXY_STALL_SECONDS
+            if stalled:
+                raise HelperError("proxy_stalled", f"ffmpeg playback conversion made no progress for {PROXY_STALL_SECONDS} seconds.", diagnostics.text())
+        if isinstance(outcome[0], Exception):
+            raise HelperError("proxy_failed", f"Could not read ffmpeg playback progress: {outcome[0]}", diagnostics.text())
+        return_code = outcome[0]
         if return_code:
             raise HelperError("proxy_failed", f"ffmpeg playback conversion exited with code {return_code}.", diagnostics.text())
     finally:
-        process.stdout.close()
         stop_process(process)
+        monitor_thread.join(timeout=1)
+        process.stdout.close()
         diagnostics.thread.join(timeout=0.2)
 
 
@@ -746,14 +1104,42 @@ def source_timeline(metadata: dict) -> tuple[Decimal, int]:
     return origin, duration_ms
 
 
-def probe_media(request: dict, _directory: Path, _stack: contextlib.ExitStack) -> dict:
+def probe_media(request: dict, directory: Path, stack: contextlib.ExitStack) -> dict:
     path = local_input(request)
     metadata = probe_metadata(path)
     origin, duration_ms = source_timeline(metadata)
     media_format = metadata.get("format", {})
-    return {"media_path": str(path), "duration_ms": duration_ms,
+    original_origin, original_duration_ms = origin, duration_ms
+    playback_path = path
+    # Local OBS recordings need the same playback contract as downloaded VODs.
+    # Normalize nonzero container origins as well, so player time starts at zero.
+    videos = any(value.get("codec_type") == "video" for value in metadata.get("streams", []))
+    if videos and (not native_playable(path, metadata) or origin != 0):
+        media_dir = directory / "media"
+        media_dir.mkdir(exist_ok=True)
+        if media_dir.is_symlink():
+            raise HelperError("unsafe_output", "The media output directory cannot be a symbolic link.")
+        destination = media_dir / "playback-proxy.mp4"
+        if destination.exists() or destination.is_symlink():
+            raise HelperError("output_exists", "The job playback proxy already exists. Start a new job directory.")
+        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".playback-", dir=directory)))
+        proxy = staging / "playback-proxy.mp4"
+        create_playback_proxy(path, proxy, metadata, origin, duration_ms)
+        proxy_metadata = probe_metadata(proxy)
+        if not native_playable(proxy, proxy_metadata):
+            raise HelperError("proxy_failed", "The playback proxy is not H.264/AAC MP4.")
+        origin, duration_ms = source_timeline(proxy_metadata)
+        if abs(duration_ms - original_duration_ms) > 100:
+            raise HelperError("proxy_failed", "The playback proxy changed the source duration by more than 100 ms.")
+        os.replace(proxy, destination)
+        playback_path = destination
+    has_proxy = playback_path != path
+    return {"media_path": str(playback_path), "duration_ms": duration_ms,
             "title": str(media_format.get("tags", {}).get("title") or path.name),
-            "source_start_seconds": str(origin), "synthetic": False}
+            "source_start_seconds": str(origin), "playback_proxy": has_proxy,
+            "original_media_path": str(path) if has_proxy else None,
+            "original_source_start_seconds": str(original_origin), "original_duration_ms": original_duration_ms,
+            "proxy_duration_adjustment_ms": duration_ms - original_duration_ms, "synthetic": False}
 
 
 def model_download_allowed(request: dict) -> bool:
@@ -907,10 +1293,11 @@ def transcribe(request: dict, directory: Path, stack: contextlib.ExitStack) -> d
         bytes_per_sample = 4
     frames = 0
     correction_count = 0
-    for index, raw in enumerate(pcm_chunks(path, SAMPLE_RATE * chunk_ms // 1000, sample_format)):
+    for index, raw in enumerate(pcm_chunks(path, SAMPLE_RATE * chunk_ms // 1000, sample_format, request.get("duration_ms"))):
         offset_ms = frames * 1000 // SAMPLE_RATE
         samples = len(raw) // bytes_per_sample
         duration_ms = (samples * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+        emit("progress", phase="transcribe", processed_ms=offset_ms, chunks_processed=index)
         text, words, alignment = infer(raw, offset_ms, duration_ms)
         correction_count += sum("timestamp_correction" in word for word in words)
         if text and not words:
@@ -923,7 +1310,8 @@ def transcribe(request: dict, directory: Path, stack: contextlib.ExitStack) -> d
             spans.append({"id": f"span-{index}", "start_ms": span_start, "end_ms": span_end,
                           "text": str(text), "words": words, **alignment})
         frames += samples
-        emit("progress", decoded_ms=frames * 1000 // SAMPLE_RATE, spans=spans.count)
+        emit("progress", phase="transcribe", processed_ms=frames * 1000 // SAMPLE_RATE,
+             chunks_processed=index + 1, spans=spans.count)
     if not frames:
         raise HelperError("empty_audio", "The source contains no audio samples.")
     meta = provenance(request, model_id, runtime, chunk_ms=chunk_ms, sample_rate=SAMPLE_RATE,
@@ -993,7 +1381,7 @@ def classify(request: dict, directory: Path, stack: contextlib.ExitStack) -> dic
                               "class_name": "Unknown", "class_id": None, "confidence": 0.0})
             count += 1
 
-    for raw in pcm_chunks(path, advance_frames):
+    for raw in pcm_chunks(path, advance_frames, "f32le", request.get("duration_ms")):
         audio = inference_samples(raw, np)
         pending = np.concatenate((pending, audio))
         if len(pending) >= advance_frames + overlap_frames:
@@ -1014,7 +1402,53 @@ OPERATIONS = {"probe-media": probe_media, "waveform": waveform, "download-chat":
               "transcribe": transcribe, "classify": classify}
 
 
+def doctor(argv: list[str]) -> int:
+    """Report installed dependencies without importing models or downloading files."""
+    parser = argparse.ArgumentParser(description=doctor.__doc__)
+    parser.add_argument("--native-asr", default="cliptit-asr")
+    args = parser.parse_args(argv)
+    packages = {}
+    for module, distribution in (("yt_dlp", "yt-dlp"), ("chat_downloader", "chat-downloader"),
+                                 ("tensorflow", "tensorflow"), ("tensorflow_hub", "tensorflow-hub"),
+                                 ("numpy", "numpy"), ("pkg_resources", "setuptools"),
+                                 ("nemo", "nemo_toolkit"), ("torch", "torch"),
+                                 ("transformers", "transformers"), ("torchaudio", "torchaudio")):
+        installed = importlib.util.find_spec(module) is not None
+        try:
+            version = importlib.metadata.version(distribution) if installed else None
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+        packages[module] = {"installed": installed, "version": version}
+    programs = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe")}
+    programs["native_asr"] = shutil.which(args.native_asr)
+    available = {name: bool(path) for name, path in programs.items()}
+    available.update({name: value["installed"] for name, value in packages.items()})
+    requirements = {
+        "local_media": ("ffmpeg", "ffprobe"),
+        "waveform": ("ffmpeg", "ffprobe"),
+        "vod_download": ("ffmpeg", "ffprobe", "yt_dlp"),
+        "replay_chat": ("yt_dlp", "chat_downloader"),
+        "native_transcription": ("ffmpeg", "ffprobe", "native_asr"),
+        "parakeet_python": ("ffmpeg", "ffprobe", "nemo", "torch", "torchaudio"),
+        "cohere_python": ("ffmpeg", "ffprobe", "transformers", "torch"),
+        "yamnet": ("ffmpeg", "ffprobe", "tensorflow", "tensorflow_hub", "numpy", "pkg_resources"),
+    }
+    features = {name: {"ready": all(available[item] for item in required),
+                       "missing": [item for item in required if not available[item]]}
+                for name, required in requirements.items()}
+    report = {"format_version": 1, "python": {"executable": sys.executable, "version": sys.version.split()[0]},
+              "programs": programs, "packages": packages, "features": features,
+              "notes": ["Python 3.12 is the tested environment for optional model adapters.",
+                        "Ready means dependencies are installed. Model weights and runtime inference are not checked.",
+                        "This check does not download weights or upload recordings."]}
+    print(json.dumps(report, ensure_ascii=True, allow_nan=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "doctor":
+        return doctor(arguments[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=OPERATIONS)
     parser.add_argument("--request", required=True, type=Path)
@@ -1050,7 +1484,15 @@ def main(argv: list[str] | None = None) -> int:
             with library_diagnostics():
                 data = OPERATIONS[args.operation](request, directory, stack)
             atomic_result(output, {**envelope, "data": data})
-        emit("complete", operation=args.operation, output_path=str(output))
+        terminal = {}
+        if args.operation == "download-chat":
+            terminal = {key: data[key] for key in ("availability", "message_count", "skipped_without_source_time",
+                                                   "duplicate_messages", "skipped_outside_source", "limited")}
+            terminal["message"] = (f"Replay chat: {data['message_count']} messages; "
+                                   f"{data['skipped_outside_source']} outside the source; "
+                                   f"{data['skipped_without_source_time']} without source timestamps; "
+                                   f"{data['duplicate_messages']} duplicates. Availability: {data['availability']}.")
+        emit("complete", operation=args.operation, output_path=str(output), **terminal)
         return 0
     except Exception as exc:
         if isinstance(exc, HelperError):

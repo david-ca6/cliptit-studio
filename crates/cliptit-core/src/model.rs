@@ -1,9 +1,10 @@
 use crate::{CoreError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 pub const MAX_PROJECT_BYTES: u64 = 256 * 1_024 * 1_024;
+pub const MAX_CHAT_BUCKETS: u64 = 1_000_000;
 
 pub(crate) fn random_id() -> Result<String, CoreError> {
     let mut bytes = [0_u8; 16];
@@ -177,44 +178,405 @@ pub fn adjusted_chat_time(time_ms: u64, delay_ms: i64, duration_ms: u64) -> u64 
     shifted.min(i128::from(duration_ms.saturating_sub(1))) as u64
 }
 
+fn bucket_index_range(
+    duration_ms: u64,
+    bucket_ms: u64,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<Option<(u64, u64)>, CoreError> {
+    if bucket_ms == 0 {
+        return Err(CoreError::validation("bucket_ms must be greater than zero"));
+    }
+    if duration_ms == 0 || start_ms >= end_ms || start_ms >= duration_ms {
+        return Ok(None);
+    }
+    let clamped_end = end_ms.min(duration_ms);
+    let first_idx = start_ms / bucket_ms;
+    let last_idx_excl = clamped_end.div_ceil(bucket_ms);
+    if last_idx_excl - first_idx > MAX_CHAT_BUCKETS {
+        return Err(CoreError::validation(
+            "The bucket request exceeds 1000000 buckets",
+        ));
+    }
+    Ok(Some((first_idx, last_idx_excl)))
+}
+
+/// Partition index of the first item whose adjusted chat timestamp is `>= source_ms`.
+/// Requires `items` ordered by raw `time_ms`.
+fn slice_partition_for_source_time<T, F>(
+    items: &[T],
+    time_of: F,
+    delay_ms: i64,
+    duration_ms: u64,
+    source_ms: u64,
+) -> usize
+where
+    F: Fn(&T) -> u64,
+{
+    if source_ms == 0 || duration_ms == 0 {
+        return 0;
+    }
+    if source_ms >= duration_ms {
+        return items.len();
+    }
+    // For 0 < source_ms < duration_ms, clamping to [0, duration_ms - 1] preserves:
+    // adjusted_chat_time(t, delay_ms, duration_ms) < source_ms  iff  t + delay_ms < source_ms.
+    let raw_limit = i128::from(source_ms) - i128::from(delay_ms);
+    if raw_limit <= 0 {
+        return 0;
+    }
+    if raw_limit > i128::from(u64::MAX) {
+        return items.len();
+    }
+    let raw_limit = raw_limit as u64;
+    items.partition_point(|item| time_of(item) < raw_limit)
+}
+
+fn empty_buckets(
+    duration_ms: u64,
+    bucket_ms: u64,
+    first_idx: u64,
+    last_idx_excl: u64,
+) -> Vec<ChatBucket> {
+    (first_idx..last_idx_excl)
+        .map(|index| ChatBucket {
+            start_ms: index * bucket_ms,
+            end_ms: index
+                .saturating_add(1)
+                .saturating_mul(bucket_ms)
+                .min(duration_ms),
+            message_count: 0,
+            unique_authors: 0,
+        })
+        .collect()
+}
+
+fn chat_buckets_unsorted(
+    messages: &[ChatMessage],
+    duration_ms: u64,
+    bucket_ms: u64,
+    delay_ms: i64,
+    first_idx: u64,
+    last_idx_excl: u64,
+) -> Vec<ChatBucket> {
+    let visible_count = (last_idx_excl - first_idx) as usize;
+    let mut authors: Vec<HashSet<&str>> = (0..visible_count).map(|_| HashSet::new()).collect();
+    let mut buckets = empty_buckets(duration_ms, bucket_ms, first_idx, last_idx_excl);
+    for message in messages {
+        let abs_index = adjusted_chat_time(message.time_ms, delay_ms, duration_ms) / bucket_ms;
+        if abs_index < first_idx || abs_index >= last_idx_excl {
+            continue;
+        }
+        let rel_index = (abs_index - first_idx) as usize;
+        buckets[rel_index].message_count += 1;
+        authors[rel_index].insert(message.author_key());
+    }
+    for (bucket, distinct) in buckets.iter_mut().zip(authors) {
+        bucket.unique_authors = distinct.len();
+    }
+    buckets
+}
+
+fn fill_buckets_from_slice(
+    all_messages: &[ChatMessage],
+    slice: &[ChatMessage],
+    duration_ms: u64,
+    bucket_ms: u64,
+    delay_ms: i64,
+    first_idx: u64,
+    last_idx_excl: u64,
+) -> Vec<ChatBucket> {
+    let mut buckets = empty_buckets(duration_ms, bucket_ms, first_idx, last_idx_excl);
+    let mut distinct: HashSet<&str> = HashSet::new();
+    let mut current_bucket: Option<usize> = None;
+    for message in slice {
+        let abs_index = adjusted_chat_time(message.time_ms, delay_ms, duration_ms) / bucket_ms;
+        if abs_index < first_idx || abs_index >= last_idx_excl {
+            continue;
+        }
+        let rel_index = (abs_index - first_idx) as usize;
+        if let Some(prev) = current_bucket {
+            if rel_index < prev {
+                return chat_buckets_unsorted(
+                    all_messages,
+                    duration_ms,
+                    bucket_ms,
+                    delay_ms,
+                    first_idx,
+                    last_idx_excl,
+                );
+            }
+            if rel_index > prev {
+                buckets[prev].unique_authors = distinct.len();
+                distinct.clear();
+                current_bucket = Some(rel_index);
+            }
+        } else {
+            current_bucket = Some(rel_index);
+        }
+        buckets[rel_index].message_count += 1;
+        distinct.insert(message.author_key());
+    }
+    if let Some(prev) = current_bucket {
+        buckets[prev].unique_authors = distinct.len();
+    }
+    buckets
+}
+
 /// Count messages and distinct stable author IDs in half-open source buckets.
 pub fn chat_buckets(
     project: &Project,
     bucket_ms: u64,
     delay_ms: i64,
 ) -> Result<Vec<ChatBucket>, CoreError> {
-    if bucket_ms == 0 {
-        return Err(CoreError::validation("bucket_ms must be greater than zero"));
-    }
-    let count = project.duration_ms.div_ceil(bucket_ms);
-    if count > 1_000_000 {
-        return Err(CoreError::validation(
-            "The bucket request exceeds 1000000 buckets",
-        ));
-    }
-    let mut authors: Vec<HashSet<&str>> = (0..count).map(|_| HashSet::new()).collect();
-    let mut buckets: Vec<ChatBucket> = (0..count)
-        .map(|index| ChatBucket {
-            start_ms: index * bucket_ms,
-            end_ms: index
-                .saturating_add(1)
-                .saturating_mul(bucket_ms)
-                .min(project.duration_ms),
-            message_count: 0,
-            unique_authors: 0,
-        })
-        .collect();
-    for message in &project.chat {
-        let index = adjusted_chat_time(message.time_ms, delay_ms, project.duration_ms) / bucket_ms;
-        if let Some(bucket) = buckets.get_mut(index as usize) {
-            bucket.message_count += 1;
-            authors[index as usize].insert(message.author_key());
+    let Some((first_idx, last_idx_excl)) =
+        bucket_index_range(project.duration_ms, bucket_ms, 0, project.duration_ms)?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(fill_buckets_from_slice(
+        &project.chat,
+        &project.chat,
+        project.duration_ms,
+        bucket_ms,
+        delay_ms,
+        first_idx,
+        last_idx_excl,
+    ))
+}
+
+/// Count messages and distinct stable author IDs for canonical source buckets
+/// overlapping the half-open range `[start_ms, end_ms)`.
+///
+/// Matches `chat_buckets(project, bucket_ms, delay_ms)` filtered to
+/// `bucket.end_ms > start_ms && bucket.start_ms < end_ms`.
+/// Requires chat messages ordered by `time_ms`, as enforced by `Project::validate`.
+pub fn chat_buckets_in_range(
+    project: &Project,
+    bucket_ms: u64,
+    delay_ms: i64,
+    start_ms: u64,
+    end_ms: u64,
+) -> Result<Vec<ChatBucket>, CoreError> {
+    let Some((first_idx, last_idx_excl)) =
+        bucket_index_range(project.duration_ms, bucket_ms, start_ms, end_ms)?
+    else {
+        return Ok(Vec::new());
+    };
+    let range_start_ms = first_idx * bucket_ms;
+    let range_end_ms = last_idx_excl
+        .saturating_mul(bucket_ms)
+        .min(project.duration_ms);
+    let msg_start = slice_partition_for_source_time(
+        &project.chat,
+        |message| message.time_ms,
+        delay_ms,
+        project.duration_ms,
+        range_start_ms,
+    );
+    let msg_end = msg_start
+        + slice_partition_for_source_time(
+            &project.chat[msg_start..],
+            |message| message.time_ms,
+            delay_ms,
+            project.duration_ms,
+            range_end_ms,
+        );
+    Ok(fill_buckets_from_slice(
+        &project.chat,
+        &project.chat[msg_start..msg_end],
+        project.duration_ms,
+        bucket_ms,
+        delay_ms,
+        first_idx,
+        last_idx_excl,
+    ))
+}
+
+/// Source-revision chat analytics index with dense stable author IDs.
+///
+/// Supports O(log N + K) windowed bucket queries across arbitrary `bucket_ms`
+/// and `delay_ms` values without cloning message strings or scanning off-screen chat.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChatAnalyticsIndex {
+    duration_ms: u64,
+    times: Vec<u64>,
+    authors: Vec<u32>,
+    author_count: usize,
+}
+
+impl ChatAnalyticsIndex {
+    /// Build a compact index for `project`. Rebuilds are needed only when the source changes.
+    pub fn new(project: &Project) -> Self {
+        let len = project.chat.len();
+        let mut author_ids: HashMap<&str, u32> = HashMap::new();
+        let mut times = Vec::with_capacity(len);
+        let mut authors = Vec::with_capacity(len);
+        let mut ordered = true;
+        let mut prev_time = 0_u64;
+        for message in &project.chat {
+            if !times.is_empty() && message.time_ms < prev_time {
+                ordered = false;
+            }
+            prev_time = message.time_ms;
+            let key = message.author_key();
+            let id = if let Some(&existing) = author_ids.get(key) {
+                existing
+            } else {
+                let next = u32::try_from(author_ids.len())
+                    .expect("distinct author count exceeds u32::MAX");
+                author_ids.insert(key, next);
+                next
+            };
+            times.push(message.time_ms);
+            authors.push(id);
+        }
+        let author_count = author_ids.len();
+        if !ordered {
+            let mut pairs: Vec<(u64, u32)> = times.into_iter().zip(authors).collect();
+            pairs.sort_by_key(|&(time_ms, _)| time_ms);
+            let (sorted_times, sorted_authors): (Vec<u64>, Vec<u32>) = pairs.into_iter().unzip();
+            return Self {
+                duration_ms: project.duration_ms,
+                times: sorted_times,
+                authors: sorted_authors,
+                author_count,
+            };
+        }
+        Self {
+            duration_ms: project.duration_ms,
+            times,
+            authors,
+            author_count,
         }
     }
-    for (bucket, distinct) in buckets.iter_mut().zip(authors) {
-        bucket.unique_authors = distinct.len();
+
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
     }
-    Ok(buckets)
+
+    pub fn message_count(&self) -> usize {
+        self.times.len()
+    }
+
+    pub fn unique_author_count(&self) -> usize {
+        self.author_count
+    }
+
+    /// Count messages and distinct stable author IDs across the full source.
+    pub fn buckets(&self, bucket_ms: u64, delay_ms: i64) -> Result<Vec<ChatBucket>, CoreError> {
+        self.buckets_in_range(bucket_ms, delay_ms, 0, self.duration_ms)
+    }
+
+    /// Count messages and distinct stable author IDs for canonical buckets overlapping
+    /// half-open `[start_ms, end_ms)`. Scratch memory is bounded to
+    /// `O(visible_buckets + min(unique_authors, visible_messages))`.
+    pub fn buckets_in_range(
+        &self,
+        bucket_ms: u64,
+        delay_ms: i64,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<Vec<ChatBucket>, CoreError> {
+        let Some((first_idx, last_idx_excl)) =
+            bucket_index_range(self.duration_ms, bucket_ms, start_ms, end_ms)?
+        else {
+            return Ok(Vec::new());
+        };
+        let visible_count = (last_idx_excl - first_idx) as usize;
+        let range_start_ms = first_idx * bucket_ms;
+        let range_end_ms = last_idx_excl
+            .saturating_mul(bucket_ms)
+            .min(self.duration_ms);
+
+        let msg_start = slice_partition_for_source_time(
+            &self.times,
+            |&time_ms| time_ms,
+            delay_ms,
+            self.duration_ms,
+            range_start_ms,
+        );
+        let msg_end = msg_start
+            + slice_partition_for_source_time(
+                &self.times[msg_start..],
+                |&time_ms| time_ms,
+                delay_ms,
+                self.duration_ms,
+                range_end_ms,
+            );
+        let visible_messages = msg_end - msg_start;
+        let mut buckets = empty_buckets(self.duration_ms, bucket_ms, first_idx, last_idx_excl);
+        if visible_messages == 0 {
+            return Ok(buckets);
+        }
+
+        // Choose the smaller scratch representation: a generation-stamped author table when
+        // visible messages outnumber distinct authors, or a small per-bucket sort buffer otherwise.
+        let use_stamp_table = self.author_count > 0 && self.author_count <= visible_messages;
+        let mut seen_gen = if use_stamp_table {
+            vec![0_u32; self.author_count]
+        } else {
+            Vec::new()
+        };
+        let mut scratch_authors: Vec<u32> = Vec::new();
+        let mut cur = msg_start;
+
+        for (offset, bucket) in buckets.iter_mut().enumerate() {
+            if cur >= msg_end {
+                break;
+            }
+            let next = if offset + 1 == visible_count {
+                msg_end
+            } else if adjusted_chat_time(self.times[cur], delay_ms, self.duration_ms)
+                >= bucket.end_ms
+            {
+                cur
+            } else {
+                cur + slice_partition_for_source_time(
+                    &self.times[cur..msg_end],
+                    |&time_ms| time_ms,
+                    delay_ms,
+                    self.duration_ms,
+                    bucket.end_ms,
+                )
+            };
+            let slice = &self.authors[cur..next];
+            bucket.message_count = slice.len();
+            bucket.unique_authors = match slice.len() {
+                0 => 0,
+                1 => 1,
+                2 => usize::from(slice[0] != slice[1]) + 1,
+                _ if use_stamp_table => {
+                    let stamp = (offset as u32) + 1;
+                    let mut unique = 0_usize;
+                    for &author_id in slice {
+                        let slot = &mut seen_gen[author_id as usize];
+                        if *slot != stamp {
+                            *slot = stamp;
+                            unique += 1;
+                        }
+                    }
+                    unique
+                }
+                _ => {
+                    scratch_authors.clear();
+                    scratch_authors.extend_from_slice(slice);
+                    scratch_authors.sort_unstable();
+                    let mut unique = 1_usize;
+                    let mut prev = scratch_authors[0];
+                    for &author_id in &scratch_authors[1..] {
+                        if author_id != prev {
+                            unique += 1;
+                            prev = author_id;
+                        }
+                    }
+                    unique
+                }
+            };
+            cur = next;
+        }
+        Ok(buckets)
+    }
 }
 
 pub(crate) fn validate_range(

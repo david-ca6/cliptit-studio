@@ -7,6 +7,8 @@ mod error;
 mod jobs;
 mod model;
 mod persistence;
+mod recovery;
+mod setup;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
 pub use engine::{
@@ -14,9 +16,12 @@ pub use engine::{
     Transport,
 };
 pub use error::{CoreError, ErrorCode};
-pub use jobs::{HelperConfig, HelperOperation, Job, JobRequest, JobStatus};
+pub use jobs::{
+    ChatResult, HelperConfig, HelperOperation, Job, JobPhase, JobProgress, JobRequest, JobStatus,
+};
 pub use model::*;
 pub use persistence::{Settings, default_settings_path};
+pub use recovery::{RECOVERY_FORMAT_VERSION, RecoveredArtifact, RecoveryEntry, RecoveryStatus};
 
 /// Format a source timestamp without changing its integer millisecond value.
 pub fn format_time(ms: u64) -> String {

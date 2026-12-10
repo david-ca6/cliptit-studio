@@ -8,7 +8,7 @@ A native Rust workspace for VTuber clippers. Review a VOD, its chat, timed words
 
 ## Run
 
-Install Rust through rustup. The repository pins Rust 1.100.1. Native transcription also needs CMake and a C/C++ toolchain. Media jobs need Python 3.11+, FFmpeg, and ffprobe on PATH.
+Install Rust through rustup. The repository pins Rust 1.100.1. Native transcription also needs CMake and a C/C++ toolchain. Use Python 3.12 for the optional media/model environment, with FFmpeg and ffprobe on PATH.
 
 ```sh
 cargo build --workspace
@@ -17,9 +17,9 @@ cargo run -p cliptit-studio -- --demo
 
 The demo contains clearly labeled synthetic chat, transcript, waveform, and event data. It starts near the duck boss reveal. It does not contain a video recording or run a model.
 
-Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. After the probe job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
+Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. MKV, WebM, and other incompatible video formats get a durable H.264/AAC playback proxy; the original recording stays unchanged. Compatible MP4 files load directly. After the import job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
 
-The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Live platform acquisition and actual model inference still need verification with provider access, optional dependencies, and local weights.
+The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Short local runs with real Parakeet, Cohere, and YAMNet weights passed. Live platform acquisition and long-source model behavior still need separate verification.
 
 ## Workspace
 
@@ -68,29 +68,46 @@ cargo build -p cliptit-studio --no-default-features
 ./target/debug/cliptit-studio --headless --scripting-api
 ```
 
-For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+The core tracks unsaved work and refuses to replace it without an explicit policy. The window asks first. Scripts pass `"discard_unsaved": true` to replace unsaved work on purpose. Both modes keep crash recovery snapshots. [Project safety and recovery](docs/recovery.md).
+
+For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Add `--save PATH` to keep its project results before the process exits. The save runs only after the command and job succeed; a failed job leaves the destination untouched. With `--save`, stdout is one JSON record with `result` and `saved_project`. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
+
+```sh
+./target/debug/cliptit-studio --project source.cliptit.json \
+  --command '{"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}' \
+  --wait --save analyzed.cliptit.json
+```
 
 ## Media adapters
 
 Use a Python environment for only the adapters you need:
 
 ```sh
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/python -m pip install -e './helpers[downloads,yamnet]'
 export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
+cargo run -p cliptit-studio -- --doctor
 ```
 
-VOD acquisition uses yt-dlp. Replay chat uses chat-downloader. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
+`--doctor`, the Settings **Check local setup** button, and API command `check_setup` inspect the same selected helper environment. They report missing tools and packages without loading or downloading models. [Complete setup, pinned downloads, and checksum checks](docs/setup.md).
+
+VOD acquisition uses yt-dlp. YouTube replay chat uses the yt-dlp `live_chat` downloader. Twitch replay chat uses chat-downloader with the query hash that yt-dlp maintains. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
 
 Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.
 
-Native transcription runs `cliptit-asr` with a local GGUF file. It supports Parakeet, Cohere Transcribe 2, and Transcribe 2 Nano through HEX's pinned transcribe.cpp runtime. Select the model family and enter its GGUF path in the Transcribe dialog. Word times come from the model. The adapter preserves overlapping and zero-width words, clamps padding at chunk boundaries, and fails on incomplete or untimed speech output.
+Native transcription runs `cliptit-asr` with a local GGUF file. It supports Parakeet, Cohere Transcribe 2, and Transcribe 2 Nano through HEX's pinned transcribe.cpp runtime. Select the model family and enter its GGUF path in the Transcribe dialog. Word times come from the model. The adapter preserves overlapping and zero-width words, clamps padding at chunk boundaries, and fails on incomplete or untimed speech output. Model download consent is off by default in each inference action; enable it explicitly to let a Python adapter fetch missing weights.
 
 The optional Python adapters also support NeMo Parakeet and the current Transformers Cohere models. They require separate extras and large local model dependencies. [Helper setup](docs/helpers.md), [native ASR and model references](docs/native-asr.md).
 
 Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `CLIPTIT_JOB_DIR`. These select installed programs and durable job storage. No commands execute through a shell.
 
 ## Check
+
+Pull requests run standard Linux headless and native macOS checks, each with
+a 15-minute limit. They test Rust, offline provider fixtures, real local media
+helpers, and the HTTP workflow. Native builds and playback are also tested
+locally. CI uses the pinned Rust toolchain and Cargo lockfile. It does not
+download model weights or contact video providers.
 
 ```sh
 cargo fmt --all --check
@@ -107,7 +124,7 @@ The smoke script needs freshly built binaries and FFmpeg/ffprobe. It exercises t
 ./target/debug/cliptit-studio --demo --tree
 ```
 
-Tests cover timing, source offsets and gaps, project rollback, word seeking, analytics, cancellation including descendants, API security/lifecycle, and native UI input. Model tests use a controlled backend. They do not establish recognition accuracy. No production Parakeet/Cohere/YAMNet weights or live YouTube/Twitch recordings were used during this build.
+Tests cover timing, source offsets and gaps, project rollback, word seeking, analytics, cancellation including descendants, API security/lifecycle, and native UI input. Model unit tests use a controlled backend. Separate local integration runs used real Parakeet/Cohere/YAMNet weights on generated English speech. These checks do not establish recognition accuracy on VTuber recordings. Live YouTube/Twitch acquisition still needs verification.
 
 ## Design and next steps
 

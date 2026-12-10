@@ -54,7 +54,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 
 | Area | Commands |
 | --- | --- |
-| State | `get_state`, `get_status`, `get_commands` |
+| State | `get_state`, `get_status`, `get_commands`, `check_setup` |
 | Project | `new_project`, `load_demo`, `load_project`, `save_project`, `import_project` |
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
 | Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate` |
@@ -62,6 +62,9 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
 | Settings | `set_chat_delay`, `set_follow`, `update_settings`, `load_settings`, `save_settings` |
+| Recovery | `list_recovery`, `recover_project`, `discard_recovery`, `checkpoint_recovery` |
+
+Status and snapshots report `dirty` and `recovery`. Commands that replace the project refuse unsaved changes or running jobs with a `conflict` error whose `details.reason` is `unsaved_work`. Save first, or repeat the command with `"discard_unsaved": true` (inside `request` for `start_job`). See [project safety and crash recovery](recovery.md).
 
 Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
 
@@ -91,7 +94,7 @@ Each bucket contains `start_ms`, `end_ms`, `message_count`, and `unique_authors`
 {"command":"start_job","request":{"operation":"probe_media","input_path":"/absolute/source.mp4"}}
 ```
 
-Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs. It also changes the source generation, so a late result cannot apply to the replacement.
+Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs, so it requires `discard_unsaved` while jobs run. It also changes the source generation, so a late result cannot apply to the replacement.
 
 ```json
 {"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}
@@ -108,6 +111,29 @@ Inference requests can also set `threshold` (YAMNet confidence from 0 to 1), `re
 Environment variables `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `CLIPTIT_JOB_DIR` select installed helpers and persistent job storage. The default storage is beside the application settings, not an OS temporary directory.
 
 Jobs run outside the engine lock. The engine writes a versioned request in an application-owned job directory, starts the selected helper, and applies a successful result and terminal job state as one validated mutation. A cancellation acknowledged before that commit prevents the result from applying. Cancellation after completion returns `not_found`. A source ID and generation fence prevent late results from changing a replaced project. Job states are `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `stale`. Diagnostics are bounded to 32 KiB. Failed helper errors retain the provider code, message, and details.
+
+`get_status` and `get_state` include live `job.progress` records:
+
+```json
+{"phase":"transcribe","processed_ms":30000,"duration_ms":90000,"messages":null,"chunks_processed":1}
+```
+
+The record is null before the helper starts. `processed_ms` is measured source
+time, not elapsed wall time. A null value means indeterminate work. Model
+loading reports `phase: "load_model"` with null times. No percentage is
+estimated. Progress and diagnostic changes advance `revision` at most once
+per 250 ms while running, plus job transitions and the terminal flush. They
+do not advance `project_revision`. Cancellation and source replacement fence
+live updates as well as artifact application.
+
+Successful replay jobs retain `chat_result`: availability, imported message
+count, counts for missing source times, duplicates and messages outside the
+source, the retrieval limit flag, and `existing_chat_preserved`. Provider metadata
+includes `provider`, `provider_messages`, `ignored_provider_actions`, `stop_reason`,
+`limit_reached`, and `adapter`. Empty chat
+artifacts keep existing chat and leave `project_revision` unchanged.
+`import_artifact` also returns `chat_result` for a chat artifact. Provider
+failures retain their error details and keep existing chat.
 
 ```json
 {"command":"cancel_job","id":"<job-id>"}
