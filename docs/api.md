@@ -54,7 +54,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 
 | Area | Commands |
 | --- | --- |
-| State | `get_state`, `get_status`, `get_commands` |
+| State | `get_state`, `get_status`, `get_commands`, `check_setup` |
 | Project | `new_project`, `load_demo`, `load_project`, `save_project`, `import_project` |
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
 | Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate` |

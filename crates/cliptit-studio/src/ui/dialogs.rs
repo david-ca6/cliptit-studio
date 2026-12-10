@@ -5,6 +5,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
     let content = match kind {
         Dialog::Import => import(s),
         Dialog::Settings => settings(s),
+        Dialog::Setup => setup(s),
     };
     el().key("dialog-overlay")
         .absolute(0.0, 0.0)
@@ -16,10 +17,10 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
                 .key("dialog")
                 .role("dialog")
                 .modal(false, |s: &mut State| s.dialog = None)
-                .label(if kind == Dialog::Import {
-                    "Import and analyze source"
-                } else {
-                    "Settings"
+                .label(match kind {
+                    Dialog::Import => "Import and analyze source",
+                    Dialog::Settings => "Settings",
+                    Dialog::Setup => "Local setup check",
                 })
                 .w(650.0)
                 .padding(24.0)
@@ -34,10 +35,10 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
                         .center_y()
                         .child(
                             label(
-                                if kind == Dialog::Import {
-                                    "Import and analyze"
-                                } else {
-                                    "Workspace settings"
+                                match kind {
+                                    Dialog::Import => "Import and analyze",
+                                    Dialog::Settings => "Workspace settings",
+                                    Dialog::Setup => "Local setup check",
                                 },
                                 22.0,
                                 INK,
@@ -81,6 +82,7 @@ fn import(s: &State) -> El {
                     });
                     if matches!(action, "Transcribe" | "Audio classes") {
                         s.model_path = TextEdit::new("");
+                        s.allow_model_download = false;
                     }
                 }
                 s.import_action = action;
@@ -130,21 +132,47 @@ fn import(s: &State) -> El {
                 format!("model-{model}"),
                 name,
                 s.asr_model == model,
-                move |s| s.asr_model = model,
+                move |s| {
+                    s.asr_model = model;
+                    s.allow_model_download = false;
+                },
             ));
         }
         content=content.child(label("TRANSCRIPTION MODEL",10.0,MUTED)).child(models)
             .child(label("Model file / cache path (optional for Python adapters)",11.0,MUTED))
             .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local model path").single_line()
                 .placeholder("Local model directory or GGUF file",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
-            .child(label("Running transcription permits model download when needed. Timings come from the model. Required inference packages must be installed first.",11.0,MUTED));
+            .child(label("Local GGUF files run through the native helper. Python model adapters need their inference packages. Download is off unless you enable it below.",11.0,MUTED));
     } else if s.import_action == "Audio classes" {
         content=content.child(label("Local YAMNet SavedModel directory (optional)",11.0,MUTED))
             .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local YAMNet SavedModel path").single_line()
-                .placeholder("Leave blank to download Google YAMNet",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
-            .child(label("Runs Google YAMNet locally and permits its model download. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",12.0,MUTED));
+                .placeholder("Local SavedModel path, or enable download below",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
+            .child(label("Runs Google YAMNet locally. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",12.0,MUTED));
     } else if matches!(s.import_action, "YouTube / Twitch VOD" | "Replay chat") {
         content=content.child(label("Downloads use optional yt-dlp or chat-downloader tools. Replay availability depends on the source. Downloads run as cancellable background jobs.",12.0,MUTED));
+    }
+    if matches!(s.import_action, "Transcribe" | "Audio classes") {
+        content = content.child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(label(
+                    "Allow this action to download missing model weights",
+                    11.0,
+                    MUTED,
+                ))
+                .child(button(
+                    "allow-model-download",
+                    if s.allow_model_download {
+                        "Allowed"
+                    } else {
+                        "Off"
+                    },
+                    s.allow_model_download,
+                    |s| s.allow_model_download = !s.allow_model_download,
+                )),
+        );
     }
     content.child(
         row()
@@ -190,7 +218,7 @@ fn run_action(s: &mut State) {
             json!({"command":"start_job","request":{"operation":operation,"url":url,"input_path":path,
                 "model":if operation=="transcribe" {Some(s.asr_model)} else {None},
                 "model_path":if !matches!(operation,"transcribe"|"classify") || s.model_path.text.trim().is_empty() {None} else {Some(s.model_path.text.trim())},
-                "allow_model_download":matches!(operation,"transcribe"|"classify")}})
+                "allow_model_download":matches!(operation,"transcribe"|"classify") && s.allow_model_download}})
         }
     };
     s.dispatch(command);
@@ -227,4 +255,66 @@ fn settings(s: &State) -> El {
             .child(button("chat-later","+0.5s",false,|s|s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_add(500)})))))
         .child(label("A positive offset moves chat later on the source timeline. Search and both chat graphs use the same offset.",12.0,MUTED))
         .child(divider()).child(mono(format!("Settings: {}",s.settings_path.display()),9.0,MUTED))
+        .child(button("check-setup","Check local setup",false,State::check_setup))
+}
+
+fn setup(s: &State) -> El {
+    let mut content = col().w_full().gap(12.0).child(label(
+        "Checks installed tools and packages. It does not load or download models.",
+        12.0,
+        MUTED,
+    ));
+    if let Some(report) = &s.setup_report {
+        content = content.child(mono(
+            format!(
+                "Python {}",
+                report["python"]["version"].as_str().unwrap_or("unknown")
+            ),
+            12.0,
+            CYAN,
+        ));
+        for (key, title) in [
+            ("local_media", "Local video import"),
+            ("waveform", "Audio waveform"),
+            ("vod_download", "YouTube / Twitch VOD"),
+            ("replay_chat", "Replay chat"),
+            ("native_transcription", "Native GGUF transcription"),
+            ("yamnet", "YAMNet audio classes"),
+        ] {
+            let feature = &report["features"][key];
+            let ready = feature["ready"].as_bool().unwrap_or(false);
+            let missing = feature["missing"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            content = content.child(label(
+                format!(
+                    "{title}: {}",
+                    if ready {
+                        "Dependencies installed".to_string()
+                    } else {
+                        format!("Missing {missing}")
+                    }
+                ),
+                12.0,
+                if ready { CYAN } else { "#f09b95" },
+            ));
+        }
+        content=content.child(label("Use Python 3.12 and install the required helper extras. Set CLIPTIT_PYTHON before launching the app. Model weights and actual inference need separate checks. See README setup instructions.",12.0,MUTED));
+    } else {
+        content = content.child(label(
+            "No setup report is available. Check the error and the selected Python environment.",
+            12.0,
+            MUTED,
+        ));
+    }
+    content.child(button("setup-back", "Back to settings", false, |s| {
+        s.dialog = Some(Dialog::Settings)
+    }))
 }

@@ -32,6 +32,7 @@ pub enum Command {
     GetState,
     GetStatus,
     GetCommands,
+    CheckSetup,
     NewProject {
         #[serde(default)]
         title: Option<String>,
@@ -413,6 +414,7 @@ impl Engine {
             Command::GetState => Ok(serde_json::to_value(self.snapshot())?),
             Command::GetStatus => Ok(serde_json::to_value(self.status())?),
             Command::GetCommands => Ok(Self::command_discovery()),
+            Command::CheckSetup => self.check_setup(),
             Command::LoadProject { path } => {
                 let project = Project::load(&path)?;
                 let mut state = self.lock();
@@ -683,6 +685,11 @@ impl Engine {
 
     pub fn command_discovery() -> Value {
         let entries = [
+            (
+                "check_setup",
+                "Check the selected local tools and Python packages without loading models",
+                json!({"command":"check_setup"}),
+            ),
             (
                 "get_state",
                 "Read the complete project and editor state",

@@ -75,6 +75,30 @@ fn small_project() -> Project {
 }
 
 #[test]
+fn setup_check_reports_the_selected_environment_without_changing_editor_state() {
+    let directory = TestDir::new();
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        native_asr_program: directory.path("missing-native-asr"),
+        ..HelperConfig::default()
+    });
+    let before = serde_json::to_value(engine.snapshot()).unwrap();
+    let report = engine
+        .execute_json(json!({"command":"check_setup"}))
+        .unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert!(report["python"]["executable"].is_string());
+    assert_eq!(report["programs"]["native_asr"], serde_json::Value::Null);
+    assert_eq!(report["features"]["native_transcription"]["ready"], false);
+    assert!(
+        report["features"]["native_transcription"]["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("native_asr"))
+    );
+    assert_eq!(serde_json::to_value(engine.snapshot()).unwrap(), before);
+}
+
+#[test]
 fn zoom_uses_integer_bounds_after_float_rounding() {
     let engine = Engine::new(Project {
         duration_ms: (1_u64 << 53) + 3,

@@ -13,6 +13,7 @@ Usage: cliptit-studio [OPTIONS]
   --command JSON         Execute one API command and print JSON
   --wait                 Wait for a one-shot start_job command to finish
   --settings PATH        Select a settings file
+  --doctor               Report local tool and Python package setup as JSON
   --help                 Show this help
 
 With --scripting-api, stdout receives one JSON record with URL, port, and token.
@@ -33,6 +34,7 @@ pub struct Options {
     pub command: Option<String>,
     pub wait: bool,
     pub help: bool,
+    pub doctor: bool,
 }
 
 impl Options {
@@ -59,6 +61,7 @@ impl Options {
                 "--scripting-api" => result.scripting_api = true,
                 "--wait" => result.wait = true,
                 "--help" | "-h" => result.help = true,
+                "--doctor" => result.doctor = true,
                 "--api-port" => {
                     result.api_port = Some(
                         value()?
@@ -84,6 +87,7 @@ impl Options {
                         | "--headless"
                         | "--scripting-api"
                         | "--wait"
+                        | "--doctor"
                         | "--tree"
                         | "--help"
                         | "-h"
@@ -107,6 +111,16 @@ impl Options {
         if result.api_port.is_some() && !result.scripting_api {
             bail!("--api-port requires --scripting-api");
         }
+        if result.doctor
+            && (result.demo
+                || result.project.is_some()
+                || result.command.is_some()
+                || result.scripting_api)
+        {
+            bail!(
+                "--doctor is a standalone setup check; do not combine it with project, command, or API startup"
+            );
+        }
         Ok(result)
     }
 }
@@ -125,6 +139,22 @@ mod tests {
         assert!(parse(&["--api-port", "65536", "--scripting-api"]).is_err());
         assert!(parse(&["--headless=true"]).is_err());
         assert!(parse(&["--scripting-api", "--command", "{\"command\":\"pause\"}"]).is_err());
+    }
+    #[test]
+    fn doctor_is_a_standalone_check_with_optional_settings_path() {
+        assert!(
+            parse(&["--doctor", "--settings", "/tmp/settings.json"])
+                .unwrap()
+                .doctor
+        );
+        for values in [
+            &["--doctor=true"][..],
+            &["--doctor", "--demo"],
+            &["--doctor", "--scripting-api"],
+            &["--doctor", "--command", "{}"],
+        ] {
+            assert!(parse(values).is_err());
+        }
     }
     #[test]
     fn paths_and_json_are_literal_arguments() {

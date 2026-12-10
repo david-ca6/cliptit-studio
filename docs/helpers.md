@@ -6,8 +6,8 @@ the UI. Importing the module does not load a model or start inference.
 
 The base helper uses Python 3.11 or later and the standard library. Install
 ffmpeg and ffprobe separately. The ML packages have their own Python, operating
-system, and accelerator requirements. Use a Python 3.11 environment for the
-widest current compatibility. Set the application's helper Python path to that
+system, and accelerator requirements. Python 3.12 is the tested environment
+for the downloads and YAMNet extras. Set the application's helper Python path to that
 environment's interpreter.
 
 ## Installation
@@ -15,11 +15,13 @@ environment's interpreter.
 Install only the extras you need, from the repository root:
 
 ```sh
-python3.11 -m venv .venv-helpers
-.venv-helpers/bin/python -m pip install './helpers[downloads]'
-.venv-helpers/bin/python -m pip install './helpers[cohere]'
-.venv-helpers/bin/python -m pip install './helpers[parakeet]'
-.venv-helpers/bin/python -m pip install './helpers[yamnet]'
+python3.12 -m venv .venv
+.venv/bin/python -m pip install './helpers[downloads]'
+.venv/bin/python -m pip install './helpers[cohere]'
+.venv/bin/python -m pip install './helpers[parakeet]'
+.venv/bin/python -m pip install './helpers[yamnet]'
+export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
+cargo run -p cliptit-studio -- --doctor
 ```
 
 Each line after the environment command is optional. The helper does not run
@@ -40,6 +42,24 @@ user action. This permits the selected runtime to fetch its official model.
 It does not upload the recording. The default is `false`. Cohere passes
 `local_files_only: true` and `trust_remote_code: false` by default. There is no
 automatic first-run inference or weight download.
+
+The native UI starts each inference action with download consent off. Use its
+separate **Allow this action to download missing model weights** control when
+needed. Changing the action or speech model resets consent. Local GGUF files
+use the native helper and do not need the large NeMo or Transformers extras.
+
+The standalone `doctor` operation prints a JSON setup report:
+
+```sh
+.venv/bin/python helpers/cliptit_helper.py doctor --native-asr target/debug/cliptit-asr
+```
+
+It checks executable paths and package installation. It does not import model
+libraries, load weights, run inference, or contact a provider. Core command
+`check_setup` runs it with the application's selected helper configuration.
+The YAMNet extra pins TF Hub 0.16.1 with setuptools below 82 because that Hub
+release still imports `pkg_resources`. See [setup.md](setup.md) for the verified
+environment and pinned model downloads.
 
 ## Invocation and protocol
 

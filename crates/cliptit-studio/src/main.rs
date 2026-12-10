@@ -57,6 +57,11 @@ fn run() -> Result<()> {
     }
     let engine = Engine::with_settings(project, settings).with_helper_config(helpers);
     let _shutdown = ShutdownJobs(engine.clone());
+    if options.doctor {
+        let report = engine.execute_json(serde_json::json!({"command":"check_setup"}))?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let (signal_tx, signal_rx) = std::sync::mpsc::channel();
     if options.headless || options.wait {
         ctrlc::set_handler(move || {

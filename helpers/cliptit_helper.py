@@ -9,6 +9,7 @@ import contextlib
 import csv
 import importlib
 import importlib.metadata
+import importlib.util
 import io
 import json
 import math
@@ -1014,7 +1015,49 @@ OPERATIONS = {"probe-media": probe_media, "waveform": waveform, "download-chat":
               "transcribe": transcribe, "classify": classify}
 
 
+def doctor(argv: list[str]) -> int:
+    """Report installed dependencies without importing models or downloading files."""
+    parser = argparse.ArgumentParser(description=doctor.__doc__)
+    parser.add_argument("--native-asr", default="cliptit-asr")
+    args = parser.parse_args(argv)
+    packages = {}
+    for module, distribution in (("yt_dlp", "yt-dlp"), ("chat_downloader", "chat-downloader"),
+                                 ("tensorflow", "tensorflow"), ("tensorflow_hub", "tensorflow-hub"),
+                                 ("numpy", "numpy"), ("pkg_resources", "setuptools")):
+        installed = importlib.util.find_spec(module) is not None
+        try:
+            version = importlib.metadata.version(distribution) if installed else None
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+        packages[module] = {"installed": installed, "version": version}
+    programs = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe")}
+    programs["native_asr"] = shutil.which(args.native_asr)
+    available = {name: bool(path) for name, path in programs.items()}
+    available.update({name: value["installed"] for name, value in packages.items()})
+    requirements = {
+        "local_media": ("ffmpeg", "ffprobe"),
+        "waveform": ("ffmpeg", "ffprobe"),
+        "vod_download": ("ffmpeg", "ffprobe", "yt_dlp"),
+        "replay_chat": ("chat_downloader",),
+        "native_transcription": ("ffmpeg", "ffprobe", "native_asr"),
+        "yamnet": ("ffmpeg", "ffprobe", "tensorflow", "tensorflow_hub", "numpy", "pkg_resources"),
+    }
+    features = {name: {"ready": all(available[item] for item in required),
+                       "missing": [item for item in required if not available[item]]}
+                for name, required in requirements.items()}
+    report = {"format_version": 1, "python": {"executable": sys.executable, "version": sys.version.split()[0]},
+              "programs": programs, "packages": packages, "features": features,
+              "notes": ["Python 3.12 is the tested environment for optional model adapters.",
+                        "Ready means dependencies are installed. Model weights and runtime inference are not checked.",
+                        "This check does not download weights or upload recordings."]}
+    print(json.dumps(report, ensure_ascii=True, allow_nan=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "doctor":
+        return doctor(arguments[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=OPERATIONS)
     parser.add_argument("--request", required=True, type=Path)

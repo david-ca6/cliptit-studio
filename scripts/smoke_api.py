@@ -75,6 +75,9 @@ def main():
                 assert request("/state", headers={"Origin": "https://example.com"})[0] == 403
                 assert request("/state", headers={"Host": "attacker.example"})[0] == 403
                 assert request("/commands")[0] == 200
+                setup = command("check_setup")
+                assert setup["features"]["local_media"]["ready"]
+                assert setup["features"]["native_transcription"]["ready"]
                 command("seek", position_ms=123456)
                 assert command("get_status")["transport"]["position_ms"] == 123456
                 hits = command("search", query="duck", source="all")

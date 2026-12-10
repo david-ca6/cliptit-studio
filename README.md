@@ -8,7 +8,7 @@ A native Rust workspace for VTuber clippers. Review a VOD, its chat, timed words
 
 ## Run
 
-Install Rust through rustup. The repository pins Rust 1.100.1. Native transcription also needs CMake and a C/C++ toolchain. Media jobs need Python 3.11+, FFmpeg, and ffprobe on PATH.
+Install Rust through rustup. The repository pins Rust 1.100.1. Native transcription also needs CMake and a C/C++ toolchain. Use Python 3.12 for the optional media/model environment, with FFmpeg and ffprobe on PATH.
 
 ```sh
 cargo build --workspace
@@ -19,7 +19,7 @@ The demo contains clearly labeled synthetic chat, transcript, waveform, and even
 
 Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. After the probe job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
 
-The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Live platform acquisition and actual model inference still need verification with provider access, optional dependencies, and local weights.
+The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Short local runs with real Parakeet, Cohere, and YAMNet weights passed. Live platform acquisition and long-source model behavior still need separate verification.
 
 ## Workspace
 
@@ -75,16 +75,19 @@ For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` 
 Use a Python environment for only the adapters you need:
 
 ```sh
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/python -m pip install -e './helpers[downloads,yamnet]'
 export CLIPTIT_PYTHON="$PWD/.venv/bin/python"
+cargo run -p cliptit-studio -- --doctor
 ```
+
+`--doctor`, the Settings **Check local setup** button, and API command `check_setup` inspect the same selected helper environment. They report missing tools and packages without loading or downloading models. [Complete setup, pinned downloads, and checksum checks](docs/setup.md).
 
 VOD acquisition uses yt-dlp. Replay chat uses chat-downloader. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
 
 Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.
 
-Native transcription runs `cliptit-asr` with a local GGUF file. It supports Parakeet, Cohere Transcribe 2, and Transcribe 2 Nano through HEX's pinned transcribe.cpp runtime. Select the model family and enter its GGUF path in the Transcribe dialog. Word times come from the model. The adapter preserves overlapping and zero-width words, clamps padding at chunk boundaries, and fails on incomplete or untimed speech output.
+Native transcription runs `cliptit-asr` with a local GGUF file. It supports Parakeet, Cohere Transcribe 2, and Transcribe 2 Nano through HEX's pinned transcribe.cpp runtime. Select the model family and enter its GGUF path in the Transcribe dialog. Word times come from the model. The adapter preserves overlapping and zero-width words, clamps padding at chunk boundaries, and fails on incomplete or untimed speech output. Model download consent is off by default in each inference action; enable it explicitly to let a Python adapter fetch missing weights.
 
 The optional Python adapters also support NeMo Parakeet and the current Transformers Cohere models. They require separate extras and large local model dependencies. [Helper setup](docs/helpers.md), [native ASR and model references](docs/native-asr.md).
 
@@ -109,7 +112,7 @@ The smoke script needs freshly built binaries and FFmpeg/ffprobe. It exercises t
 ./target/debug/cliptit-studio --demo --tree
 ```
 
-Tests cover timing, source offsets and gaps, project rollback, word seeking, analytics, cancellation including descendants, API security/lifecycle, and native UI input. Model tests use a controlled backend. They do not establish recognition accuracy. No production Parakeet/Cohere/YAMNet weights or live YouTube/Twitch recordings were used during this build.
+Tests cover timing, source offsets and gaps, project rollback, word seeking, analytics, cancellation including descendants, API security/lifecycle, and native UI input. Model unit tests use a controlled backend. Separate local integration runs used real Parakeet/Cohere/YAMNet weights on generated English speech. These checks do not establish recognition accuracy on VTuber recordings. Live YouTube/Twitch acquisition still needs verification.
 
 ## Design and next steps
 

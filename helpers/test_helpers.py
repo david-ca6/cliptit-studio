@@ -20,6 +20,21 @@ import cliptit_helper as helper
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_doctor_reports_missing_packages_without_importing_models(self):
+        available = {"yt_dlp", "chat_downloader", "tensorflow", "tensorflow_hub", "numpy"}
+        output = io.StringIO()
+        with patch.object(helper.importlib.util, "find_spec", side_effect=lambda name: object() if name in available else None), \
+                patch.object(helper.importlib.metadata, "version", return_value="test-version"), \
+                patch.object(helper.shutil, "which", side_effect=lambda name: "/tools/" + name), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(helper.main(["doctor", "--native-asr", "local-asr"]), 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["features"]["native_transcription"]["ready"])
+        self.assertTrue(report["features"]["vod_download"]["ready"])
+        self.assertEqual(report["features"]["yamnet"]["missing"], ["pkg_resources"])
+        self.assertFalse(report["features"]["yamnet"]["ready"])
+        self.assertEqual(report["programs"]["native_asr"], "/tools/local-asr")
+
     def test_native_diagnostics_remain_json_and_stdout_stays_empty(self):
         script = """
 import os

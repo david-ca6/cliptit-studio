@@ -27,12 +27,35 @@ Runtime tests cover shared API and timeline seeks, exact word and message clicks
 
 Codex GPT-6.1-sol xhigh and Gemini 4 Neon high performed independent reviews. Kimi K3.1 Pro implemented the visual design and aligned source table. Review findings and their corrections are recorded in [review-resolution.md](review-resolution.md). The focused follow re-check found no P1 or P2 issue in the corrected behavior.
 
+## Additional local model and setup checks
+
+After the initial gate above, the approved Parakeet v3 and Cohere 2 Nano GGUF
+files were downloaded at their pinned revisions. SHA-256 checks matched the
+catalog. The Hugging Face CLI also verified the downloaded Parakeet file
+against the pinned Hub revision. Existing Cohere 2 weights were used locally.
+
+Real Parakeet v3, Cohere 2, and Cohere 2 Nano completed native Metal inference
+on one 13.6-second source with generated English speech. Each returned 28
+native timed words and the expected spoken text, with punctuation differences.
+Real TensorFlow YAMNet generated 28 bands from the same source. A clean Python
+3.12 install exposed the missing `pkg_resources` dependency, which the updated
+YAMNet extra now supplies through its setuptools constraint. [Setup details](setup.md).
+
+The setup check works through the CLI, shared API command, and native Settings
+control. Its tests verify missing-dependency reports without loading models,
+preserved editor state, and inference download consent off by default.
+
 ## Test limits
 
-No production Parakeet, Cohere, or YAMNet weights were downloaded or run. Model tests use controlled backend responses. Native transcribe.cpp and its Metal path compile, but recognition quality, model memory use, and inference speed remain unverified.
+Model unit tests use controlled backend responses. The separate short local
+runs above establish integration with real weights. Recognition quality on
+VTuber speech, long-source model memory use, and inference speed remain
+unverified.
 
 Live YouTube and Twitch downloads were not run. Acquisition adapters have tests with controlled provider responses, and proxy conversion has a real local media fixture. Provider access, replay availability, and current service behavior still need live checks.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 
-ELI5 TL;DR: The editor, local media jobs, and script controls passed their checks. The final layout also passed visual inspection. Real speech models and live video sites still need separate tests.
+ELI5 TL;DR: The editor, local media jobs, and script controls passed their checks.
+The real speech models and audio classifier also ran on a short test source.
+Long recordings and live video sites still need separate tests.

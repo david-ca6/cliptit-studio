@@ -2,6 +2,7 @@
 /.cliptit/
 *.cliptit.local.json
 __pycache__/
+*.egg-info/
 .venv/
 .DS_Store
 /artifacts/

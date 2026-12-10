@@ -82,6 +82,7 @@ thread_local! { static BOOT: RefCell<Option<Boot>> = const { RefCell::new(None) 
 enum Dialog {
     Import,
     Settings,
+    Setup,
 }
 
 struct State {
@@ -103,6 +104,8 @@ struct State {
     dialog: Option<Dialog>,
     input: TextEdit,
     model_path: TextEdit,
+    allow_model_download: bool,
+    setup_report: Option<Value>,
     import_action: &'static str,
     asr_model: &'static str,
     error: Option<String>,
@@ -136,6 +139,8 @@ impl State {
             dialog: None,
             input: TextEdit::new(""),
             model_path: TextEdit::new(""),
+            allow_model_download: false,
+            setup_report: None,
             import_action: "Local media",
             asr_model: "cohere-transcribe-2.0-nano",
             error: boot.startup_error,
@@ -148,6 +153,17 @@ impl State {
         match self.engine.execute_json(command) {
             Ok(_) => {
                 self.refresh();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+    fn check_setup(&mut self) {
+        self.setup_report = None;
+        self.dialog = Some(Dialog::Setup);
+        match self.engine.execute_json(json!({"command":"check_setup"})) {
+            Ok(report) => {
+                self.setup_report = Some(report);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -580,6 +596,28 @@ mod tests {
             time_ms,
         }
     }
+    #[test]
+    fn inference_download_consent_defaults_off_and_resets_on_action_or_model_change() {
+        let mut rt = runtime(1120.0, 760.0);
+        click(&mut rt, "import");
+        click(&mut rt, "action-Transcribe");
+        let dialog = rect(&rt, "dialog");
+        assert!(
+            dialog[1] >= 0.0 && dialog[1] + dialog[3] <= 760.0,
+            "dialog must fit the window: {dialog:?}"
+        );
+        assert!(!rt.state.allow_model_download);
+        click(&mut rt, "allow-model-download");
+        assert!(rt.state.allow_model_download);
+        click(&mut rt, "model-parakeet-tdt-0.6b-v3");
+        assert!(!rt.state.allow_model_download);
+        click(&mut rt, "allow-model-download");
+        assert!(rt.state.allow_model_download);
+        click(&mut rt, "action-Audio classes");
+        assert!(!rt.state.allow_model_download);
+        assert!(rt.find("allow-model-download").is_some());
+    }
+
     #[test]
     fn timeline_scrub_and_api_seek_share_the_playhead() {
         let mut rt = runtime(1480.0, 940.0);

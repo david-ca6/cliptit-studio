@@ -815,7 +815,7 @@ fn absolute_local_path(path: &str) -> Result<String, CoreError> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-fn terminate_helper(child: &mut std::process::Child) {
+pub(crate) fn terminate_helper(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // Let Python stop and reap its decoder/provider children first.

@@ -7,6 +7,7 @@ mod error;
 mod jobs;
 mod model;
 mod persistence;
+mod setup;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
 pub use engine::{
