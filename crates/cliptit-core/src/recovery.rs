@@ -7,8 +7,10 @@
 //! never written here: only `save_project` writes it.
 
 use crate::{
-    CoreError, Engine, ErrorCode, HelperOperation, MAX_PROJECT_BYTES, Project, engine::State,
-    model::random_id, persistence::atomic_json_compact,
+    CoreError, Engine, ErrorCode, HelperOperation, MAX_PROJECT_BYTES, Project,
+    engine::State,
+    model::random_id,
+    persistence::{AtomicWriteError, atomic_json_bounded},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -144,12 +146,19 @@ pub(crate) struct Recovery {
     lock_path: PathBuf,
     _lock: File,
     written_revision: Option<u64>,
+    /// The project generation held by the snapshot on disk, if any.
+    written_generation: Option<u64>,
     written_project_path: Option<String>,
     written_artifact_count: usize,
     /// The user discarded this revision. Do not write it again.
     skip_revision: Option<u64>,
     write_count: u64,
     error: Option<String>,
+    /// A renamed snapshot whose directory sync failed may be on disk. It is
+    /// not confirmed, so it never counts as written, but cleanup removes it.
+    unconfirmed: bool,
+    /// The largest snapshot file to write. Readers refuse larger files.
+    byte_limit: u64,
     /// Artifact records restored from an earlier session's snapshot.
     pub(crate) carried_artifacts: Vec<RecoveredArtifact>,
     notify: Sender<()>,
@@ -176,7 +185,7 @@ impl Recovery {
 impl Drop for Recovery {
     fn drop(&mut self) {
         // Keep the lock file beside a snapshot so a later session can find it.
-        if self.written_revision.is_none() {
+        if self.written_revision.is_none() && !self.unconfirmed {
             let _ = fs::remove_file(&self.lock_path);
         }
     }
@@ -189,6 +198,8 @@ enum Plan {
         path: PathBuf,
         session_id: String,
         revision: u64,
+        generation: u64,
+        limit: u64,
         project: Box<Project>,
         project_path: Option<String>,
         artifacts: Vec<RecoveredArtifact>,
@@ -299,7 +310,9 @@ impl Engine {
             .write(true)
             .create_new(true)
             .open(&lock_path)?;
-        if let Err(error) = lock.try_lock() {
+        // The file is new, so only an observer's brief probe can hold it.
+        // Wait for that probe instead of failing the session.
+        if let Err(error) = lock.lock() {
             let _ = fs::remove_file(&lock_path);
             return Err(CoreError::new(
                 ErrorCode::Io,
@@ -327,11 +340,14 @@ impl Engine {
             lock_path,
             _lock: lock,
             written_revision: None,
+            written_generation: None,
             written_project_path: None,
             written_artifact_count: 0,
             skip_revision: None,
             write_count: 0,
             error: None,
+            unconfirmed: false,
+            byte_limit: MAX_PROJECT_BYTES,
             carried_artifacts: Vec::new(),
             notify,
             write_gate: Arc::new(Mutex::new(())),
@@ -360,11 +376,14 @@ impl Engine {
             let revision = state.project_revision;
             let wanted = state.dirty() && recovery.skip_revision != Some(revision);
             if !wanted {
-                match recovery.written_revision {
-                    Some(_) => Plan::Remove(recovery.snapshot_path.clone()),
-                    None => Plan::Nothing,
+                if recovery.written_revision.is_some() || recovery.unconfirmed {
+                    Plan::Remove(recovery.snapshot_path.clone())
+                } else {
+                    Plan::Nothing
                 }
-            } else if recovery.written_revision == Some(revision)
+            } else if !recovery.unconfirmed
+                && recovery.written_revision == Some(revision)
+                && recovery.written_generation == Some(state.generation)
                 && recovery.written_project_path.as_deref() == state.project_path()
                 && recovery.written_artifact_count == recovery.carried_artifacts.len()
             {
@@ -378,6 +397,8 @@ impl Engine {
                     path: recovery.snapshot_path.clone(),
                     session_id: recovery.session_id.clone(),
                     revision,
+                    generation: state.generation,
+                    limit: recovery.byte_limit,
                     project: Box::new(state.project.clone()),
                     project_path: state.project_path().map(str::to_owned),
                     artifacts,
@@ -390,16 +411,21 @@ impl Engine {
             Plan::Remove(path) => match fs::remove_file(&path) {
                 Ok(()) => Ok(None),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(CoreError::from(error)),
+                Err(error) => Err(AtomicWriteError {
+                    error: error.into(),
+                    replaced: false,
+                }),
             },
             Plan::Write {
                 path,
                 session_id,
                 revision,
+                generation,
+                limit,
                 project,
                 project_path,
                 artifacts,
-            } => atomic_json_compact(
+            } => atomic_json_bounded(
                 &path,
                 &SnapshotRef {
                     format_version: RECOVERY_FORMAT_VERSION,
@@ -415,8 +441,9 @@ impl Engine {
                     artifacts: &artifacts,
                     project: &project,
                 },
+                limit,
             )
-            .map(|()| Some((revision, project_path, artifacts.len()))),
+            .map(|()| Some((revision, generation, project_path, artifacts.len()))),
         };
         let mut state = self.lock();
         state.revision = state.revision.wrapping_add(1);
@@ -426,15 +453,20 @@ impl Engine {
             .expect("Recovery stays enabled once set");
         match outcome {
             Ok(written) => {
-                recovery.written_revision = written.as_ref().map(|(revision, _, _)| *revision);
-                recovery.written_artifact_count =
-                    written.as_ref().map_or(0, |(_, _, count)| *count);
-                recovery.written_project_path = written.and_then(|(_, path, _)| path);
+                recovery.written_revision = written.as_ref().map(|(revision, ..)| *revision);
+                recovery.written_generation =
+                    written.as_ref().map(|(_, generation, ..)| *generation);
+                recovery.written_artifact_count = written.as_ref().map_or(0, |(.., count)| *count);
+                recovery.written_project_path = written.and_then(|(_, _, path, _)| path);
                 recovery.write_count = recovery.write_count.wrapping_add(1);
+                recovery.unconfirmed = false;
                 recovery.error = None;
                 Ok(recovery.status())
             }
-            Err(error) => {
+            Err(AtomicWriteError { error, replaced }) => {
+                // The written_* fields still describe the last confirmed
+                // snapshot. A replaced but unsynced file is only cleaned up.
+                recovery.unconfirmed |= replaced;
                 let message = format!("Recovery snapshot was not updated: {error}");
                 recovery.error = Some(message.clone());
                 Err(CoreError::new(error.code, message))
@@ -450,6 +482,7 @@ impl Engine {
             let state = self.lock();
             if let Some(recovery) = &state.recovery
                 && recovery.written_revision.is_none()
+                && !recovery.unconfirmed
             {
                 let _ = fs::remove_file(&recovery.lock_path);
             }
@@ -501,17 +534,10 @@ impl Engine {
         for item in fs::read_dir(&dir)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            // Remove lock files that a session left without a snapshot.
-            if let Some(session_id) = name.strip_suffix(LOCK_SUFFIX) {
-                if session_id != own
-                    && valid_session_id(session_id).is_ok()
-                    && !dir.join(format!("{session_id}{SNAPSHOT_SUFFIX}")).exists()
-                    && !owner_active(&item.path())
-                {
-                    let _ = fs::remove_file(item.path());
-                }
-                continue;
-            }
+            // Lock files without a snapshot are left alone. A starting session
+            // creates its lock file before it can lock it, so an unlocked lock
+            // file can belong to a live owner. Removing it would detach that
+            // owner's lock from the path that other sessions check.
             let Some(session_id) = name.strip_suffix(SNAPSHOT_SUFFIX) else {
                 continue;
             };
@@ -593,7 +619,7 @@ impl Engine {
         let file: SnapshotFile = read_limited(&path)?;
         check_version(file.format_version, &file.kind)?;
         file.project.validate()?;
-        {
+        let recovered = {
             let mut state = self.lock();
             state.unsaved_work_guard(discard_unsaved)?;
             state.replace_project(file.project, file.project_path);
@@ -602,17 +628,16 @@ impl Engine {
                 recovery.carried_artifacts = file.artifacts;
                 recovery.notify();
             }
-        }
+            (state.generation, state.project_revision)
+        };
+        #[cfg(test)]
+        tests::hook(tests::Stage::Imported);
+        let flushed = self.flush_recovery();
+        #[cfg(test)]
+        tests::hook(tests::Stage::Checkpointed);
         // Remove the old snapshot only after this session holds its own copy.
-        let (orphan_removed, error) = match self.flush_recovery() {
-            Ok(status) if status.written_revision.is_some() => {
-                let _ = fs::remove_file(&lock_path);
-                match fs::remove_file(&path) {
-                    Ok(()) => (true, None),
-                    Err(error) => (false, Some(error.to_string())),
-                }
-            }
-            Ok(_) => (false, None),
+        let (orphan_removed, error) = match flushed {
+            Ok(_) => self.retire_orphan(&path, &lock_path, recovered),
             Err(error) => (false, Some(error.message)),
         };
         Ok(json!({
@@ -621,6 +646,58 @@ impl Engine {
             "error": error,
             "status": self.status(),
         }))
+    }
+
+    /// Remove a recovered snapshot when this session's confirmed snapshot
+    /// holds the same recovered project. `recovered` is the generation and
+    /// revision that the import created. Later edits to that project keep the
+    /// generation and raise the revision, so they still hold the recovered
+    /// work. A replacement changes the generation, so the orphan stays.
+    fn retire_orphan(
+        &self,
+        path: &Path,
+        lock_path: &Path,
+        (generation, revision): (u64, u64),
+    ) -> (bool, Option<String>) {
+        let Some(gate) = self
+            .lock()
+            .recovery
+            .as_ref()
+            .map(|recovery| recovery.write_gate.clone())
+        else {
+            return (false, None);
+        };
+        // Same order as flush_recovery: the gate, then the state lock. Both
+        // stay held for the two unlinks, so no snapshot write or project
+        // replacement can run between this check and the removal.
+        let _serial = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self.lock();
+        let confirmed = state.generation == generation
+            && state.recovery.as_ref().is_some_and(|recovery| {
+                !recovery.unconfirmed
+                    && recovery.written_generation == Some(generation)
+                    && recovery
+                        .written_revision
+                        .is_some_and(|written| written >= revision)
+            });
+        if !confirmed {
+            return (
+                false,
+                Some(
+                    "The project changed before this session confirmed its recovery snapshot. The original snapshot was kept."
+                        .into(),
+                ),
+            );
+        }
+        let result = match fs::remove_file(path) {
+            Ok(()) => (true, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        if result.0 {
+            let _ = fs::remove_file(lock_path);
+        }
+        drop(state);
+        result
     }
 
     /// Delete a snapshot that no running session owns.
@@ -638,5 +715,312 @@ impl Engine {
         })?;
         let _ = fs::remove_file(lock_path);
         Ok(json!({"session_id":session_id,"discarded":true}))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::persistence::fail_directory_sync;
+    use std::{
+        cell::RefCell,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Stage {
+        /// recover_project replaced the project and released the state lock.
+        Imported,
+        /// recover_project finished its checkpoint and has not verified it.
+        Checkpointed,
+    }
+
+    type Hook = Box<dyn FnMut(Stage)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run the test hook for `stage` on this thread, if one is set.
+    pub(crate) fn hook(stage: Stage) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(stage);
+            }
+        });
+    }
+
+    fn on_stage(wanted: Stage, mut action: impl FnMut() + 'static) {
+        HOOK.set(Some(Box::new(move |stage| {
+            if stage == wanted {
+                action();
+            }
+        })));
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cliptit-recovery-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn recovery(&self) -> PathBuf {
+            self.0.join("recovery")
+        }
+        fn temporary_files(&self) -> Vec<String> {
+            fs::read_dir(self.recovery())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with('.'))
+                .collect()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            HOOK.set(None);
+            fail_directory_sync(false);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn project(id: &str) -> Project {
+        Project {
+            id: id.into(),
+            title: format!("Project {id}"),
+            duration_ms: 10_000,
+            ..Project::default()
+        }
+    }
+
+    /// An engine with recovery on and no background writer, so each test
+    /// decides exactly when a checkpoint runs.
+    fn engine(scratch: &Scratch) -> Engine {
+        let engine = Engine::new(project("source-a"));
+        engine.enable_recovery(scratch.recovery()).unwrap();
+        // Dropping the writer's only sender stops the writer thread.
+        engine.lock().recovery.as_mut().unwrap().notify = mpsc::channel().0;
+        engine
+    }
+
+    fn add_marker(engine: &Engine, start_ms: u64, label: &str) {
+        engine
+            .execute_json(json!({"command":"add_marker","start_ms":start_ms,"end_ms":start_ms + 500,"label":label}))
+            .unwrap();
+    }
+
+    fn replace(engine: &Engine, id: &str) {
+        engine
+            .execute_json(
+                json!({"command":"import_project","project":project(id),"discard_unsaved":true}),
+            )
+            .unwrap();
+    }
+
+    fn own_snapshot(engine: &Engine) -> PathBuf {
+        PathBuf::from(engine.recovery_status().path.unwrap())
+    }
+
+    /// Leave a confirmed snapshot from a session that then ends without cleanup.
+    fn orphan(scratch: &Scratch) -> (String, PathBuf) {
+        let crashed = engine(scratch);
+        add_marker(&crashed, 1_000, "Recovered");
+        crashed.flush_recovery().unwrap();
+        let session_id = crashed.recovery_status().session_id.unwrap();
+        let path = own_snapshot(&crashed);
+        drop(crashed);
+        (session_id, path)
+    }
+
+    fn recover(engine: &Engine, session_id: &str) -> Value {
+        engine
+            .execute_json(json!({"command":"recover_project","session_id":session_id}))
+            .unwrap()
+    }
+
+    #[test]
+    fn snapshot_size_limit_covers_the_complete_envelope() {
+        let scratch = Scratch::new();
+        let engine = engine(&scratch);
+        add_marker(&engine, 1_000, "First");
+        engine.flush_recovery().unwrap();
+        let path = own_snapshot(&engine);
+        let size = fs::metadata(&path).unwrap().len();
+        let first = engine.recovery_status().written_revision;
+
+        // The same state at exactly the limit is written.
+        {
+            let mut state = engine.lock();
+            let recovery = state.recovery.as_mut().unwrap();
+            recovery.written_revision = None;
+            recovery.byte_limit = size;
+        }
+        assert_eq!(engine.flush_recovery().unwrap().written_revision, first);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        let before = fs::read(&path).unwrap();
+
+        // The project alone fits, with its newline. The snapshot metadata
+        // (header fields, duplicated title, artifacts) makes it too large.
+        add_marker(&engine, 3_000, "Second");
+        let project_bytes = serde_json::to_vec(&engine.snapshot().project)
+            .unwrap()
+            .len() as u64;
+        engine.lock().recovery.as_mut().unwrap().byte_limit = project_bytes + 1;
+        let error = engine.flush_recovery().unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestTooLarge);
+        assert!(
+            error
+                .message
+                .starts_with("Recovery snapshot was not updated")
+        );
+        let status = engine.recovery_status();
+        assert_eq!(status.written_revision, first);
+        assert!(status.error.is_some());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(scratch.temporary_files().is_empty());
+        // The kept snapshot is still readable.
+        read_limited::<SnapshotFile>(&path).unwrap();
+
+        // A larger limit writes the new revision and clears the error.
+        engine.lock().recovery.as_mut().unwrap().byte_limit = MAX_PROJECT_BYTES;
+        let status = engine.flush_recovery().unwrap();
+        assert_eq!(
+            status.written_revision,
+            Some(engine.status().project_revision)
+        );
+        assert!(status.error.is_none());
+    }
+
+    #[test]
+    fn directory_sync_failure_never_confirms_a_snapshot() {
+        let scratch = Scratch::new();
+        let engine = engine(&scratch);
+        let path = own_snapshot(&engine);
+        add_marker(&engine, 1_000, "First");
+        fail_directory_sync(true);
+        let error = engine.flush_recovery().unwrap_err();
+        fail_directory_sync(false);
+        assert!(error.message.contains("was replaced"));
+        let status = engine.recovery_status();
+        assert_eq!(status.written_revision, None);
+        assert!(status.error.is_some());
+        assert!(path.exists());
+
+        // A retry confirms the same revision.
+        let status = engine.flush_recovery().unwrap();
+        let first = status.written_revision;
+        assert_eq!(first, Some(engine.status().project_revision));
+        assert!(status.error.is_none());
+
+        add_marker(&engine, 3_000, "Second");
+        fail_directory_sync(true);
+        engine.flush_recovery().unwrap_err();
+        fail_directory_sync(false);
+        assert_eq!(engine.recovery_status().written_revision, first);
+
+        // A save makes the project clean. The unconfirmed file is removed.
+        let saved = scratch.0.join("saved.cliptit.json");
+        engine
+            .execute_json(json!({"command":"save_project","path":saved}))
+            .unwrap();
+        let status = engine.flush_recovery().unwrap();
+        assert_eq!(status.written_revision, None);
+        assert!(!path.exists());
+        assert!(!engine.lock().recovery.as_ref().unwrap().unconfirmed);
+    }
+
+    #[test]
+    fn directory_sync_failure_during_recovery_keeps_the_orphan() {
+        let scratch = Scratch::new();
+        let (session_id, orphan_path) = orphan(&scratch);
+        let observer = engine(&scratch);
+        fail_directory_sync(true);
+        let result = recover(&observer, &session_id);
+        fail_directory_sync(false);
+        assert_eq!(result["orphan_removed"], false);
+        assert!(result["error"].as_str().unwrap().contains("was replaced"));
+        assert!(orphan_path.exists());
+        assert_eq!(observer.snapshot().project.markers[0].label, "Recovered");
+    }
+
+    #[test]
+    fn replacement_before_the_checkpoint_keeps_the_orphan() {
+        let scratch = Scratch::new();
+        let (session_id, orphan_path) = orphan(&scratch);
+        let observer = engine(&scratch);
+        let other = observer.clone();
+        on_stage(Stage::Imported, move || replace(&other, "source-b"));
+        let result = recover(&observer, &session_id);
+        assert_eq!(result["orphan_removed"], false);
+        assert!(result["error"].as_str().unwrap().contains("was kept"));
+        // This session checkpointed B. A is still recoverable.
+        let own: SnapshotFile = read_limited(&own_snapshot(&observer)).unwrap();
+        assert_eq!(own.project.id, "source-b");
+        let orphan: SnapshotFile = read_limited(&orphan_path).unwrap();
+        assert_eq!(orphan.project.markers[0].label, "Recovered");
+    }
+
+    #[test]
+    fn replacement_after_the_checkpoint_keeps_the_orphan() {
+        let scratch = Scratch::new();
+        let (session_id, orphan_path) = orphan(&scratch);
+        let observer = engine(&scratch);
+        let other = observer.clone();
+        on_stage(Stage::Checkpointed, move || {
+            replace(&other, "source-b");
+            other.flush_recovery().unwrap();
+        });
+        let result = recover(&observer, &session_id);
+        assert_eq!(result["orphan_removed"], false);
+        assert_eq!(observer.snapshot().project.id, "source-b");
+        let own: SnapshotFile = read_limited(&own_snapshot(&observer)).unwrap();
+        assert_eq!(own.project.id, "source-b");
+        assert!(orphan_path.exists());
+    }
+
+    #[test]
+    fn reused_source_id_replacement_keeps_the_orphan() {
+        let scratch = Scratch::new();
+        let (session_id, orphan_path) = orphan(&scratch);
+        let observer = engine(&scratch);
+        let other = observer.clone();
+        // Same source ID as the recovered project, but a new generation.
+        on_stage(Stage::Imported, move || replace(&other, "source-a"));
+        let result = recover(&observer, &session_id);
+        assert_eq!(result["orphan_removed"], false);
+        assert!(observer.snapshot().project.markers.is_empty());
+        assert!(orphan_path.exists());
+    }
+
+    #[test]
+    fn edits_during_recovery_are_checkpointed_and_retire_the_orphan() {
+        let scratch = Scratch::new();
+        let (session_id, orphan_path) = orphan(&scratch);
+        let observer = engine(&scratch);
+        let other = observer.clone();
+        on_stage(Stage::Imported, move || add_marker(&other, 3_000, "Edit"));
+        let result = recover(&observer, &session_id);
+        assert_eq!(result["orphan_removed"], true);
+        assert!(result["error"].is_null());
+        assert!(!orphan_path.exists());
+        assert!(
+            !orphan_path
+                .with_file_name(format!("{session_id}{LOCK_SUFFIX}"))
+                .exists()
+        );
+        let own: SnapshotFile = read_limited(&own_snapshot(&observer)).unwrap();
+        let labels: Vec<_> = own
+            .project
+            .markers
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Recovered", "Edit"]);
     }
 }

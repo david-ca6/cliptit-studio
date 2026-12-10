@@ -496,7 +496,7 @@ fn settings(s: &State) -> El {
             .child(button("chat-later","+0.5s",false,|s|s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_add(500)})))))
         .child(label("A positive offset moves chat later on the source timeline. Search and both chat graphs use the same offset.",12.0,MUTED))
         .child(divider()).child(mono(format!("Settings: {}",s.settings_path.display()),9.0,MUTED))
-        .child(button("check-setup","Check local setup",false,State::check_setup))
+        .child(button("check-setup",if s.setup_check.is_some() {"Checking local setup..."} else {"Check local setup"},s.setup_check.is_some(),State::check_setup))
 }
 
 fn setup(s: &State) -> El {
@@ -505,15 +505,27 @@ fn setup(s: &State) -> El {
         12.0,
         MUTED,
     ));
-    if let Some(report) = &s.setup_report {
-        content = content.child(mono(
-            format!(
-                "Python {}",
-                report["python"]["version"].as_str().unwrap_or("unknown")
-            ),
-            12.0,
-            CYAN,
-        ));
+    if s.setup_check.is_some() {
+        content = content.child(
+            label(
+                "Checking local setup. You can close this dialog and keep editing.",
+                12.0,
+                CYAN,
+            )
+            .key("setup-status"),
+        );
+    } else if let Some(report) = &s.setup_report {
+        content = content.child(
+            mono(
+                format!(
+                    "Python {}",
+                    report["python"]["version"].as_str().unwrap_or("unknown")
+                ),
+                12.0,
+                CYAN,
+            )
+            .key("setup-status"),
+        );
         for (key, title) in [
             ("local_media", "Local video import"),
             ("waveform", "Audio waveform"),
@@ -551,11 +563,14 @@ fn setup(s: &State) -> El {
         }
         content=content.child(label("Use Python 3.12 and install the required helper extras. Set CLIPTIT_PYTHON before launching the app. Model weights and actual inference need separate checks. See README setup instructions.",12.0,MUTED));
     } else {
-        content = content.child(label(
-            "No setup report is available. Check the error and the selected Python environment.",
-            12.0,
-            MUTED,
-        ));
+        content = content.child(
+            label(
+                "No setup report is available. Check the error and the selected Python environment.",
+                12.0,
+                MUTED,
+            )
+            .key("setup-status"),
+        );
     }
     content.child(button("setup-back", "Back to settings", false, |s| {
         s.dialog = Some(Dialog::Settings)

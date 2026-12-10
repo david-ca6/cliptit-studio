@@ -135,22 +135,76 @@ fn normal_save_clears_dirty_state_and_removes_the_snapshot() {
 }
 
 #[test]
-fn clean_exit_and_listing_remove_stale_lock_files() {
+fn clean_exit_removes_its_lock_and_listing_keeps_lock_only_files() {
     let dir = TestDir::new();
     let files = || fs::read_dir(dir.path("recovery")).unwrap().count();
     let clean = recovering_engine(&dir);
     clean.finish_recovery().unwrap();
     assert_eq!(files(), 0);
     // A session that ended without cleanup leaves an unlocked lock file.
+    // Listing cannot tell it from a starting owner, so the file stays inert.
     let stale = dir
         .path("recovery")
         .join("0123456789abcdef0123456789abcdef.lock");
     fs::write(&stale, b"").unwrap();
     let observer = recovering_engine(&dir);
     assert!(observer.recovery_entries().unwrap().is_empty());
-    assert!(!stale.exists());
-    // Only the observer's own lock remains.
-    assert_eq!(files(), 1);
+    assert!(stale.exists());
+    assert_eq!(files(), 2);
+}
+
+#[test]
+fn listing_never_detaches_a_lock_that_its_owner_has_not_locked_yet() {
+    let dir = TestDir::new();
+    let session = "0123456789abcdef0123456789abcdef";
+    let recovery = dir.path("recovery");
+    let observer = recovering_engine(&dir);
+
+    // A starting owner publishes its lock file before it locks it.
+    let lock_path = recovery.join(format!("{session}.lock"));
+    let owner = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(observer.recovery_entries().unwrap().is_empty());
+    assert!(lock_path.exists());
+    owner.try_lock().unwrap();
+
+    // The owner then writes a snapshot. Copy a real one from another session.
+    let other = TestDir::new();
+    let writer = recovering_engine(&other);
+    writer
+        .execute_json(json!({"command":"add_marker","start_ms":1000,"end_ms":2000,"label":"Owned"}))
+        .unwrap();
+    writer.flush_recovery().unwrap();
+    let snapshot = recovery.join(format!("{session}.recovery.json"));
+    fs::copy(writer.recovery_status().path.unwrap(), &snapshot).unwrap();
+
+    // The path that others check still leads to the owner's locked file.
+    let entries = observer.recovery_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].owner_active);
+    for command in ["recover_project", "discard_recovery"] {
+        let error = observer
+            .execute_json(json!({"command":command,"session_id":session}))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    assert!(snapshot.exists());
+    assert!(!observer.status().dirty);
+
+    // After the owner ends, its snapshot is an orphan that can be recovered.
+    drop(owner);
+    assert!(!observer.recovery_entries().unwrap()[0].owner_active);
+    let result = observer
+        .execute_json(json!({"command":"recover_project","session_id":session}))
+        .unwrap();
+    assert_eq!(result["orphan_removed"], true);
+    assert_eq!(observer.snapshot().project.markers[0].label, "Owned");
+    assert!(!snapshot.exists());
+    assert!(!lock_path.exists());
 }
 
 #[test]

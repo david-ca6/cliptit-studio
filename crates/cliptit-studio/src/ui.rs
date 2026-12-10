@@ -10,7 +10,17 @@ use rune::{
     QuitResponse, TextEdit, TextStyle, Tx, Waker, col, el, row, text,
 };
 use serde_json::{Value, json};
-use std::{cell::RefCell, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
 
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexSans.ttf");
 const BG: &str = "#101215";
@@ -145,6 +155,58 @@ fn with_discard(mut command: Value) -> Value {
     command
 }
 
+/// One setup check running the shared core check off the UI thread.
+/// Dropping it cancels the check and joins the worker, so the helper group
+/// cannot outlive the window.
+struct SetupCheck {
+    cancel: Arc<AtomicBool>,
+    result: mpsc::Receiver<Result<Value, CoreError>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl SetupCheck {
+    fn start(engine: Engine, waker: Option<Waker>) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, result) = mpsc::channel();
+        let flag = cancel.clone();
+        // A failed spawn drops the sender. try_result then reports the failure.
+        let worker = thread::Builder::new()
+            .name("cliptit-setup-check".into())
+            .spawn(move || {
+                let _ = sender.send(engine.check_setup_cancellable(&flag));
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })
+            .ok();
+        Self {
+            cancel,
+            result,
+            worker,
+        }
+    }
+    fn try_result(&self) -> Option<Result<Value, CoreError>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(CoreError::new(
+                ErrorCode::Io,
+                "The setup check stopped before it returned a report",
+            ))),
+        }
+    }
+}
+
+impl Drop for SetupCheck {
+    fn drop(&mut self) {
+        // The core check polls this flag every 10 ms and kills its helper group.
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct State {
     engine: Engine,
     snapshot: Snapshot,
@@ -168,6 +230,7 @@ struct State {
     model_path: TextEdit,
     allow_model_download: bool,
     setup_report: Option<Value>,
+    setup_check: Option<SetupCheck>,
     import_action: &'static str,
     asr_model: &'static str,
     error: Option<String>,
@@ -220,6 +283,7 @@ impl State {
             model_path: TextEdit::new(""),
             allow_model_download: false,
             setup_report: None,
+            setup_check: None,
             import_action: "Local media",
             asr_model: "cohere-transcribe-2.0-nano",
             error,
@@ -286,16 +350,30 @@ impl State {
         self.input = TextEdit::new(self.snapshot.project_path.as_deref().unwrap_or(""));
         self.dialog = Some(Dialog::Import);
     }
+    /// Start the shared core setup check on a worker. A running check is reused.
     fn check_setup(&mut self) {
-        self.setup_report = None;
         self.dialog = Some(Dialog::Setup);
-        match self.engine.execute_json(json!({"command":"check_setup"})) {
+        if self.setup_check.is_some() {
+            return;
+        }
+        self.setup_report = None;
+        self.error = None;
+        self.setup_check = Some(SetupCheck::start(self.engine.clone(), self.waker.clone()));
+    }
+    /// Apply a finished setup check. It never opens or closes a dialog.
+    fn poll_setup_check(&mut self) -> bool {
+        let Some(result) = self.setup_check.as_ref().and_then(SetupCheck::try_result) else {
+            return false;
+        };
+        self.setup_check = None;
+        match result {
             Ok(report) => {
                 self.setup_report = Some(report);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
         }
+        true
     }
     fn refresh(&mut self) {
         let status = self.engine.status();
@@ -386,6 +464,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     s.refresh();
     let mut changed = previous_revision != s.snapshot.revision
         || previous_time != s.snapshot.transport.position_ms;
+    changed |= s.poll_setup_check();
     if s.last_project != s.snapshot.project.id {
         s.last_project = s.snapshot.project.id.clone();
         s.marker_in = None;
@@ -674,6 +753,8 @@ fn on_quit_request(s: &mut State, reason: QuitReason, _: &mut Tx) -> QuitRespons
 
 /// Runs for every quit path, including ones that bypass the request hooks.
 fn on_quit(s: &mut State, _: &mut Tx) {
+    // Cancel and join a running setup check so its helper group stops with the app.
+    s.setup_check = None;
     let result = if s.discard_on_quit {
         s.engine.discard_session_recovery()
     } else {
@@ -1607,5 +1688,188 @@ mod tests {
         rt.frame(0.016);
         assert!(rt.find("unsaved-badge").is_some());
         assert!(rt.state.engine.recovery_entries().unwrap().is_empty());
+    }
+
+    /// An engine whose setup check runs a shell fixture instead of the Python doctor.
+    #[cfg(unix)]
+    fn setup_engine(dir: &TempDir, script: &str) -> Engine {
+        let path = dir.0.join("doctor.sh");
+        std::fs::write(&path, script).unwrap();
+        Engine::demo().with_helper_config(cliptit_core::HelperConfig {
+            python_program: "/bin/sh".into(),
+            script_path: path,
+            native_asr_program: dir.0.join("missing-native-asr"),
+            ..cliptit_core::HelperConfig::default()
+        })
+    }
+    #[cfg(unix)]
+    fn wait_for_setup_check(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while rt.state.setup_check.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "setup check did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(0.016);
+        }
+    }
+    #[cfg(unix)]
+    fn wait_for_file(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "{path:?} missing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    fn process_alive(pid: &str) -> bool {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .is_ok_and(|output| {
+                let stat = String::from_utf8_lossy(&output.stdout);
+                output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+    }
+    #[cfg(unix)]
+    fn assert_processes_stop(dir: &TempDir) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        for name in ["helper.pid", "child.pid"] {
+            let pid = std::fs::read_to_string(dir.0.join(name)).unwrap();
+            let pid = pid.trim();
+            while process_alive(pid) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name} {pid} is still running"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    #[cfg(unix)]
+    fn has_text(rt: &Runtime<State>, needle: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|element| element.text.is_some_and(|text| text.contains(needle)))
+    }
+    #[cfg(unix)]
+    const HANGING_DOCTOR: &str = "d=$(dirname \"$0\")\nsleep 30 &\necho $! > \"$d/child.pid\"\necho $$ > \"$d/helper.pid\"\n: > \"$d/ready\"\nsleep 30\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_setup_check_runs_once_off_the_ui_thread_and_keeps_a_closed_dialog_closed() {
+        let dir = TempDir::new("setup-slow");
+        let engine = setup_engine(
+            &dir,
+            "echo run >> \"$(dirname \"$0\")/runs\"\nsleep 1\nprintf '%s\\n' '{\"format_version\":1,\"python\":{\"version\":\"3.12.9\"},\"features\":{\"local_media\":{\"ready\":true,\"missing\":[]}}}'\n",
+        );
+        let mut rt = runtime_with(engine, 1480.0, 940.0);
+        click(&mut rt, "settings");
+        let started = std::time::Instant::now();
+        click(&mut rt, "check-setup");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the settings button waited for the helper"
+        );
+        assert!(rt.state.dialog == Some(Dialog::Setup));
+        assert!(element_text(&rt, "setup-status").starts_with("Checking local setup"));
+
+        // A second request while the first runs adds no helper work.
+        click(&mut rt, "setup-back");
+        assert!(has_text(&rt, "Checking local setup..."));
+        click(&mut rt, "check-setup");
+        assert!(rt.state.dialog == Some(Dialog::Setup));
+
+        // The editor still renders and takes timeline input while the check runs.
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.dialog.is_none());
+        click(&mut rt, "waveform");
+        let middle = rt.state.snapshot.project.duration_ms / 2;
+        assert!(
+            rt.state
+                .engine
+                .snapshot()
+                .transport
+                .position_ms
+                .abs_diff(middle)
+                < 1_000
+        );
+        let before = rt.state.snapshot.transport.position_ms;
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(rt.state.snapshot.transport.position_ms > before);
+        assert!(
+            rt.state.setup_check.is_some(),
+            "the fixture finished too early"
+        );
+
+        wait_for_setup_check(&mut rt);
+        assert!(
+            rt.state.dialog.is_none(),
+            "a result must not reopen the dialog"
+        );
+        assert!(rt.state.error.is_none());
+        let runs = std::fs::read_to_string(dir.0.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1);
+
+        click(&mut rt, "settings");
+        assert!(has_text(&rt, "Check local setup"));
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        assert_eq!(element_text(&rt, "setup-status"), "Python 3.12.9");
+        assert!(has_text(&rt, "Local video import: Dependencies installed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_setup_check_reports_the_core_error_in_the_open_dialog() {
+        let dir = TempDir::new("setup-error");
+        let engine = setup_engine(&dir, "sleep 0.2\necho 'doctor is broken' >&2\nexit 3\n");
+        let api_error = engine
+            .execute_json(json!({"command":"check_setup"}))
+            .unwrap_err()
+            .to_string();
+        let mut rt = runtime_with(engine, 1480.0, 940.0);
+        click(&mut rt, "settings");
+        click(&mut rt, "check-setup");
+        assert!(element_text(&rt, "setup-status").starts_with("Checking local setup"));
+        wait_for_setup_check(&mut rt);
+        rt.frame(0.016);
+        assert!(rt.state.dialog == Some(Dialog::Setup));
+        assert_eq!(rt.state.error.as_deref(), Some(api_error.as_str()));
+        assert!(api_error.contains("doctor is broken"), "{api_error}");
+        assert!(element_text(&rt, "setup-status").starts_with("No setup report"));
+        assert!(has_text(&rt, "doctor is broken"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_or_dropping_the_window_stops_a_running_setup_helper_group() {
+        let dir = TempDir::new("setup-quit");
+        let mut rt = runtime_with(setup_engine(&dir, HANGING_DOCTOR), 1480.0, 940.0);
+        click(&mut rt, "settings");
+        click(&mut rt, "check-setup");
+        wait_for_file(&dir.0.join("ready"));
+        let started = std::time::Instant::now();
+        rt.update(on_quit);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(rt.state.setup_check.is_none());
+        assert_processes_stop(&dir);
+
+        for name in ["ready", "helper.pid", "child.pid"] {
+            std::fs::remove_file(dir.0.join(name)).unwrap();
+        }
+        let mut rt = runtime_with(setup_engine(&dir, HANGING_DOCTOR), 1480.0, 940.0);
+        click(&mut rt, "settings");
+        click(&mut rt, "check-setup");
+        wait_for_file(&dir.0.join("ready"));
+        let started = std::time::Instant::now();
+        drop(rt);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_processes_stop(&dir);
     }
 }

@@ -7,7 +7,7 @@ Checked on 2026-12-10 on Apple silicon macOS with Rust 1.100.1 and the pinned Ru
 The combined integration tree passed these local checks:
 
 - `cargo fmt --all --check`
-- `cargo test --locked --workspace`: 123 passed, 0 failed, 3 ignored
+- `cargo test --locked --workspace`: 143 passed, 0 failed, 3 ignored
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
 - `python3 -m unittest discover -s helpers -p 'test_*.py'`: 55 passed, 11 skipped
 - The same Python suite in the configured Python 3.12 environment: 60 passed,
@@ -17,7 +17,7 @@ The combined integration tree passed these local checks:
 - `python3 scripts/smoke_api.py`: passed against the native build
 - `cargo test --locked -p cliptit-core --test helper_integration -- --ignored`:
   1 real-helper test passed
-- `cargo test --locked --workspace --no-default-features`: 87 passed,
+- `cargo test --locked --workspace --no-default-features`: 104 passed,
   0 failed, 1 ignored
 - `cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings`
 - `cargo build --locked --workspace --no-default-features`
@@ -102,6 +102,37 @@ control. Its tests verify missing-dependency reports without loading models,
 preserved editor state, bounded diagnostic reads, and inference download consent
 off by default. [Setup details](setup.md).
 
+## Final review fixes
+
+Concurrent project saves now serialize the project capture, file replacement,
+and saved revision update. Media imports recheck replacement consent under the
+commit lock. Media jobs recheck consent at registration and preserve jobs that
+start after registration. Deterministic tests cover these interleavings.
+
+Recovery writes count the complete JSON envelope and newline before rename.
+Oversized output keeps the last readable snapshot. Project saves use the same
+reader size limit. Actual Unix directory sync failures report an unconfirmed
+replacement; they do not confirm a checkpoint or retire an orphan. Unsupported
+directory sync uses the documented platform fallback. Listing does not remove
+lock-only files. Orphan retirement checks the recovered generation and written
+revision while holding the write gate and state lock.
+
+The native setup check runs in a cancellable worker. Duplicate clicks reuse the
+worker; results do not reopen a closed dialog. Quit and window drop stop the
+helper process group. Slow-helper tests also exercise editor input and painting.
+
+Complete local MP4 proxies no longer request a second faststart relocation pass.
+The proxy regression checks the MP4 atom order on FFmpeg 9.0.1 and 9.1. The native
+player also passed seek, playback, EOF, and decoded-signal checks on the revised
+proxy. No physical speaker listening check was performed.
+
+The final local logs are named `bot-all-fixes-check.log`,
+`bot-fixes-headless.log`, `bot-fixes-venv.log`, and `bot-fixes-real-helper.log`
+in the integration validation directory. The structural audit remains advisory:
+it flags test scaffolding duplication, changed-file churn, and added recovery
+and writer control flow. These reports are not a passing structural gate. The
+focused race tests and full native and headless checks cover the changed paths.
+
 ## Provider checks
 
 Separate live tests downloaded a small YouTube recording and a small Twitch
@@ -153,5 +184,5 @@ The four-hour performance data uses synthetic content in Rune's headless runtime
 
 ELI5 TL;DR: The editor and its local tools have automated checks. The real
 models also processed a ten-minute test recording and kept every word time.
-Small live videos and repaired replay chat passed separate checks. The blocked
-GitHub checks must still pass before merge.
+Small live videos and repaired replay chat passed separate checks. The current
+GitHub checks must pass before merge.

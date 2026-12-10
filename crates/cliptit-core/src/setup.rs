@@ -3,7 +3,10 @@ use serde_json::Value;
 use std::{
     io::Read,
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -11,7 +14,19 @@ use std::{
 impl Engine {
     /// Check the selected helper environment without loading inference libraries.
     pub fn check_setup(&self) -> Result<Value, CoreError> {
+        self.check_setup_cancellable(&AtomicBool::new(false))
+    }
+
+    /// Run the same bounded check, but stop early when `cancel` is set or the
+    /// engine shuts down its helpers. A stopped check kills its isolated helper
+    /// group, including descendants that hold the report pipes, and returns an
+    /// error. The result shape does not change.
+    pub fn check_setup_cancellable(&self, cancel: &AtomicBool) -> Result<Value, CoreError> {
+        let stopped = || cancel.load(Ordering::Acquire) || self.lock().jobs_shutdown;
         let config = self.lock().helper_config.clone();
+        if stopped() {
+            return Err(cancelled());
+        }
         let mut command = Command::new(&config.python_program);
         command
             .arg(&config.script_path)
@@ -47,6 +62,12 @@ impl Engine {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
+                Ok(None) if stopped() => {
+                    // The doctor is read-only, so skip the graceful grace period.
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    break Err(cancelled());
+                }
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
                 result => {
                     terminate_helper(&mut child);
@@ -64,9 +85,10 @@ impl Engine {
         unsafe {
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
+        // Return a timeout or cancellation now. The readers stop at EOF.
+        let status = status?;
         let output = output_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         let errors = errors_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        let status = status?;
         let output = output
             .map_err(|_| CoreError::new(ErrorCode::Io, "The setup check output timed out"))?;
         let errors = errors
@@ -91,6 +113,19 @@ impl Engine {
         }
         Ok(report)
     }
+}
+
+fn cancelled() -> CoreError {
+    CoreError::new(ErrorCode::Io, "The setup check was cancelled")
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: this check created the group for this child only.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
 }
 
 fn read_bounded(reader: impl Read) -> Vec<u8> {
