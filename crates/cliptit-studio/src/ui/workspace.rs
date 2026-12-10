@@ -537,7 +537,16 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                     .as_ref()
                     .map(cliptit_core::ChatResult::summary)
             })
-            .or_else(|| job.progress.as_ref().map(progress_summary))
+            .or_else(|| {
+                if matches!(
+                    job.status,
+                    cliptit_core::JobStatus::Queued | cliptit_core::JobStatus::Running
+                ) {
+                    job.progress.as_ref().map(progress_summary)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| detail.clone());
         let mut item = col()
             .w_full()
@@ -626,6 +635,9 @@ mod tests {
             {"id":"loading","source_id":"demo","operation":"transcribe","status":"running","started_at_ms":0,
              "finished_at_ms":null,"diagnostics":"ggml: loading local weights","error":null,"artifact_path":null,
              "progress":{"phase":"load_model","processed_ms":null,"duration_ms":null,"messages":null,"chunks_processed":0}},
+            {"id":"finished","source_id":"demo","operation":"transcribe","status":"succeeded","started_at_ms":0,
+             "finished_at_ms":1,"diagnostics":"Transcript imported","error":null,"artifact_path":null,
+             "progress":{"phase":"finalize","processed_ms":600000,"duration_ms":600000,"messages":null,"chunks_processed":22}},
             {"id":"chat","source_id":"demo","operation":"download_chat","status":"succeeded","started_at_ms":0,
              "finished_at_ms":1,"diagnostics":"","error":null,"artifact_path":null,
              "chat_result":{"availability":"outside_source","message_count":0,"skipped_outside_source":12,"existing_chat_preserved":true}}
@@ -648,7 +660,10 @@ mod tests {
         assert!(text.contains("ggml: loading local weights"));
         assert!(text.contains("Skipped 12 outside the source"));
         assert!(text.contains("Existing chat was kept"));
+        assert!(text.contains("Transcript imported"));
+        assert!(!text.contains("Writing result"));
         assert!(runtime.find("cancel-loading").is_some());
         assert!(runtime.find("cancel-chat").is_none());
+        assert!(runtime.find("cancel-finished").is_none());
     }
 }
