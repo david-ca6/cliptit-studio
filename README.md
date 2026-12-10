@@ -92,6 +92,8 @@ Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `C
 
 ## Check
 
+Pull requests run GitHub checks for the native macOS workspace and the Linux headless application. Both jobs test real local media helpers and the HTTP workflow. The checks use the pinned Rust toolchain and Cargo lockfile. They do not download model weights or contact video providers.
+
 ```sh
 cargo fmt --all --check
 cargo test --workspace
