@@ -117,6 +117,9 @@ pub struct JobRequest {
     pub device: Option<String>,
     #[serde(default)]
     pub transcript_mode: Option<String>,
+    /// Let a media job replace unsaved work. The helper never receives it.
+    #[serde(default, skip_serializing)]
+    pub discard_unsaved: bool,
 }
 
 impl JobRequest {
@@ -136,6 +139,7 @@ impl JobRequest {
             revision: None,
             device: None,
             transcript_mode: None,
+            discard_unsaved: false,
         }
     }
 
@@ -334,8 +338,15 @@ struct MediaData {
 }
 
 impl Engine {
-    pub(crate) fn import_artifact(&self, path: PathBuf) -> Result<Value, CoreError> {
+    pub(crate) fn import_artifact(
+        &self,
+        path: PathBuf,
+        discard_unsaved: bool,
+    ) -> Result<Value, CoreError> {
         let artifact: Artifact = serde_json::from_value(read_json(&path, MAX_PROJECT_BYTES)?)?;
+        if artifact.kind == "media" {
+            self.lock().unsaved_work_guard(discard_unsaved)?;
+        }
         self.apply_artifact(artifact, None, None, None)?;
         Ok(json!({"path":path,"revision":self.snapshot().revision}))
     }
@@ -368,8 +379,21 @@ impl Engine {
                 "The helper result belongs to a source that is no longer active",
             ));
         }
-        let mut project = state.project.clone();
         let media = artifact.kind == "media";
+        // A media result replaces the project. Unsaved edits made after the
+        // job started were not covered by the start-time confirmation.
+        if media
+            && let Some(completion) = &completion
+            && let Some(revision) = state.media_guards.get(completion.id)
+            && *revision != state.project_revision
+            && state.dirty()
+        {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The project changed while the media job ran. Save or discard it, then import again.",
+            ));
+        }
+        let mut project = state.project.clone();
         match artifact.kind.as_str() {
             "media" => {
                 let data: MediaData = serde_json::from_value(artifact.data)?;
@@ -425,14 +449,14 @@ impl Engine {
         // Remove the successful worker before source replacement cancels peers.
         if let Some(completion) = &completion {
             state.controls.remove(completion.id);
+            state.media_guards.remove(completion.id);
         }
         if media {
             state.replace_project(project, None);
         } else {
             state.project = project;
             state.rebuild_index();
-            state.revision = state.revision.wrapping_add(1);
-            state.project_revision = state.project_revision.wrapping_add(1);
+            state.touch_project();
         }
         if let Some(completion) = completion
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == completion.id)
@@ -447,13 +471,20 @@ impl Engine {
     }
 
     pub(crate) fn start_job(&self, mut request: JobRequest) -> Result<Value, CoreError> {
-        let (source_id, generation, duration_ms, config) = {
+        let replaces_project = matches!(
+            request.operation,
+            HelperOperation::ProbeMedia | HelperOperation::DownloadVod
+        );
+        let (source_id, generation, duration_ms, config, project_revision) = {
             let state = self.lock();
             if state.jobs_shutdown {
                 return Err(CoreError::new(
                     ErrorCode::Conflict,
                     "The application is shutting down",
                 ));
+            }
+            if replaces_project {
+                state.unsaved_work_guard(request.discard_unsaved)?;
             }
             if request.input_path.is_none() {
                 request.input_path = state.project.media_path.clone();
@@ -472,6 +503,7 @@ impl Engine {
                 state.generation,
                 state.project.duration_ms,
                 state.helper_config.clone(),
+                state.project_revision,
             )
         };
         if !matches!(
@@ -535,6 +567,9 @@ impl Engine {
                 ));
             }
             state.controls.insert(id.clone(), cancel.clone());
+            if replaces_project {
+                state.media_guards.insert(id.clone(), project_revision);
+            }
             state.jobs.push(Job {
                 id: id.clone(),
                 source_id,
@@ -794,6 +829,7 @@ impl Engine {
     ) {
         let mut state = self.lock();
         state.controls.remove(id);
+        state.media_guards.remove(id);
         if let Some(job) = state.jobs.iter_mut().find(|job| job.id == id) {
             job.status = status;
             job.finished_at_ms = Some(now_ms());

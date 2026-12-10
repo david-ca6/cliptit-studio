@@ -191,7 +191,8 @@ fn invalid_import_rolls_back_project_and_editor_state() {
     assert!(
         engine
             .execute(Command::ImportProject {
-                project: Box::new(bad)
+                project: Box::new(bad),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -222,7 +223,8 @@ fn project_roundtrip_is_lossless_and_malformed_load_is_atomic() {
     assert!(
         engine
             .execute(Command::LoadProject {
-                path: invalid.to_string_lossy().into_owned()
+                path: invalid.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -230,6 +232,7 @@ fn project_roundtrip_is_lossless_and_malformed_load_is_atomic() {
     engine
         .execute(Command::LoadProject {
             path: path.to_string_lossy().into_owned(),
+            discard_unsaved: false,
         })
         .unwrap();
     engine.execute(Command::SaveProject { path: None }).unwrap();
@@ -562,6 +565,7 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     engine
         .execute(Command::ImportArtifact {
             path: path.to_string_lossy().into_owned(),
+            discard_unsaved: false,
         })
         .unwrap();
     assert_eq!(engine.snapshot().project.chat[0].id, "new");
@@ -572,7 +576,8 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     assert_eq!(
         engine
             .execute(Command::ImportArtifact {
-                path: path.to_string_lossy().into_owned()
+                path: path.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .unwrap_err()
             .code,
@@ -585,7 +590,8 @@ fn helper_artifacts_validate_and_fence_results_before_mutation() {
     assert!(
         engine
             .execute(Command::ImportArtifact {
-                path: path.to_string_lossy().into_owned()
+                path: path.to_string_lossy().into_owned(),
+                discard_unsaved: false,
             })
             .is_err()
     );
@@ -676,6 +682,7 @@ pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'chat','
     engine
         .execute(Command::ImportProject {
             project: Box::new(small_project()),
+            discard_unsaved: true,
         })
         .unwrap();
     let job = wait_job(&engine, &id);

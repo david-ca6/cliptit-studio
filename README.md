@@ -68,6 +68,8 @@ cargo build -p cliptit-studio --no-default-features
 ./target/debug/cliptit-studio --headless --scripting-api
 ```
 
+The core tracks unsaved work and refuses to replace it without an explicit policy. The window asks first. Scripts pass `"discard_unsaved": true` to replace unsaved work on purpose. Both modes keep crash recovery snapshots. [Project safety and recovery](docs/recovery.md).
+
 For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` command. Use `--settings PATH` for an isolated settings file. [Full API contract](docs/api.md).
 
 ## Media adapters

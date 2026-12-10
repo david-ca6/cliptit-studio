@@ -19,7 +19,7 @@ With --scripting-api, stdout receives one JSON record with URL, port, and token.
 Logs go to stderr. API access requires Authorization: Bearer <token>.
 Build without the window stack: cargo build -p cliptit-studio --no-default-features
 
-Rune UI tools (GUI builds): --snap PATH, --tree, --script PATH, --size WIDTHxHEIGHT
+Rune UI tools (GUI builds): --snap PATH, --tree PATH, --script PATH, --size WIDTHxHEIGHT
 ";
 
 #[derive(Default, Debug)]
@@ -71,22 +71,16 @@ impl Options {
                 "--command" => result.command = Some(value()?),
                 // Rune parses these flags itself. Keep them out of the editor command path.
                 "--snap" | "--script" | "--scene" | "--size" | "--at" | "--scale" | "--out"
-                | "--crop" => {
+                | "--crop" | "--tree" => {
                     let _ = value()?;
                 }
-                "--tree" | "--cpu" | "--realtime" | "--keys" | "--pointer" => {}
+                "--cpu" | "--realtime" | "--keys" | "--pointer" => {}
                 _ => bail!("unknown option {name}; use --help"),
             }
             if inline.is_some()
                 && matches!(
                     name,
-                    "--demo"
-                        | "--headless"
-                        | "--scripting-api"
-                        | "--wait"
-                        | "--tree"
-                        | "--help"
-                        | "-h"
+                    "--demo" | "--headless" | "--scripting-api" | "--wait" | "--help" | "-h"
                 )
             {
                 bail!("{name} does not take a value");

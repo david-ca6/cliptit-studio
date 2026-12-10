@@ -834,8 +834,9 @@ mod tests {
             confidence: 0.0,
             class_id: None,
         }];
-        rt.state
-            .dispatch(json!({"command": "import_project", "project": project_a}));
+        rt.state.dispatch(
+            json!({"command": "import_project", "project": project_a, "discard_unsaved": true}),
+        );
         assert!(
             rt.state.error.is_none(),
             "unexpected error: {:?}",

@@ -2,7 +2,7 @@ use crate::{CoreError, ErrorCode, MAX_PROJECT_BYTES, Project};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -91,6 +91,15 @@ pub(crate) fn read_json(path: &Path, limit: u64) -> Result<serde_json::Value, Co
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), CoreError> {
+    atomic_json_with(path, value, true)
+}
+
+/// Write a large machine-only file without pretty-printing it.
+pub(crate) fn atomic_json_compact(path: &Path, value: &impl Serialize) -> Result<(), CoreError> {
+    atomic_json_with(path, value, false)
+}
+
+fn atomic_json_with(path: &Path, value: &impl Serialize, pretty: bool) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -102,14 +111,27 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), Cor
         .to_string_lossy();
     let temporary = parent.join(format!(".{file_name}.{}.tmp", crate::model::random_id()?));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        serde_json::to_writer_pretty(&mut file, value)?;
-        file.write_all(b"\n")?;
+        let mut writer = BufWriter::new(file);
+        if pretty {
+            serde_json::to_writer_pretty(&mut writer, value)?;
+        } else {
+            serde_json::to_writer(&mut writer, value)?;
+        }
+        writer.write_all(b"\n")?;
+        let file = writer
+            .into_inner()
+            .map_err(|error| CoreError::from(error.into_error()))?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        // Persist the rename itself. Some platforms cannot open a directory.
+        #[cfg(unix)]
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
         Ok(())
     })();
     if result.is_err() {

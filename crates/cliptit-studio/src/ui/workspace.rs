@@ -166,6 +166,11 @@ pub(super) fn topbar(s: &State, width: f32) -> El {
         } else {
             el()
         })
+        .child(if s.snapshot.dirty {
+            badge("UNSAVED", AMBER).key("unsaved-badge")
+        } else {
+            el()
+        })
         .child(button(
             "import",
             if width > 1250.0 {

@@ -62,6 +62,9 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
 | Settings | `set_chat_delay`, `set_follow`, `update_settings`, `load_settings`, `save_settings` |
+| Recovery | `list_recovery`, `recover_project`, `discard_recovery`, `checkpoint_recovery` |
+
+Status and snapshots report `dirty` and `recovery`. Commands that replace the project refuse unsaved changes or running jobs with a `conflict` error whose `details.reason` is `unsaved_work`. Save first, or repeat the command with `"discard_unsaved": true` (inside `request` for `start_job`). See [project safety and crash recovery](recovery.md).
 
 Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
 
@@ -91,7 +94,7 @@ Each bucket contains `start_ms`, `end_ms`, `message_count`, and `unique_authors`
 {"command":"start_job","request":{"operation":"probe_media","input_path":"/absolute/source.mp4"}}
 ```
 
-Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs. It also changes the source generation, so a late result cannot apply to the replacement.
+Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs, so it requires `discard_unsaved` while jobs run. It also changes the source generation, so a late result cannot apply to the replacement.
 
 ```json
 {"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}

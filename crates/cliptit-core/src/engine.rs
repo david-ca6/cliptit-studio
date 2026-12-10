@@ -1,7 +1,8 @@
 use crate::{
-    ChatBucket, CoreError, ErrorCode, HelperConfig, Job, JobRequest, Marker, Project, Settings,
-    TimeRange, adjusted_chat_time, chat_buckets,
+    ChatBucket, CoreError, ErrorCode, HelperConfig, Job, JobRequest, Marker, Project,
+    RecoveryStatus, Settings, TimeRange, adjusted_chat_time, chat_buckets,
     model::{random_id, validate_range},
+    recovery::Recovery,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,10 +36,17 @@ pub enum Command {
     NewProject {
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
-    LoadDemo,
+    LoadDemo {
+        #[serde(default)]
+        discard_unsaved: bool,
+    },
     LoadProject {
         path: String,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     SaveProject {
         #[serde(default)]
@@ -46,13 +54,19 @@ pub enum Command {
     },
     ImportProject {
         project: Box<Project>,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     ImportMedia {
         path: String,
         duration_ms: u64,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     ImportArtifact {
         path: String,
+        #[serde(default)]
+        discard_unsaved: bool,
     },
     Seek {
         position_ms: u64,
@@ -132,6 +146,16 @@ pub enum Command {
     CancelJob {
         id: String,
     },
+    ListRecovery,
+    RecoverProject {
+        session_id: String,
+        #[serde(default)]
+        discard_unsaved: bool,
+    },
+    DiscardRecovery {
+        session_id: String,
+    },
+    CheckpointRecovery,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -173,6 +197,11 @@ pub struct Snapshot {
     pub revision: u64,
     pub project_revision: u64,
     pub project_path: Option<String>,
+    /// True when the project has changes that `save_project` has not written.
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub recovery: RecoveryStatus,
 }
 
 /// Lightweight polling data. The project arrays are cloned only by `snapshot`.
@@ -186,6 +215,11 @@ pub struct EngineStatus {
     pub revision: u64,
     pub project_revision: u64,
     pub project_path: Option<String>,
+    /// True when the project has changes that `save_project` has not written.
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub recovery: RecoveryStatus,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -226,6 +260,12 @@ pub(crate) struct State {
     pub generation: u64,
     pub revision: u64,
     pub project_revision: u64,
+    /// The project revision that matches the saved or loaded file. `None`
+    /// means no file holds the current project, such as after recovery.
+    pub saved_revision: Option<u64>,
+    pub(crate) recovery: Option<Recovery>,
+    /// Project revision at the start of each media job that replaces the project.
+    pub media_guards: HashMap<String, u64>,
     project_path: Option<String>,
     last_clock: Instant,
     precise_position_ms: f64,
@@ -277,6 +317,12 @@ impl State {
             revision: self.revision,
             project_revision: self.project_revision,
             project_path: self.project_path.clone(),
+            dirty: self.dirty(),
+            recovery: self
+                .recovery
+                .as_ref()
+                .map(Recovery::status)
+                .unwrap_or_default(),
         }
     }
 
@@ -291,7 +337,69 @@ impl State {
             revision: self.revision,
             project_revision: self.project_revision,
             project_path: self.project_path.clone(),
+            dirty: self.dirty(),
+            recovery: self
+                .recovery
+                .as_ref()
+                .map(Recovery::status)
+                .unwrap_or_default(),
         }
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.saved_revision != Some(self.project_revision)
+    }
+
+    pub(crate) fn project_path(&self) -> Option<&str> {
+        self.project_path.as_deref()
+    }
+
+    /// Record a meaningful project change and schedule a recovery snapshot.
+    pub(crate) fn touch_project(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.project_revision = self.project_revision.wrapping_add(1);
+        if let Some(recovery) = &self.recovery {
+            recovery.notify();
+        }
+    }
+
+    fn mark_saved(&mut self, revision: u64) {
+        self.saved_revision = Some(revision);
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(recovery) = &self.recovery {
+            recovery.notify();
+        }
+    }
+
+    /// Refuse to replace unsaved changes or running jobs unless the caller
+    /// passed an explicit `discard_unsaved` policy. Hosts ask the user first.
+    pub(crate) fn unsaved_work_guard(&self, discard_unsaved: bool) -> Result<(), CoreError> {
+        let dirty = self.dirty();
+        let active_jobs = self.controls.len();
+        if discard_unsaved || (!dirty && active_jobs == 0) {
+            return Ok(());
+        }
+        let mut error = CoreError::new(
+            ErrorCode::Conflict,
+            match (dirty, active_jobs) {
+                (true, 0) => {
+                    "The project has unsaved changes. Save it, or retry with discard_unsaved: true."
+                        .to_string()
+                }
+                (false, count) => format!(
+                    "{count} running job(s) would be cancelled. Retry with discard_unsaved: true."
+                ),
+                (true, count) => format!(
+                    "The project has unsaved changes and {count} running job(s). Save it, or retry with discard_unsaved: true."
+                ),
+            },
+        );
+        error.details = Some(json!({
+            "reason": "unsaved_work",
+            "unsaved_changes": dirty,
+            "active_jobs": active_jobs,
+        }));
+        Err(error)
     }
 
     pub(crate) fn replace_project(&mut self, project: Project, path: Option<String>) {
@@ -313,8 +421,10 @@ impl State {
         self.project_path = path;
         self.generation = self.generation.wrapping_add(1);
         self.rebuild_index();
-        self.revision = self.revision.wrapping_add(1);
-        self.project_revision = self.project_revision.wrapping_add(1);
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.carried_artifacts.clear();
+        }
+        self.touch_project();
     }
 
     fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
@@ -361,6 +471,9 @@ impl Engine {
             generation: 0,
             revision: 0,
             project_revision: 0,
+            saved_revision: Some(0),
+            recovery: None,
+            media_guards: HashMap::new(),
             project_path: None,
             last_clock: Instant::now(),
             precise_position_ms: 0.0,
@@ -413,35 +526,58 @@ impl Engine {
             Command::GetState => Ok(serde_json::to_value(self.snapshot())?),
             Command::GetStatus => Ok(serde_json::to_value(self.status())?),
             Command::GetCommands => Ok(Self::command_discovery()),
-            Command::LoadProject { path } => {
+            Command::LoadProject {
+                path,
+                discard_unsaved,
+            } => {
+                self.lock().unsaved_work_guard(discard_unsaved)?;
                 let project = Project::load(&path)?;
                 let mut state = self.lock();
+                state.unsaved_work_guard(discard_unsaved)?;
                 state.replace_project(project, Some(path));
+                let revision = state.project_revision;
+                state.mark_saved(revision);
                 Ok(serde_json::to_value(state.snapshot())?)
             }
-            Command::ImportProject { project } => {
+            Command::ImportProject {
+                project,
+                discard_unsaved,
+            } => {
                 project.validate()?;
                 let mut state = self.lock();
+                state.unsaved_work_guard(discard_unsaved)?;
                 state.replace_project(*project, None);
                 Ok(serde_json::to_value(state.snapshot())?)
             }
             Command::SaveProject { path } => {
-                let (project, generation, path) = {
+                let (project, generation, revision, path) = {
                     let state = self.lock();
                     let path = path.or_else(|| state.project_path.clone()).ok_or_else(|| {
                         CoreError::validation("SaveProject requires a path for a new project")
                     })?;
-                    (state.project.clone(), state.generation, path)
+                    (
+                        state.project.clone(),
+                        state.generation,
+                        state.project_revision,
+                        path,
+                    )
                 };
                 project.save(&path)?;
                 let mut state = self.lock();
-                if state.generation == generation && state.project_path.as_ref() != Some(&path) {
-                    state.project_path = Some(path.clone());
-                    state.revision = state.revision.wrapping_add(1);
+                if state.generation == generation {
+                    if state.project_path.as_ref() != Some(&path) {
+                        state.project_path = Some(path.clone());
+                    }
+                    // Edits made while the file was written keep the project dirty.
+                    state.mark_saved(revision);
                 }
-                Ok(json!({"path":path}))
+                Ok(json!({"path":path,"dirty":state.dirty()}))
             }
-            Command::ImportMedia { path, duration_ms } => {
+            Command::ImportMedia {
+                path,
+                duration_ms,
+                discard_unsaved,
+            } => {
                 if duration_ms == 0 {
                     return Err(CoreError::validation(
                         "A media source requires a positive duration_ms",
@@ -463,9 +599,13 @@ impl Engine {
                 };
                 self.execute(Command::ImportProject {
                     project: Box::new(project),
+                    discard_unsaved,
                 })
             }
-            Command::ImportArtifact { path } => self.import_artifact(PathBuf::from(path)),
+            Command::ImportArtifact {
+                path,
+                discard_unsaved,
+            } => self.import_artifact(PathBuf::from(path), discard_unsaved),
             Command::SaveSettings { path } => {
                 let settings = self.lock().settings.clone();
                 settings.save(&path)?;
@@ -477,6 +617,16 @@ impl Engine {
             }
             Command::StartJob { request } => self.start_job(request),
             Command::CancelJob { id } => self.cancel_job(&id),
+            Command::ListRecovery => Ok(json!({
+                "status": self.recovery_status(),
+                "entries": self.recovery_entries()?,
+            })),
+            Command::RecoverProject {
+                session_id,
+                discard_unsaved,
+            } => self.recover_project(&session_id, discard_unsaved),
+            Command::DiscardRecovery { session_id } => self.discard_recovery(&session_id),
+            Command::CheckpointRecovery => Ok(serde_json::to_value(self.flush_recovery()?)?),
             command => self.execute_locked(command),
         }
     }
@@ -485,17 +635,26 @@ impl Engine {
         let mut state = self.lock();
         state.refresh_transport();
         match command {
-            Command::NewProject { title } => {
+            Command::NewProject {
+                title,
+                discard_unsaved,
+            } => {
                 let mut project = Project::default();
                 if let Some(title) = title {
                     project.title = title;
                 }
                 project.validate()?;
+                state.unsaved_work_guard(discard_unsaved)?;
                 state.replace_project(project, None);
+                let revision = state.project_revision;
+                state.mark_saved(revision);
                 return Ok(serde_json::to_value(state.snapshot())?);
             }
-            Command::LoadDemo => {
+            Command::LoadDemo { discard_unsaved } => {
+                state.unsaved_work_guard(discard_unsaved)?;
                 state.replace_project(crate::demo::project(), None);
+                let revision = state.project_revision;
+                state.mark_saved(revision);
                 return Ok(serde_json::to_value(state.snapshot())?);
             }
             Command::Seek { position_ms } => state.set_position(position_ms, true)?,
@@ -596,8 +755,7 @@ impl Engine {
                     label,
                 };
                 state.project.markers.push(marker.clone());
-                state.revision = state.revision.wrapping_add(1);
-                state.project_revision = state.project_revision.wrapping_add(1);
+                state.touch_project();
                 return Ok(serde_json::to_value(marker)?);
             }
             Command::UpdateMarker {
@@ -621,7 +779,7 @@ impl Engine {
                     end_ms,
                     label,
                 };
-                state.project_revision = state.project_revision.wrapping_add(1);
+                state.touch_project();
             }
             Command::DeleteMarker { id } => {
                 let index = state
@@ -633,7 +791,7 @@ impl Engine {
                         CoreError::new(ErrorCode::NotFound, format!("Marker not found: {id}"))
                     })?;
                 state.project.markers.remove(index);
-                state.project_revision = state.project_revision.wrapping_add(1);
+                state.touch_project();
             }
             Command::Search {
                 query,
@@ -700,8 +858,8 @@ impl Engine {
             ),
             (
                 "new_project",
-                "Create an empty project",
-                json!({"command":"new_project","title":"My source"}),
+                "Create an empty project. Unsaved work needs discard_unsaved",
+                json!({"command":"new_project","title":"My source","discard_unsaved":false}),
             ),
             (
                 "load_demo",
@@ -711,7 +869,7 @@ impl Engine {
             (
                 "load_project",
                 "Load and validate a versioned project",
-                json!({"command":"load_project","path":"/path/source.cliptit.json"}),
+                json!({"command":"load_project","path":"/path/source.cliptit.json","discard_unsaved":false}),
             ),
             (
                 "save_project",
@@ -839,6 +997,26 @@ impl Engine {
                 "cancel_job",
                 "Cancel a running helper process",
                 json!({"command":"cancel_job","id":"job-id"}),
+            ),
+            (
+                "list_recovery",
+                "List unsaved project snapshots left by other sessions",
+                json!({"command":"list_recovery"}),
+            ),
+            (
+                "recover_project",
+                "Open a recovery snapshot as an unsaved project",
+                json!({"command":"recover_project","session_id":"0123456789abcdef0123456789abcdef"}),
+            ),
+            (
+                "discard_recovery",
+                "Delete a recovery snapshot that no running session owns",
+                json!({"command":"discard_recovery","session_id":"0123456789abcdef0123456789abcdef"}),
+            ),
+            (
+                "checkpoint_recovery",
+                "Write this session's recovery snapshot now",
+                json!({"command":"checkpoint_recovery"}),
             ),
         ];
         json!({"api_version":crate::API_VERSION,"commands":entries.into_iter().map(|(command,description,example)| json!({"command":command,"description":description,"example":example})).collect::<Vec<_>>()})
