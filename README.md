@@ -103,12 +103,11 @@ Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `C
 
 ## Check
 
-Pull requests run the Linux headless check on the one-core `ubuntu-slim` runner,
-with a 15-minute limit. It tests Rust, offline provider fixtures, real local
-media helpers, and the HTTP workflow. Native macOS checks are manual: run the
-Check workflow with its `macos` input enabled. Native builds and playback are
-also tested locally. CI uses the pinned Rust toolchain and Cargo lockfile. It
-does not download model weights or contact video providers.
+Pull requests run standard Linux headless and native macOS checks, each with
+a 15-minute limit. They test Rust, offline provider fixtures, real local media
+helpers, and the HTTP workflow. Native builds and playback are also tested
+locally. CI uses the pinned Rust toolchain and Cargo lockfile. It does not
+download model weights or contact video providers.
 
 ```sh
 cargo fmt --all --check

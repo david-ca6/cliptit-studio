@@ -142,13 +142,12 @@ import, cancellation, and cleanup. Recognition quality on real streams, total
 model memory consumption, and a general inference speed comparison remain
 unverified.
 
-An account billing or spending-capacity block prevented the first GitHub runs
-from starting. The user restored capacity. At the user's request, automatic
-CI now uses the one-core Linux runner with a 15-minute limit. The native
-macOS job runs only through an explicit manual workflow input. Local native
-build and playback validation remains required. The integration PR must stay
-unmerged until the automatic Linux GitHub check passes and final review is
-complete.
+An account billing or spending-capacity block prevented some initial GitHub
+runs from starting. The user later made the repository public and authorized
+standard Linux and macOS runners. Both automatic jobs now have a 15-minute
+limit. Local native build and playback validation remains required. The
+integration PR must stay unmerged until both GitHub checks pass and final
+review is complete.
 
 The four-hour performance data uses synthetic content in Rune's headless runtime. It does not measure four hours of video decode, end-to-end model inference, or continuous cold pan/zoom. Other operating systems, signed installers, full multitrack editing, and clip export remain outside this validation.
 

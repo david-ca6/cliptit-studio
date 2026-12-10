@@ -6,12 +6,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      macos:
-        description: Run the paid native macOS check
-        type: boolean
-        default: false
-        required: false
 
 permissions:
   contents: read
@@ -28,11 +22,8 @@ env:
 jobs:
   linux-headless:
     name: Linux headless and media
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      CARGO_BUILD_JOBS: 1
-      CMAKE_BUILD_PARALLEL_LEVEL: 1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -73,7 +64,6 @@ jobs:
 
   macos-native:
     name: macOS native workspace
-    if: github.event_name == 'workflow_dispatch' && inputs.macos
     runs-on: macos-15
     timeout-minutes: 15
     steps:
