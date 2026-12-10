@@ -117,6 +117,10 @@ directory sync uses the documented platform fallback. Listing does not remove
 lock-only files. Orphan retirement checks the recovered generation and written
 revision while holding the write gate and state lock.
 
+The macOS CI cancellation test now avoids a second SIGKILL after its first
+successful group kill. It still requires inherited-pipe EOF and a killed owner;
+the change only removes redundant cleanup of an already-killed group.
+
 The native setup check runs in a cancellable worker. Duplicate clicks reuse the
 worker; results do not reopen a closed dialog. Quit and window drop stop the
 helper process group. Slow-helper tests also exercise editor input and painting.

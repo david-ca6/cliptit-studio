@@ -480,17 +480,21 @@ time.sleep(30)
         owner = subprocess.Popen([sys.executable, "-c", script, child_code], cwd=Path(helper.__file__).parent,
                                  start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         groups = [owner.pid]
+        killed_groups = set()
         try:
             readiness = json.loads(owner.stdout.readline())
             groups.extend(readiness["groups"])
             self.assertEqual(readiness["groups"], [owner.pid] * 3)
             os.killpg(owner.pid, signal.SIGKILL)
+            killed_groups.add(owner.pid)
             # Descendants inherit these pipes. EOF proves the kill reached all
             # of them, even when the helper ignores graceful cancellation.
             owner.communicate(timeout=3)
             self.assertLess(owner.returncode, 0)
         finally:
-            for group in set(groups):
+            # Do not signal the group again after the successful kill. macOS
+            # CI can return EPERM when signaling an already-killed group.
+            for group in set(groups) - killed_groups:
                 if group != os.getpgrp():
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(group, signal.SIGKILL)
