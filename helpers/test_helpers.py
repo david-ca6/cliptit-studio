@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -455,6 +456,48 @@ time.sleep(30)
             process.stderr.close()
 
 
+class ProxyProgressTests(unittest.TestCase):
+    def test_stalled_proxy_is_stopped_with_silent_repeated_or_closed_stdout(self):
+        scripts = (
+            "import time; time.sleep(30)",
+            "import time\nwhile True:\n print('out_time_us=0',flush=True)\n time.sleep(.02)",
+            "import os,time; os.close(1); time.sleep(30)",
+        )
+        for script in scripts:
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as directory:
+                children = []
+                real_start = helper.start_process
+
+                def start(_args, **kwargs):
+                    child = real_start([sys.executable, "-c", script], **kwargs)
+                    children.append(child)
+                    return child
+
+                started = time.monotonic()
+                with patch.object(helper, "require_program", return_value="ffmpeg"), \
+                        patch.object(helper, "start_process", side_effect=start), \
+                        patch.object(helper, "PROXY_STALL_SECONDS", 0.15), \
+                        patch.object(helper, "DIAGNOSTIC_STREAM", io.StringIO()):
+                    with self.assertRaises(helper.HelperError) as raised:
+                        helper.create_playback_proxy(Path(directory) / "input", Path(directory) / "output",
+                                                     {"streams": [{"codec_type": "video"}]}, helper.Decimal(0), 1000)
+                self.assertEqual(raised.exception.code, "proxy_stalled")
+                self.assertLess(time.monotonic() - started, 3)
+                self.assertIsNotNone(children[0].poll())
+                self.assertNotIn(children[0], helper.ACTIVE_PROCESSES)
+
+    def test_advancing_frames_keep_a_slow_proxy_alive_before_first_muxed_packet(self):
+        real_start = helper.start_process
+        script = "import time\nfor i in range(8):\n print(f'frame={i}',flush=True)\n time.sleep(.04)"
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(helper, "require_program", return_value="ffmpeg"), \
+                patch.object(helper, "start_process", side_effect=lambda _args, **kwargs: real_start([sys.executable, "-c", script], **kwargs)), \
+                patch.object(helper, "PROXY_STALL_SECONDS", 0.2), \
+                patch.object(helper, "DIAGNOSTIC_STREAM", io.StringIO()):
+            helper.create_playback_proxy(Path(directory) / "input", Path(directory) / "output",
+                                         {"streams": [{"codec_type": "video"}]}, helper.Decimal(0), 1000)
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
 class FfmpegSmokeTests(unittest.TestCase):
     def test_real_playback_proxy_is_h264_aac_and_keeps_source_clock(self):
@@ -471,10 +514,13 @@ class FfmpegSmokeTests(unittest.TestCase):
             origin, duration_ms = helper.source_timeline(metadata)
             self.assertEqual(duration_ms, 4000)
             self.assertFalse(helper.native_playable(source, metadata))
-            helper.create_playback_proxy(source, proxy, metadata, origin, duration_ms)
+            with patch.object(helper, "PROXY_STALL_SECONDS", 10):
+                helper.create_playback_proxy(source, proxy, metadata, origin, duration_ms)
             proxy_metadata = helper.probe_metadata(proxy)
             self.assertTrue(helper.native_playable(proxy, proxy_metadata))
-            self.assertEqual(helper.source_timeline(proxy_metadata)[1], duration_ms)
+            # A late AAC track can extend the MP4 end by one encoder frame.
+            # The source offset and its audible intervals must stay intact.
+            self.assertLessEqual(abs(helper.source_timeline(proxy_metadata)[1] - duration_ms), 22)
             result = helper.waveform({"input_path": str(proxy)}, root, stack)
             peaks = list(result["peaks"])
             self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))
