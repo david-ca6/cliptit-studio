@@ -73,19 +73,86 @@ Full-app numbers include `sources.rs`, `workspace.rs`, and `ui.rs`. Because the 
 | Full 4h overview -- debug | 101.530 ms | 22.932 ms | -- | 36,229 -> 3,251 |
 | 30s zoom window -- debug | 50.960 ms | 21.749 ms | -- | 2,936 -> 2,912 |
 
+## Cold Pan and Zoom Optimization (Windowed Core Analytics and Source-Revision Index)
+
+After warm playback caching landed, cold viewport invalidations during continuous panning or zooming still invoked `cliptit_core::chat_buckets` across the entire VOD (allocating up to 14,400 `HashSet<&str>` buckets and hashing all 100,000 chat messages at 30s zoom) and linearly scanned all 33,000 classification bands with per-band lowercase allocations.
+
+### Changes Implemented
+
+Files modified:
+- `crates/cliptit-core/src/model.rs`
+- `crates/cliptit-core/tests/core.rs`
+- `crates/cliptit-studio/src/ui.rs`
+- `crates/cliptit-studio/src/ui/timeline.rs`
+- `crates/cliptit-studio/src/ui/timeline_perf.rs`
+
+Summary of optimizations:
+- **Canonical windowed chat analytics in `cliptit-core`:** Added `chat_buckets_in_range(project, bucket_ms, delay_ms, start_ms, end_ms)` and upgraded `chat_buckets` to stream ordered chat through one reusable `HashSet<&str>` (with automatic fallback for unvalidated unsorted chat). `chat_buckets_in_range` allocates only the canonical buckets overlapping half-open `[start_ms, end_ms)` and binary-searches ordered `project.chat` to the exact canonical edge-bucket bounds, preserving full-VOD counts, lane normalization scale, integer source time, signed `chat_delay_ms` clamping, and stable `author_id` deduplication. `Command::ChatAnalytics` and `Engine::chat_analytics` API semantics stay unchanged.
+- **Canonical source-revision `ChatAnalyticsIndex` in `cliptit-core`:** Interns stable `author_key()` values into dense `u32` IDs alongside sorted raw `time_ms` timestamps (zero cloned strings). Queries map source bucket bounds directly to raw `time_ms` via integer arithmetic and count distinct authors using either a generation-stamped `Vec<u32>` (when `unique_authors <= visible_messages`) or a compact per-bucket sort buffer (when `visible_messages < unique_authors`), bounding scratch memory to `O(visible_buckets + min(unique_authors, visible_messages))`.
+- **Per-window `TimelineIndex` in `cliptit-studio` (no global UI cache):** Owned inside `State` alongside `SourceTable`, synced only when source identity or `project_revision` changes (not on pan, zoom, seek, resize, or `chat_delay_ms` shifts). Pairs `ChatAnalyticsIndex` with a 64-band block max-end segment tree (`ClassificationIndex`) over interned class metadata that preserves exact confidence and original-index tie-breaking, and removes heap allocations from `is_unknown_class`. `timeline-grid` memoizes strictly on `width.to_bits()`.
+
+### Measured Cold Pan and Zoom Results
+
+All cold pan/zoom measurements ran natively on the same Apple M3 host (`rustc 1.100.1`, Rune `6aa5403a`) against the 4-hour synthetic demo dataset (`14,400,000 ms`, `100,000` chat messages, `2,000` authors, `144,000` waveform peaks + 4 mip levels, `33,000` classification bands). Each scenario warms up font shaping once, then renders 30 consecutive cold viewport misses via `set_zoom`:
+- **Full 4h cold pan:** 30 shifts of a `14,340,000 ms` window (`bucket_ms = 89,625 ms`, ~161 buckets, ~100k visible messages, ~33k visible classifications).
+- **30s zoom cold pan:** 30 shifts of a `30,000 ms` unaligned window across the VOD (`bucket_ms = 1,000 ms`, <=31 buckets, ~208 visible messages, ~68 visible classifications).
+- **Cold zoom sweep:** 30 geometric zoom steps from 4h (`14,400,000 ms`) down to `30,000 ms`.
+
+#### Primary Comparison: Isolated Timeline Runtime (`1480x310`, Release)
+
+| Scenario (30 cold frames) | Before Mean CPU | After Mean CPU | Speedup | Before Median CPU | After Median CPU | After p95 CPU | GPU Instances (Before -> After) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full 4h cold pan | 6.270 ms | 0.841 ms | 7.5x | 6.223 ms | 0.791 ms | 1.033 ms | 2,079 -> 2,079 |
+| 30s zoom cold pan | 3.066 ms | 0.257 ms | 11.9x | 3.005 ms | 0.199 ms | 0.470 ms | 1,746 -> 1,746 |
+| Cold zoom sweep (4h -> 30s) | 4.373 ms | 0.503 ms | 8.7x | 4.423 ms | 0.490 ms | 0.956 ms | 1,744 -> 1,744 |
+
+#### Isolated Stage Attribution (`graph_w = 1320.0`, Release, 30 frames)
+
+| Stage | Before Mean CPU | After (Windowed Unindexed) | After (Indexed `TimelineIndex`) | Indexed Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Full 4h pan / chat analytics | 3.918 ms | 1.434 ms | 0.071 ms | 55.2x |
+| Full 4h pan / classifications | 1.494 ms | -- | 0.159 ms | 9.4x |
+| Full 4h pan / waveform | 0.008 ms | -- | 0.007 ms | 1.1x |
+| 30s pan / chat analytics | 2.742 ms | 0.007 ms | 0.002 ms | 1,371x |
+| 30s pan / classifications | 0.048 ms | -- | 0.006 ms | 8.0x |
+| 30s pan / waveform | 0.005 ms | -- | 0.005 ms | 1.0x |
+
+One-time `TimelineIndex::new` build cost per source revision (release): `1.954 ms` (`21.171 ms` in debug). It does not run during pan, zoom, seek, resize, or `chat_delay_ms` changes, and pays for itself on the first cold viewport miss.
+
+Warm-frame check (`benchmark_4h_timeline_warm_frames`, release): `timeline_only_full_4h` warm mean CPU stayed at `0.048 ms` (median `0.041 ms`, 2,085 instances); `timeline_only_zoom_30s` cold-miss frame dropped from `4.342 ms` to `0.873 ms` (`5.0x`) while warm median stayed at `0.040 ms` (1,743 instances).
+
+#### Debug Profile (`cargo test`, Isolated Timeline Runtime `1480x310`)
+
+| Scenario (30 cold frames) | Before Mean CPU | After Mean CPU | Speedup | Before Median CPU | After Median CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full 4h cold pan | 57.921 ms | 8.085 ms | 7.2x | 57.661 ms | 7.784 ms |
+| 30s zoom cold pan | 30.107 ms | 3.177 ms | 9.5x | 29.573 ms | 2.623 ms |
+| Cold zoom sweep (4h -> 30s) | 40.988 ms | 5.130 ms | 8.0x | 42.085 ms | 4.668 ms |
+
+Debug stage attribution (30 frames): full 4h pan chat analytics `35.517 ms -> 0.521 ms` (`15.584 ms` windowed unindexed), classifications `15.154 ms -> 1.109 ms`; 30s pan chat analytics `25.963 ms -> 0.009 ms` (`0.038 ms` windowed unindexed), classifications `0.259 ms -> 0.033 ms`.
+
+#### Full Studio App View Reference (`1480x940`, 30 cold frames)
+
+| Scenario & Profile | Before Mean CPU | After Mean CPU | Speedup | GPU Instances (Before -> After) |
+| --- | ---: | ---: | ---: | ---: |
+| Full 4h cold pan -- release | 6.838 ms | 1.286 ms | 5.3x | 3,204 -> 3,204 |
+| 30s zoom cold pan -- release | 3.522 ms | 0.666 ms | 5.3x | 2,871 -> 2,871 |
+| Full 4h cold pan -- debug | 66.890 ms | 17.105 ms | 3.9x | 3,204 -> 3,204 |
+| 30s zoom cold pan -- debug | 39.320 ms | 12.179 ms | 3.2x | 2,871 -> 2,871 |
+
 ## Reproducing Measurements and Regression Checks
 
 Run regression tests (debug):
 
 ```sh
-cargo test -p cliptit-studio
+cargo test -p cliptit-core -p cliptit-studio
 ```
 
-Run the 4-hour synthetic VOD benchmark (debug and release):
+Run the 4-hour synthetic VOD warm-frame and cold pan/zoom benchmarks (debug and release):
 
 ```sh
-cargo test -p cliptit-studio benchmark_4h_timeline_warm_frames -- --ignored --nocapture
-cargo test -p cliptit-studio --release benchmark_4h_timeline_warm_frames -- --ignored --nocapture
+cargo test -p cliptit-studio benchmark_4h_timeline_ -- --ignored --nocapture --test-threads=1
+cargo test -p cliptit-studio --release benchmark_4h_timeline_ -- --ignored --nocapture --test-threads=1
 ```
 
 Build the native desktop binary:
@@ -96,6 +163,6 @@ cargo build -p cliptit-studio
 
 ## Residual Risks and Follow-Ups
 
-- **Cold zoom/pan latency on 4h VODs:** While warm 30 fps playback no longer calls `chat_buckets`, dragging the Navigator continuously while zoomed to a tight window (`bucket_ms = 1_000`) changes `start_ms`/`end_ms` on every drag event and invokes `cliptit_core::chat_buckets` across the whole VOD (~4.2 ms in release). Adding a windowed `chat_buckets_in_range` API in `cliptit-core` later would eliminate full-VOD bucket allocation during pan without diverging from canonical core analytics.
-- **Sorted peak invariant:** `visible_waveform_slice` uses `partition_point`, which assumes validated projects enforce strictly ordered non-overlapping waveform peaks (`Project::validate` checks this in `cliptit-core`).
+- **Source-revision rebuild granularity:** `TimelineIndex` currently rebuilds whenever `project_revision` increments (about `1.95 ms` in release for a 4h VOD), including marker-only edits that do not change chat or classification arrays. Splitting fine-grained data revisions later would avoid that rebuild on marker edits if needed.
+- **Sorted peak and chat invariants:** `visible_waveform_slice` and unindexed `chat_buckets_in_range` use `partition_point`, assuming validated projects enforce ordered waveform peaks and chat timestamps (`Project::validate` enforces both in `cliptit-core`). `ChatAnalyticsIndex::new` and full-VOD `chat_buckets` handle unsorted chat safely even on unvalidated projects.
 - **Color-to-label compression on dense views:** Pixel-column coalescing keeps the dominant (highest-confidence non-`Unknown`) class per column when zoomed out to 4 hours. Zooming in reveals fine-grained overlapping bands, and the gutter legend tooltip summarizes all visible classes and `Unknown` band counts.

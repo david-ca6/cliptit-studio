@@ -100,6 +100,7 @@ struct State {
     searched: String,
     source_filter: &'static str,
     source_table: source_table::SourceTable,
+    timeline_index: timeline::TimelineIndex,
     dialog: Option<Dialog>,
     input: TextEdit,
     model_path: TextEdit,
@@ -116,6 +117,7 @@ impl State {
     fn from_boot(boot: Boot) -> Self {
         let snapshot = boot.engine.snapshot();
         let source_table = source_table::SourceTable::new(&snapshot);
+        let timeline_index = timeline::TimelineIndex::new(&snapshot);
         Self {
             saved_settings: snapshot.settings.clone(),
             last_project: snapshot.project.id.clone(),
@@ -133,6 +135,7 @@ impl State {
             searched: String::new(),
             source_filter: "all",
             source_table,
+            timeline_index,
             dialog: None,
             input: TextEdit::new(""),
             model_path: TextEdit::new(""),
@@ -169,6 +172,7 @@ impl State {
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
         }
+        self.timeline_index.sync(&self.snapshot);
     }
     fn seek(&mut self, position_ms: u64) {
         self.dispatch(json!({"command":"seek", "position_ms":position_ms.min(self.snapshot.project.duration_ms)}));
