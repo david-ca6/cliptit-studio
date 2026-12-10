@@ -168,11 +168,10 @@ when fallback codecs cannot be muxed to MP4. The helper probes actual stream cod
 format after download. If the fallback is not native H.264/AAC MP4, it runs a
 managed ffmpeg conversion with `libx264`, 8-bit `yuv420p`, and AAC. Conversion
 reports `playback_proxy` progress. It preserves source timestamps through the
-shared normalization policy and pads or trims to the source duration. A late
-audio stream keeps its start timestamp in the MP4 edit list. This avoids an
-FFmpeg 9.1 scheduler stall when audio resampling fills leading silence during
-video conversion. Internal audio gaps still use asynchronous resampling.
-PCM analysis fills leading silence from zero.
+shared normalization policy and pads or trims to the source duration.
+The AAC encoder uses `-aac_coder fast`. This avoids an FFmpeg 9.1 rate-control
+loop on mono 48 kHz audio at 192 kb/s after silence. Proxy audio and PCM
+analysis use the same leading-silence padding and internal-gap resampling.
 
 A conversion that advances neither encoded frames nor output time for 120
 seconds fails with `proxy_stalled`. The helper stops the conversion process

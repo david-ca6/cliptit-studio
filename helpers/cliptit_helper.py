@@ -357,10 +357,9 @@ class BoundedDiagnostics:
         return b"".join(self.blocks).decode("utf-8", errors="replace")
 
 
-def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_RATE, *, pad_start: bool = True) -> str:
-    first_pts = ":first_pts=0" if pad_start else ""
+def audio_filters(origin: Decimal, duration_ms: int, sample_rate: int = SAMPLE_RATE) -> str:
     return (f"asetpts=PTS-({format(origin, 'f')})/TB,"
-            f"aresample={sample_rate}:async=1{first_pts}:min_hard_comp=0,"
+            f"aresample={sample_rate}:async=1:first_pts=0:min_hard_comp=0,"
             f"apad,atrim=end_sample={duration_ms * sample_rate // 1000}")
 
 
@@ -671,11 +670,10 @@ def create_playback_proxy(source: Path, output: Path, metadata: dict, origin: De
             "-vf", video_filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-fps_mode", "vfr"]
     if any(value.get("codec_type") == "audio" for value in streams):
-        # Keep a late audio stream's start timestamp in the MP4 edit list.
-        # In FFmpeg 9.1, filling its leading silence inside a shared video
-        # conversion can deadlock the scheduler. PCM analysis still pads from
-        # zero; async resampling here still preserves internal audio gaps.
-        args += ["-af", audio_filters(origin, duration_ms, 48000, pad_start=False), "-c:a", "aac", "-b:a", "192k"]
+        # FFmpeg 9.1's default AAC coder can loop on mono 48 kHz audio at
+        # 192 kb/s after silence. The fast coder avoids that rate-control loop
+        # while keeping the same source-clock padding and internal gaps.
+        args += ["-af", audio_filters(origin, duration_ms, 48000), "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
     args += ["-t", duration, "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
     emit("progress", phase="playback_proxy", duration_ms=duration_ms)
     process = start_process(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
