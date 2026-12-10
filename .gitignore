@@ -1,0 +1,7 @@
+/target/
+/.cliptit/
+*.cliptit.local.json
+__pycache__/
+.venv/
+.DS_Store
+/artifacts/

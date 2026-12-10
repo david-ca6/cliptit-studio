@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/cliptit-core", "crates/cliptit-studio"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cliptit-core = { path = "crates/cliptit-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "6aa5403addb5a41bc521a2ec8248a07d9ca768ec" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
