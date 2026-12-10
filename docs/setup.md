@@ -27,6 +27,10 @@ The setup check prints one JSON report. Each feature lists `ready` and
 `missing` dependencies. `ready` means installed dependencies, not verified
 model weights or recognition accuracy. Settings has the same check. Scripts
 can use `{"command":"check_setup"}` over the authenticated API.
+The report also lists the optional Python Parakeet and Cohere dependencies.
+These are separate from the native GGUF path; native transcription does not
+need them. A bare `CLIPTIT_ASR` program name uses PATH for both checks and jobs.
+The check bounds its output reads even if a wrapper leaves a pipe open.
 
 Launch the app from the shell where you set `CLIPTIT_PYTHON`. Other launchers
 do not inherit that shell setting. The report shows the actual selected Python

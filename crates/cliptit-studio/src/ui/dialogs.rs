@@ -279,6 +279,8 @@ fn setup(s: &State) -> El {
             ("vod_download", "YouTube / Twitch VOD"),
             ("replay_chat", "Replay chat"),
             ("native_transcription", "Native GGUF transcription"),
+            ("parakeet_python", "Optional Python Parakeet"),
+            ("cohere_python", "Optional Python Cohere"),
             ("yamnet", "YAMNet audio classes"),
         ] {
             let feature = &report["features"][key];

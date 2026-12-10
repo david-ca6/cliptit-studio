@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::{
     io::Read,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -34,9 +35,15 @@ impl Engine {
         let stdout = child.stdout.take().expect("Setup stdout pipe");
         let stderr = child.stderr.take().expect("Setup stderr pipe");
         // Cap both streams even if the selected executable is not our helper.
-        let output = thread::spawn(move || read_bounded(stdout));
-        let errors = thread::spawn(move || read_bounded(stderr));
         let deadline = Instant::now() + Duration::from_secs(5);
+        let (output_tx, output_rx) = mpsc::channel();
+        let (errors_tx, errors_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = output_tx.send(read_bounded(stdout));
+        });
+        thread::spawn(move || {
+            let _ = errors_tx.send(read_bounded(stderr));
+        });
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -51,14 +58,24 @@ impl Engine {
                 }
             }
         };
-        let output = output.join().unwrap_or_default();
-        let errors = errors.join().unwrap_or_default();
+        #[cfg(unix)]
+        // A wrapper can exit while descendants still hold its output pipes.
+        // This group was created for this check; no editor process shares it.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let output = output_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let errors = errors_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         let status = status?;
+        let output = output
+            .map_err(|_| CoreError::new(ErrorCode::Io, "The setup check output timed out"))?;
+        let errors = errors
+            .map_err(|_| CoreError::new(ErrorCode::Io, "The setup check diagnostics timed out"))?;
         if !status.success() {
             return Err(CoreError::new(
                 ErrorCode::Io,
                 format!(
-                    "Setup check failed: {}",
+                    "Setup check failed ({status}): {}",
                     String::from_utf8_lossy(&errors).trim()
                 ),
             ));

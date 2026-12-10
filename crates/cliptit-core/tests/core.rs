@@ -98,6 +98,27 @@ fn setup_check_reports_the_selected_environment_without_changing_editor_state() 
     assert_eq!(serde_json::to_value(engine.snapshot()).unwrap(), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn setup_check_stops_wrapper_descendants_that_keep_report_pipes_open() {
+    let directory = TestDir::new();
+    let script = directory.path("doctor wrapper.py");
+    fs::write(
+        &script,
+        "import json,subprocess,sys\nsubprocess.Popen([sys.executable,'-c','import time; time.sleep(20)'])\nprint(json.dumps({'format_version':1,'features':{}}),flush=True)\n",
+    )
+    .unwrap();
+    let engine = Engine::new(small_project()).with_helper_config(HelperConfig {
+        python_program: "python3".into(),
+        script_path: script,
+        ..HelperConfig::default()
+    });
+    let started = Instant::now();
+    let report = engine.check_setup().unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 #[test]
 fn zoom_uses_integer_bounds_after_float_rounding() {
     let engine = Engine::new(Project {

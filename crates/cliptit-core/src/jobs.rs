@@ -486,7 +486,12 @@ impl Engine {
         }
         request.validate()?;
         if request.uses_native_asr() {
-            if !config.native_asr_program.is_file() {
+            // A bare program name uses PATH, just like the setup checker and
+            // Command::spawn. Explicit paths can fail before queuing a job.
+            if (config.native_asr_program.is_absolute()
+                || config.native_asr_program.components().count() > 1)
+                && !config.native_asr_program.is_file()
+            {
                 return Err(CoreError::new(
                     ErrorCode::NotFound,
                     format!(
