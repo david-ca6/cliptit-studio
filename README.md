@@ -17,7 +17,7 @@ cargo run -p cliptit-studio -- --demo
 
 The demo contains clearly labeled synthetic chat, transcript, waveform, and event data. It starts near the duck boss reveal. It does not contain a video recording or run a model.
 
-Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. After the probe job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
+Run without `--demo` for an empty workspace. Use **Import source**, choose **Local media**, and enter a recording path. MKV, WebM, and other incompatible video formats get a durable H.264/AAC playback proxy; the original recording stays unchanged. Compatible MP4 files load directly. After the import job completes, generate a waveform, import replay chat, transcribe, or classify audio. Save the project through the same dialog.
 
 The app does not install Python packages or model weights at startup. The core, UI, API, project files, native GGUF adapter, and waveform workflow are implemented. Live platform acquisition and actual model inference still need verification with provider access, optional dependencies, and local weights.
 

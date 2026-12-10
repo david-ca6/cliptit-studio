@@ -143,6 +143,8 @@ fn import(s: &State) -> El {
             .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local YAMNet SavedModel path").single_line()
                 .placeholder("Leave blank to download Google YAMNet",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
             .child(label("Runs Google YAMNet locally and permits its model download. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",12.0,MUTED));
+    } else if s.import_action == "Local media" {
+        content=content.child(label("Local video imports create an H.264/AAC playback proxy when needed. The original recording stays unchanged. Conversion runs as a cancellable background job.",12.0,MUTED));
     } else if matches!(s.import_action, "YouTube / Twitch VOD" | "Replay chat") {
         content=content.child(label("Downloads use optional yt-dlp or chat-downloader tools. Replay availability depends on the source. Downloads run as cancellable background jobs.",12.0,MUTED));
     }

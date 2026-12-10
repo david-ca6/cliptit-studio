@@ -746,14 +746,42 @@ def source_timeline(metadata: dict) -> tuple[Decimal, int]:
     return origin, duration_ms
 
 
-def probe_media(request: dict, _directory: Path, _stack: contextlib.ExitStack) -> dict:
+def probe_media(request: dict, directory: Path, stack: contextlib.ExitStack) -> dict:
     path = local_input(request)
     metadata = probe_metadata(path)
     origin, duration_ms = source_timeline(metadata)
     media_format = metadata.get("format", {})
-    return {"media_path": str(path), "duration_ms": duration_ms,
+    original_origin, original_duration_ms = origin, duration_ms
+    playback_path = path
+    # Local OBS recordings need the same playback contract as downloaded VODs.
+    # Normalize nonzero container origins as well, so player time starts at zero.
+    videos = any(value.get("codec_type") == "video" for value in metadata.get("streams", []))
+    if videos and (not native_playable(path, metadata) or origin != 0):
+        media_dir = directory / "media"
+        media_dir.mkdir(exist_ok=True)
+        if media_dir.is_symlink():
+            raise HelperError("unsafe_output", "The media output directory cannot be a symbolic link.")
+        destination = media_dir / "playback-proxy.mp4"
+        if destination.exists() or destination.is_symlink():
+            raise HelperError("output_exists", "The job playback proxy already exists. Start a new job directory.")
+        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".playback-", dir=directory)))
+        proxy = staging / "playback-proxy.mp4"
+        create_playback_proxy(path, proxy, metadata, origin, duration_ms)
+        proxy_metadata = probe_metadata(proxy)
+        if not native_playable(proxy, proxy_metadata):
+            raise HelperError("proxy_failed", "The playback proxy is not H.264/AAC MP4.")
+        origin, duration_ms = source_timeline(proxy_metadata)
+        if abs(duration_ms - original_duration_ms) > 100:
+            raise HelperError("proxy_failed", "The playback proxy changed the source duration by more than 100 ms.")
+        os.replace(proxy, destination)
+        playback_path = destination
+    has_proxy = playback_path != path
+    return {"media_path": str(playback_path), "duration_ms": duration_ms,
             "title": str(media_format.get("tags", {}).get("title") or path.name),
-            "source_start_seconds": str(origin), "synthetic": False}
+            "source_start_seconds": str(origin), "playback_proxy": has_proxy,
+            "original_media_path": str(path) if has_proxy else None,
+            "original_source_start_seconds": str(original_origin), "original_duration_ms": original_duration_ms,
+            "proxy_duration_adjustment_ms": duration_ms - original_duration_ms, "synthetic": False}
 
 
 def model_download_allowed(request: dict) -> bool:

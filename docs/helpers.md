@@ -133,10 +133,24 @@ automatic language detection.
 {"media_path":"/absolute/source.mp4","title":"source.mp4","duration_ms":3000,"synthetic":false}
 ```
 
-It does not copy or upload the recording. A source without a finite positive
-duration is rejected. ffmpeg and ffprobe disable network input protocols.
-`source_start_seconds` records the original container start timestamp. The
-application timeline starts at that timestamp and uses the source duration.
+It does not upload or modify the recording. Compatible H.264/AAC MP4 video
+loads directly. Other local video formats, including MKV and WebM, use the
+same managed playback conversion as VOD downloads. Nonzero container origins
+also require a normalized proxy. The completed proxy stays in the durable job
+directory at `output_dir/media/playback-proxy.mp4`. Conversion first writes to
+a temporary sibling directory and publishes the completed file atomically.
+Failed or cancelled conversions do not publish a partial proxy.
+
+`playback_proxy` identifies conversion. `original_media_path`,
+`original_source_start_seconds`, and `original_duration_ms` retain the input
+details. `source_start_seconds` describes the playable file. The application
+uses the playable file's duration; frame rounding can change its end by up to
+100 ms, recorded in `proxy_duration_adjustment_ms`. A larger change fails.
+The original input remains available at its existing path.
+
+A source without a finite positive duration is rejected. ffmpeg and ffprobe
+disable network input protocols. The application timeline starts at the
+container origin and uses the source duration.
 For Matroska and WebM, the reported container duration is an end timestamp,
 so the helper subtracts the origin, including a negative origin. Other formats
 use the reported duration as a length.

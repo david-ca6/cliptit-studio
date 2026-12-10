@@ -457,6 +457,66 @@ time.sleep(30)
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe required")
 class FfmpegSmokeTests(unittest.TestCase):
+    def test_local_mkv_and_webm_imports_prepare_durable_playback_proxies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for suffix, video, audio in (("mkv", "libx264", "aac"), ("webm", "libvpx-vp9", "libopus")):
+                with self.subTest(container=suffix), contextlib.ExitStack() as stack:
+                    source = root / f"local recording.{suffix}"
+                    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=s=32x32:r=10:d=4", "-itsoffset", "1", "-f", "lavfi", "-i",
+                            "sine=frequency=440:sample_rate=48000:duration=2", "-map", "0:v", "-map", "1:a",
+                            "-c:v", video, "-c:a", audio, "-output_ts_offset", "5", str(source)]
+                    subprocess.run(args, check=True)
+                    original = source.read_bytes()
+                    job = root / f"job-{suffix}"
+                    job.mkdir()
+                    result = helper.probe_media({"input_path": str(source)}, job, stack)
+                    proxy = Path(result["media_path"])
+                    self.assertTrue(result["playback_proxy"])
+                    self.assertEqual(result["original_media_path"], str(source.resolve()))
+                    self.assertEqual(source.read_bytes(), original)
+                    self.assertTrue(helper.native_playable(proxy, helper.probe_metadata(proxy)))
+                    self.assertLessEqual(abs(result["duration_ms"] - result["original_duration_ms"]), 100)
+                    self.assertEqual(float(result["source_start_seconds"]), 0)
+                    peaks = list(helper.waveform({"input_path": str(proxy)}, job, stack)["peaks"])
+                    self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[:9]))
+                    self.assertTrue(all(peak["rms"] > 0.05 for peak in peaks[11:29]))
+                # The proxy survives temporary conversion cleanup and project save/reload.
+                self.assertTrue(proxy.is_file())
+                self.assertFalse(any(job.glob(".playback-*")))
+
+    def test_compatible_local_mp4_uses_the_original_file(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            source = root / "compatible.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=s=32x32:r=10:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+            with patch.object(helper, "create_playback_proxy", side_effect=AssertionError("must not convert")):
+                result = helper.probe_media({"input_path": str(source)}, root, stack)
+            self.assertEqual(result["media_path"], str(source.resolve()))
+            self.assertFalse(result["playback_proxy"])
+
+    def test_failed_local_conversion_keeps_original_and_publishes_no_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "recording.mkv"
+            source.write_bytes(b"original recording")
+            metadata = {"format": {"format_name": "matroska", "duration": "4"},
+                        "streams": [{"codec_type": "video", "codec_name": "h264"}]}
+
+            def fail(_source, output, *_args):
+                output.write_bytes(b"incomplete proxy")
+                raise helper.HelperError("proxy_failed", "conversion failed")
+
+            with contextlib.ExitStack() as stack, patch.object(helper, "probe_metadata", return_value=metadata), \
+                    patch.object(helper, "create_playback_proxy", side_effect=fail):
+                with self.assertRaises(helper.HelperError):
+                    helper.probe_media({"input_path": str(source)}, root, stack)
+            self.assertEqual(source.read_bytes(), b"original recording")
+            self.assertFalse((root / "media/playback-proxy.mp4").exists())
+            self.assertFalse(any(root.glob(".playback-*")))
+
     def test_real_playback_proxy_is_h264_aac_and_keeps_source_clock(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             root = Path(directory)
@@ -493,7 +553,9 @@ class FfmpegSmokeTests(unittest.TestCase):
                                         "sine=frequency=440:sample_rate=16000:duration=2", "-map", "0:v", "-map", "1:a",
                                         "-c:v", "libx264", "-c:a", "aac", "-output_ts_offset", str(container_shift), str(source)], check=True)
                         request = {"input_path": str(source), "bucket_ms": 100}
-                        media = helper.probe_media(request, root, stack)
+                        job = root / f"probe-{suffix}-{container_shift}"
+                        job.mkdir()
+                        media = helper.probe_media(request, job, stack)
                         result = helper.waveform(request, root, stack)
                         peaks = list(result["peaks"])
                         self.assertEqual((media["duration_ms"], result["duration_ms"]), (4000, 4000))
@@ -502,7 +564,7 @@ class FfmpegSmokeTests(unittest.TestCase):
                         self.assertTrue(all(peak["rms"] > 0.05 for peak in peaks[11:29]))
                         self.assertTrue(all(peak["rms"] < 0.0001 for peak in peaks[32:]))
                         if suffix == "ts" or container_shift:
-                            self.assertGreater(float(media["source_start_seconds"]), 0)
+                            self.assertGreater(float(media["original_source_start_seconds"]), 0)
 
     def test_source_clock_preserves_an_internal_timestamp_gap(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:

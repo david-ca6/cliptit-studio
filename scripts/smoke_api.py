@@ -91,6 +91,19 @@ def main():
                 command("new_project")
                 command("load_project", path=str(project_path))
                 assert len(command("get_state")["project"]["waveform"]) == 40
+                local_mkv = root / "OBS recording.mkv"
+                subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source),
+                                "-c", "copy", str(local_mkv)], check=True, timeout=20)
+                original_bytes = local_mkv.read_bytes()
+                job("probe_media", input_path=str(local_mkv))
+                playable = Path(command("get_state")["project"]["media_path"])
+                assert playable.suffix == ".mp4" and playable.is_file() and playable != local_mkv
+                assert local_mkv.read_bytes() == original_bytes
+                job("waveform", bucket_ms=100)
+                command("save_project", path=str(project_path))
+                command("new_project")
+                command("load_project", path=str(project_path))
+                assert Path(command("get_state")["project"]["media_path"]) == playable
                 permanent = command("get_status")["settings"]
                 permanent["scripting_api_enabled"] = True
                 command("update_settings", settings=permanent)
@@ -105,7 +118,7 @@ def main():
                 if process.stdout:
                     process.stdout.close()
             assert process.returncode == 0, stderr.read_text()
-    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, source timing, project round-trip, settings, shutdown")
+    print("PASS: API opt-in/auth/Host/Origin, shared seek/search, real media jobs, local MKV proxy, source timing, project round-trip, settings, shutdown")
 
 
 if __name__ == "__main__":
