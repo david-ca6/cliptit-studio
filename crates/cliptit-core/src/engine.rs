@@ -1700,7 +1700,7 @@ impl Engine {
             ),
             (
                 "editor",
-                "Edit the active sequence. Operations: seek, play, pause, attach_preview, preview_ready, set_rate, step_frame, set_in, set_out, clear_selection, save_moment, apply, undo, redo, close",
+                "Edit the active sequence. Operations: seek, play, pause, attach_preview, preview_ready, set_rate, step_frame, set_in, set_out, clear_selection, save_moment, apply, subtitles, undo, redo, close",
                 json!({"command":"editor","action":{"op":"apply","action":{"op":"split","id":"segment-id","at_ms":1000}}}),
             ),
             (

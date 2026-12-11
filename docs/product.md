@@ -19,7 +19,8 @@ Use a dark graphite surface, clear type, thin separators, cyan transport and wav
 5. Run YAMNet on 16 kHz mono audio. Draw class-colored bands behind the waveform, with confidence available for inspection. Keep overlapping events and an unknown state. A class is model evidence, not a judgment that a moment is good.
 6. Transcribe with Parakeet v3, Cohere Transcribe 2, or Transcribe 2 Nano. Keep word or subword start/end times from the model. Never distribute segment time evenly across words and label it word timing.
 7. Search chat and transcript together or separately. Return source, exact text, and seek time. Search must remain usable on multi-hour recordings.
-8. Mark source ranges and open each clip in its own three-track editor. Split, delete, move and reorder linked video and audio segments. Adjust track and segment volume, center zoom, and keyframes. Save edits with the project. Caption editing and final clip rendering are later milestones.
+8. Mark source ranges and open each clip in its own three-track editor. Split, delete, move and reorder linked video and audio segments. Adjust track and segment volume, center zoom, and keyframes. Save edits with the project. Final clip rendering is a later milestone.
+9. Generate subtitles from the dialogue track. Group words into phrases, adjust cue timing and text, and preview the clip with a shared font, fill, two outlines and a shadow. Keep original transcript timings separate from estimated subtitle timings.
 
 ## Agent control
 

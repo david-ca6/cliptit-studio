@@ -39,6 +39,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         Dialog::Import => import(s),
         Dialog::Settings => settings(s),
         Dialog::Setup => setup(s),
+        Dialog::Subtitle => editor::captions::dialog(s),
         Dialog::Marker => markers::editor(s),
     };
     let header = row()
@@ -56,6 +57,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
                     Dialog::Import => "Import and analyze",
                     Dialog::Settings => "Workspace settings",
                     Dialog::Setup => "Local setup check",
+                    Dialog::Subtitle => editor::captions::title(s),
                     Dialog::Marker => match s.marker_draft.as_ref().and_then(|d| d.id.as_ref()) {
                         Some(_) => "Edit marker",
                         None => "New marker",
@@ -97,6 +99,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
             Dialog::Import => "Import and analyze source",
             Dialog::Settings => "Settings",
             Dialog::Setup => "Local setup check",
+            Dialog::Subtitle => editor::captions::title(s),
             Dialog::Marker => "Marker editor",
         })
         .w(modal_w)

@@ -14,6 +14,8 @@ mod models;
 mod persistence;
 mod recovery;
 mod setup;
+mod subtitle_style;
+mod subtitles;
 mod workflow;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
@@ -35,6 +37,8 @@ pub use models::{
 pub use persistence::{Settings, default_settings_path};
 pub use recovery::{RECOVERY_FORMAT_VERSION, RecoveredArtifact, RecoveryEntry, RecoveryStatus};
 pub use setup::{BoundedCommandOutcome, run_bounded_command};
+pub use subtitle_style::*;
+pub use subtitles::*;
 pub use workflow::{
     DownloadState, Preparation, PreparationStageState, PreparationStatus, PrepareOptions,
     PrepareStage, StageStatus,

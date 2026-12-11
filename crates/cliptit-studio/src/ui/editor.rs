@@ -4,6 +4,8 @@ use super::*;
 use cliptit_core::{EditAction as Edit, EditorCommand as Op, Parameter, Segment, Sequence, TRACKS};
 use rune::{Drag, Phase, Shape};
 
+mod caption_preview;
+pub(super) mod captions;
 mod inspector;
 mod lanes;
 
@@ -13,6 +15,7 @@ const LANE_COLORS: [&str; TRACKS] = [CYAN, "#a6acff", AMBER];
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) notice: Option<&'static str>,
+    captions: captions::Panel,
     clip: Option<String>,
     // Index the source bin once per project revision, never per clock sample.
     clips: Vec<usize>,
@@ -76,6 +79,10 @@ pub(super) fn tick_display(s: &mut State, previous: Option<(u64, bool)>) -> bool
     if old == at {
         return false;
     }
+    let cc = &sequence(s).subtitles;
+    if cc.active(old).map(|c| &c.id) != cc.active(at).map(|c| &c.id) {
+        return true;
+    }
     let crosses = |edge: u64| (old < edge) != (at < edge) || (old == edge) != (at == edge);
     // The player reports changes to the visible track and mounted players.
     // Only the selected segment changes the split button or inspector.
@@ -107,6 +114,11 @@ pub(super) fn open(s: &mut State, id: &str, generation: u64, tx: &mut Tx) {
 }
 
 pub(super) fn reconcile(s: &mut State) {
+    if s.dialog == Some(Dialog::Subtitle)
+        && s.snapshot.editor.as_ref().map(|e| e.marker_id.as_str()) != s.edit.clip.as_deref()
+    {
+        s.dialog = None;
+    }
     let (Some(status), Some(seq)) = (&s.snapshot.editor, &s.snapshot.sequence) else {
         s.program.clear();
         s.keys = transport_keys::TransportKeys::default();
@@ -127,6 +139,7 @@ pub(super) fn reconcile(s: &mut State) {
             ..Default::default()
         };
     }
+    s.edit.captions.reconcile(seq, status.position_ms);
     s.edit.slider = None;
     s.edit.slider_target = None;
     s.edit.drag = None;
@@ -349,12 +362,20 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match &event.key {
         Key::Text(key) if key.eq_ignore_ascii_case("s") => {
             if !repeat {
-                split(s)
+                if s.edit.captions.open {
+                    captions::split(s)
+                } else {
+                    split(s)
+                }
             }
         }
         Key::Delete | Key::Backspace => {
             if !repeat {
-                remove(s, event.mods.shift)
+                if s.edit.captions.open {
+                    captions::remove(s)
+                } else {
+                    remove(s, event.mods.shift)
+                }
             }
         }
         Key::Escape => {
@@ -501,7 +522,7 @@ fn monitor(s: &State, width: f32, height: f32) -> El {
                 .child(label(name, 12.0, MUTED).min_w(0.0).grow(1.0).truncate())
                 .child(mono("SEQUENCE TIME", 9.0, MUTED)),
         )
-        .child(s.program.view(width, height - 84.0))
+        .child(captions::program(s, width, height - 84.0))
         .child(
             row()
                 .w_full()
@@ -557,9 +578,11 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
         .map(String::as_str)
         .or(selection_hint.as_deref())
         .or(s.edit.notice)
-        .unwrap_or(
-            "Drag a segment to move it. The top track supplies video. All active tracks mix audio.",
-        );
+        .unwrap_or(if s.edit.captions.open {
+            "Drag a subtitle to move it. Drag either edge to trim. S splits at the nearest word."
+        } else {
+            "Drag a segment to move it. The top track supplies video. All active tracks mix audio."
+        });
     let shortcuts = "SPACE/K play   J/L shuttle   Arrows frame   M mark   I/O range   S split   +/- zoom   ESC back";
     col()
         .key(FOCUS)
@@ -593,6 +616,15 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
                 .fill(c("#14181d"))
                 .border_sides([0.0, 0.0, 1.0, 0.0], c(LINE))
                 .child(button_tx("edit-back", "<  Source", false, back))
+                .child(button("edit-video", "Video", !s.edit.captions.open, |s| {
+                    s.edit.captions.open = false
+                }))
+                .child(button(
+                    "edit-subtitles",
+                    "Subtitles",
+                    s.edit.captions.open,
+                    captions::show,
+                ))
                 .child(
                     label("CLIP EDITOR", 12.0, CYAN)
                         .font(TextStyle::new(12.0, 650.0).tracking(1.4)),
@@ -629,19 +661,27 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
             row()
                 .w_full()
                 .h(main_h)
-                .child(rune::memo(
-                    "edit-bin-panel",
-                    (
-                        s.snapshot.project_revision,
-                        &e.marker_id,
-                        s.edit.track,
-                        left.to_bits(),
-                        main_h.to_bits(),
-                    ),
-                    || bin(s, left, main_h),
-                ))
+                .child(if s.edit.captions.open {
+                    captions::list(s, left, main_h)
+                } else {
+                    rune::memo(
+                        "edit-bin-panel",
+                        (
+                            s.snapshot.project_revision,
+                            &e.marker_id,
+                            s.edit.track,
+                            left.to_bits(),
+                            main_h.to_bits(),
+                        ),
+                        || bin(s, left, main_h),
+                    )
+                })
                 .child(monitor(s, width - left - right, main_h))
-                .child(inspector::view(s, right, main_h)),
+                .child(if s.edit.captions.open {
+                    captions::inspector(s, right, main_h)
+                } else {
+                    inspector::view(s, right, main_h)
+                }),
         )
         .child(lanes::view(s, width))
         .child(

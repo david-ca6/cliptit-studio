@@ -34,6 +34,9 @@ pub enum EditorCommand {
         color: Option<String>,
     },
     Pause,
+    Subtitles {
+        action: crate::SubtitleAction,
+    },
     Apply {
         action: EditAction,
     },
@@ -181,6 +184,7 @@ impl State {
                 | EditorCommand::Seek { .. }
                 | EditorCommand::Play
                 | EditorCommand::Apply { .. }
+                | EditorCommand::Subtitles { .. }
                 | EditorCommand::Undo
                 | EditorCommand::Redo
         ) {
@@ -339,6 +343,25 @@ impl State {
                 editor.clock = Some((start, editor.status.position_ms));
                 return Ok(());
             }
+            EditorCommand::Subtitles { action } => {
+                let current = self
+                    .project
+                    .sequences
+                    .get(id)
+                    .or(editor.original.as_ref())
+                    .expect("an open clip has an original or saved sequence");
+                let subtitles =
+                    current
+                        .subtitles
+                        .edited(action, current, &self.project.transcript)?;
+                if current.subtitles == subtitles {
+                    return Ok(());
+                }
+                let mut next = current.clone();
+                next.subtitles = subtitles;
+                next.validate(self.project.duration_ms)?;
+                Some(next)
+            }
             EditorCommand::Apply { action } => {
                 let next = self
                     .project
@@ -395,7 +418,22 @@ impl State {
                                 + (segment.zoom_keys.len() + segment.volume_keys.len())
                                     * size_of::<crate::Keyframe>()
                         })
-                        .sum()
+                        .sum::<usize>()
+                        + seq
+                            .subtitles
+                            .cues
+                            .iter()
+                            .map(|cue| {
+                                size_of::<crate::SubtitleCue>()
+                                    + cue.id.len()
+                                    + cue.text.len()
+                                    + cue
+                                        .words
+                                        .iter()
+                                        .map(|w| size_of::<crate::CaptionWord>() + w.text.len())
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
                 });
                 if keep > 0 && bytes > remaining {
                     break;

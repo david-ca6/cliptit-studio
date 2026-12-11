@@ -318,6 +318,8 @@ pub enum EditAction {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
+    #[serde(default, skip_serializing_if = "crate::SubtitleTrack::is_default")]
+    pub subtitles: crate::SubtitleTrack,
     pub segments: Vec<Segment>,
     /// Linear gain per lane, 0 to 1.
     pub levels: [f32; TRACKS],
@@ -333,6 +335,7 @@ impl Sequence {
             ));
         }
         Ok(Self {
+            subtitles: Default::default(),
             segments: vec![Segment::create(0, 0, start_ms, end_ms)?],
             levels: [1.0; TRACKS],
         })
@@ -374,7 +377,7 @@ impl Sequence {
                 }
             }
         }
-        Ok(())
+        self.subtitles.validate(self.duration_ms())
     }
 
     /// Edit timeline length: the latest segment end on any lane.
@@ -420,10 +423,12 @@ impl Sequence {
             part.id = random_id()?;
             segments.push(part);
         }
-        let result = Self {
+        let mut result = Self {
+            subtitles: Default::default(),
             segments,
             levels: self.levels,
         };
+        result.subtitles = self.subtitles.window(start, start + result.duration_ms());
         result.validate(u64::MAX)?;
         Ok(result)
     }
@@ -437,6 +442,16 @@ impl Sequence {
     pub(crate) fn edited(&self, action: EditAction, duration_ms: u64) -> Result<Self, CoreError> {
         let mut next = self.clone();
         next.apply_inner(action, duration_ms)?;
+        // The CC lane has independent timing. Keep it inside the program.
+        let end = next.duration_ms();
+        if self
+            .subtitles
+            .cues
+            .last()
+            .is_some_and(|cue| cue.end_ms > end)
+        {
+            next.subtitles = self.subtitles.window(0, end);
+        }
         next.validate(duration_ms)?;
         Ok(next)
     }
@@ -681,6 +696,7 @@ mod tests {
         assert!(sequence.validate(5_000).is_err());
         assert!(Sequence::new(5, 5).is_err());
         let empty = Sequence {
+            subtitles: Default::default(),
             segments: Vec::new(),
             levels: [1.0; TRACKS],
         };
