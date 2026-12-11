@@ -244,7 +244,10 @@ pub(super) fn topbar(s: &State, width: f32) -> El {
 
 pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
     let screen_height = (height - 92.0).max(0.0);
-    let monitor_detail = if s.player.is_some() {
+    let preview_error = s.preview.error();
+    let monitor_detail = if preview_error.is_some() {
+        "PREVIEW FAILED"
+    } else if s.player.is_some() {
         "FIT / SOURCE"
     } else if s.snapshot.project.is_demo {
         "SYNTHETIC / NO VIDEO"
@@ -261,7 +264,13 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
         .child(
             el().size(5.0, 5.0)
                 .radius(1.0)
-                .fill(c(if s.player.is_some() { CYAN } else { QUIET })),
+                .fill(c(if preview_error.is_some() {
+                    ERROR
+                } else if s.player.is_some() {
+                    CYAN
+                } else {
+                    QUIET
+                })),
         )
         .child(label("SOURCE MONITOR", 10.0, INK).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
         .child(el().grow(1.0).min_w(0.0))
@@ -269,7 +278,9 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
             mono(
                 monitor_detail,
                 9.0,
-                if s.snapshot.project.is_demo && s.player.is_none() {
+                if preview_error.is_some() {
+                    ERROR
+                } else if s.snapshot.project.is_demo && s.player.is_none() {
                     AMBER
                 } else {
                     MUTED
@@ -284,7 +295,41 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
         .min_h(0.0)
         .fill(c(MONITOR_BG))
         .clip_soft(0.0);
-    if let Some(player) = &s.player {
+    if let Some(error) = preview_error {
+        screen = screen.child(
+            col()
+                .w_full()
+                .h_full()
+                .center()
+                .px(24.0)
+                .gap(10.0)
+                .child(
+                    mono("SOURCE MONITOR / PREVIEW UNAVAILABLE", 9.0, ERROR)
+                        .font(TextStyle::new(9.0, 600.0).mono().tracking(1.0))
+                        .wrap_anywhere()
+                        .w((width - 48.0).max(1.0))
+                        .align(rune::Align::Center),
+                )
+                .child(
+                    label("Video preview could not open", 18.0, INK)
+                        .font(TextStyle::new(18.0, 520.0))
+                        .wrap_anywhere()
+                        .w((width - 48.0).max(1.0))
+                        .align(rune::Align::Center),
+                )
+                .child(
+                    label(error, 11.0, MUTED)
+                        .key("video-preview-error")
+                        .wrap_anywhere()
+                        .w((width - 64.0).max(1.0))
+                        .align(rune::Align::Center),
+                )
+                .child(el().h(6.0))
+                .child(button("viewer-import", "Import a source", true, |s| {
+                    s.dialog = Some(Dialog::Import);
+                })),
+        );
+    } else if let Some(player) = &s.player {
         screen = screen.video(player, SurfaceFit::Fit);
     } else {
         if width > 540.0 && screen_height > 320.0 {

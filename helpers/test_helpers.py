@@ -603,6 +603,26 @@ class FfmpegSmokeTests(unittest.TestCase):
             self.assertEqual(result["media_path"], str(source.resolve()))
             self.assertFalse(result["playback_proxy"])
 
+    def test_leading_video_offset_mp4_in_spaced_path_preserves_original(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            spaced = Path(directory) / "Application Support" / "cliptit-studio" / "media"
+            spaced.mkdir(parents=True)
+            source = spaced / "source.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                            "-itsoffset", "0.016", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=60:d=2",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                            "-map", "1:a", "-map", "0:v", "-fps_mode:v", "passthrough",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-aac_coder", "fast", str(source)], check=True)
+            metadata = helper.probe_metadata(source)
+            videos = [stream for stream in metadata["streams"] if stream["codec_type"] == "video"]
+            self.assertGreater(float(videos[0]["start_time"]), 0.0)
+            with patch.object(helper, "create_playback_proxy", side_effect=AssertionError("must not transcode compatible MP4")):
+                result = helper.probe_media({"input_path": str(source)}, spaced, stack)
+            self.assertEqual(result["media_path"], str(source.resolve()))
+            self.assertFalse(result["playback_proxy"])
+            self.assertEqual(result["source_start_seconds"], "0.000000")
+
     def test_failed_local_conversion_keeps_original_and_publishes_no_proxy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
