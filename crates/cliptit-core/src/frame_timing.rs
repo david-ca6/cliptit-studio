@@ -9,6 +9,16 @@
 //! `transport.frame_step_pending` until the scan finishes, so a command never
 //! blocks on the helper. Seek, play, and a source change cancel a waiting step.
 //!
+//! A scan trusts its window only up to the decode timestamp (DTS) of the last
+//! packet it read. Packets arrive in decode order with rising DTS and every
+//! PTS is at least its DTS, so no unread frame can show at or before that
+//! time. With B-frames the scan reads further until this bound passes the
+//! window end.
+//!
+//! The cache belongs to one file version. A step compares the file length,
+//! modification time, and (on Unix) inode with the cached ones and starts over
+//! when they differ. A scan checks the same identity before and after it runs.
+//!
 //! Source time is integer milliseconds from the container origin
 //! (`format.start_time`), the same origin as the media player and the
 //! transcript. A frame is reached at the first integer millisecond that shows
@@ -23,16 +33,19 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// First scan length around the playhead.
 const BASE_SPAN_MS: u64 = 2_000;
 /// Longest single scan. Longer steps continue from the end of each scan.
 const MAX_SPAN_MS: u64 = 60_000;
-/// Extra read past the trusted window end. B-frames arrive in decode order, so
-/// frames shortly before the end can follow a packet past it.
+/// First extra read past the window end. B-frames arrive in decode order, so
+/// frames before the end can follow a packet past it. A scan that has not read
+/// past the end in decode order retries with a margin four times larger.
 const REORDER_MARGIN_MS: u64 = 1_000;
+/// Largest reorder margin. A scan that still ends short trusts less of its window.
+const MAX_REORDER_MS: u64 = 64_000;
 /// Most frame times kept for one source.
 const MAX_FRAMES: usize = 20_000;
 /// Prefetch the next window when fewer known frames remain in the step direction.
@@ -47,6 +60,27 @@ const MAX_OUTPUT_BYTES: u64 = 32 << 20;
 pub(crate) struct MediaKey {
     generation: u64,
     path: String,
+}
+
+/// The version of a media file on disk. A change means new frame times.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    inode: u64,
+}
+
+fn file_identity(path: &str) -> Option<FileIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileIdentity {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        inode,
+    })
 }
 
 /// Every reachable frame time in `from_ms..=to_ms` is known. `from_ms == 0`
@@ -76,6 +110,8 @@ struct Origin {
 #[derive(Debug)]
 struct FrameIndex {
     key: MediaKey,
+    /// The file version that the frame times come from.
+    identity: Option<FileIdentity>,
     program: Option<PathBuf>,
     origin: Option<Origin>,
     /// Sorted, unique source milliseconds inside `coverage`.
@@ -231,12 +267,13 @@ fn span_for(steps: i64) -> u64 {
 }
 
 impl FrameIndex {
-    fn new(key: MediaKey, program: Option<PathBuf>) -> Self {
+    fn new(key: MediaKey, identity: Option<FileIdentity>, program: Option<PathBuf>) -> Self {
         let nominal_reason = program
             .is_none()
             .then(|| "ffprobe was not found, so frame steps use the nominal frame rate".into());
         Self {
             key,
+            identity,
             program,
             origin: None,
             frames: Vec::new(),
@@ -371,25 +408,38 @@ impl Engine {
             let target = nominal_target(state, state.transport.position_ms, frames);
             return apply_target(state, target, FrameStepTiming::Nominal);
         };
+        // A step is a user action, so one metadata read per step is cheap. It
+        // catches a file replaced at the same path.
+        let identity = file_identity(&key.path);
         if state
             .frame_steps
             .index
             .as_ref()
-            .is_none_or(|index| index.key != key)
+            .is_none_or(|index| index.key != key || index.identity != identity)
         {
             let program = crate::install::find_program("ffprobe", &state.helper_config.search_dirs);
-            state.frame_steps.index = Some(FrameIndex::new(key, program));
+            state.frame_steps.index = Some(FrameIndex::new(key, identity, program));
+            // Fence a scan of the old file. Its result cannot reach the new cache.
             state.frame_steps.scan = None;
             set_pending(state, None);
         }
-        if let Some(pending) = state.frame_steps.pending.as_mut() {
+        if let Some(pending) = state.frame_steps.pending {
             // A scan is running. Count this press from the same anchor.
-            pending.frames = pending.frames.saturating_add(frames).clamp(
+            let frames = pending.frames.saturating_add(frames).clamp(
                 -(crate::engine::MAX_FRAME_STEP as i64),
                 crate::engine::MAX_FRAME_STEP as i64,
             );
-            let pending = *pending;
-            set_pending(state, Some(pending));
+            if frames == 0 {
+                // The presses cancel out. Show the anchor frame now, so a zero
+                // pending count never leaves a delayed move behind. The running
+                // scan still fills the cache but cannot move the playhead.
+                return apply_target(
+                    state,
+                    pending.anchor_ms.min(state.project.duration_ms),
+                    FrameStepTiming::Decoded,
+                );
+            }
+            set_pending(state, Some(Pending { frames, ..pending }));
             return Ok(());
         }
         let pending = Pending {
@@ -457,6 +507,7 @@ impl Engine {
             return;
         };
         let key = index.key.clone();
+        let identity = index.identity.clone();
         let origin = index.origin;
         let duration_ms = state.project.duration_ms;
         let id = state.frame_steps.next_scan;
@@ -466,8 +517,12 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("cliptit-frame-scan".into())
             .spawn(move || {
+                let before = file_identity(&key.path);
                 let result = scan(&program, Path::new(&key.path), origin, window, duration_ms);
-                engine.finish_scan(id, &key, result);
+                let after = file_identity(&key.path);
+                // The file changed during the scan when either read differs.
+                let observed = if before == identity { after } else { before };
+                engine.finish_scan(id, &key, observed, result);
             });
         if spawned.is_err() {
             state.frame_steps.scan = None;
@@ -477,7 +532,13 @@ impl Engine {
         }
     }
 
-    fn finish_scan(&self, id: u64, key: &MediaKey, result: Result<Scanned, String>) {
+    fn finish_scan(
+        &self,
+        id: u64,
+        key: &MediaKey,
+        observed: Option<FileIdentity>,
+        result: Result<Scanned, String>,
+    ) {
         let mut state = self.lock();
         if state.frame_steps.scan != Some(id) {
             return;
@@ -495,6 +556,15 @@ impl Engine {
         let Some(index) = state.frame_steps.index.as_mut() else {
             return;
         };
+        if index.identity != observed {
+            // The file was replaced during the scan. Drop its frame times and a
+            // waiting step that counted from them. The next step starts over.
+            let program = index.program.clone();
+            *index = FrameIndex::new(key.clone(), observed, program);
+            cancel_pending(&mut state);
+            state.revision = state.revision.wrapping_add(1);
+            return;
+        }
         let grew = match result {
             Ok(scanned) => index.merge(scanned, near_ms),
             Err(reason) => {
@@ -603,11 +673,16 @@ fn probe_origin(program: &Path, path: &Path) -> Result<Origin, String> {
     Ok(Origin { start_us, num, den })
 }
 
+/// Source time of a timestamp, scaled by `1000 * den` per millisecond.
+fn scaled(ts: i64, origin: Origin) -> i128 {
+    // Exact rational math: ts * num / den seconds, minus the origin.
+    i128::from(ts) * i128::from(origin.num) * 1_000_000
+        - i128::from(origin.start_us) * i128::from(origin.den)
+}
+
 /// The first integer source millisecond that shows a frame with this PTS.
 fn frame_ms(pts: i64, origin: Origin) -> u64 {
-    // Exact rational math: pts * num / den seconds, minus the origin.
-    let scaled = i128::from(pts) * i128::from(origin.num) * 1_000_000
-        - i128::from(origin.start_us) * i128::from(origin.den);
+    let scaled = scaled(pts, origin);
     if scaled <= 0 {
         return 0;
     }
@@ -616,18 +691,37 @@ fn frame_ms(pts: i64, origin: Origin) -> u64 {
     u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
-fn scan(
+/// The last integer source millisecond at or before this DTS. `None` before the origin.
+fn decode_ms(dts: i64, origin: Origin) -> Option<u64> {
+    let scaled = scaled(dts, origin);
+    if scaled < 0 {
+        return None;
+    }
+    u64::try_from(scaled / (1_000 * i128::from(origin.den))).ok()
+}
+
+/// Packets of one ffprobe read, in decode order.
+struct Packets {
+    frames: Vec<u64>,
+    keyframe_ms: Option<u64>,
+    /// Every frame that shows at or before this millisecond was read.
+    /// `None` when no decode timestamp reached source time zero.
+    decoded_to_ms: Option<u64>,
+    /// At least one packet had a decode timestamp.
+    any_dts: bool,
+    /// At least one packet was read.
+    any: bool,
+    /// The output hit the size limit, so later packets are missing.
+    truncated: bool,
+}
+
+fn read_packets(
     program: &Path,
     path: &Path,
-    origin: Option<Origin>,
-    window: Window,
-    duration_ms: u64,
-) -> Result<Scanned, String> {
-    let origin = match origin {
-        Some(origin) => origin,
-        None => probe_origin(program, path)?,
-    };
-    let to_eof = window.end_ms.saturating_add(REORDER_MARGIN_MS) >= duration_ms;
+    origin: Origin,
+    start_ms: u64,
+    end_ms: Option<u64>,
+) -> Result<Packets, String> {
     let at = |ms: u64| {
         seconds(
             origin
@@ -635,16 +729,13 @@ fn scan(
                 .saturating_add((ms as i64).saturating_mul(1_000)),
         )
     };
-    let start = if window.start_ms == 0 {
+    let start = if start_ms == 0 {
         String::new()
     } else {
-        at(window.start_ms)
+        at(start_ms)
     };
-    let end = if to_eof {
-        String::new()
-    } else {
-        format!("%{}", at(window.end_ms + REORDER_MARGIN_MS))
-    };
+    let end = end_ms.map_or(String::new(), |end_ms| format!("%{}", at(end_ms)));
+    // ffprobe prints packet fields in its own order: pts, dts, flags.
     let mut args = [
         "-v",
         "error",
@@ -653,7 +744,7 @@ fn scan(
         "-select_streams",
         "v:0",
         "-show_entries",
-        "packet=pts,flags",
+        "packet=pts,dts,flags",
         "-of",
         "csv=p=0",
     ]
@@ -667,34 +758,118 @@ fn scan(
     args.push("-i".into());
     args.push(path.to_string_lossy().into_owned());
     let output = run(program, &args)?;
-    let mut keyframe_ms = None;
-    let mut frames = Vec::new();
-    for line in String::from_utf8_lossy(&output).lines() {
+    let truncated = output.len() as u64 >= MAX_OUTPUT_BYTES;
+    let text = String::from_utf8_lossy(&output);
+    let mut lines = text.lines().collect::<Vec<_>>();
+    if truncated {
+        // The last line can be cut off.
+        lines.pop();
+    }
+    let mut packets = Packets {
+        frames: Vec::new(),
+        keyframe_ms: None,
+        decoded_to_ms: None,
+        any_dts: false,
+        any: false,
+        truncated,
+    };
+    for line in lines {
         let mut fields = line.split(',');
-        let Some(pts) = fields.next().and_then(|pts| pts.trim().parse::<i64>().ok()) else {
+        let pts = fields.next().and_then(|pts| pts.trim().parse::<i64>().ok());
+        let dts = fields.next().and_then(|dts| dts.trim().parse::<i64>().ok());
+        let flags = fields.next().unwrap_or("");
+        if pts.is_none() && dts.is_none() {
+            continue;
+        }
+        packets.any = true;
+        packets.any_dts |= dts.is_some();
+        // DTS rises in decode order, so the latest one bounds every unread PTS.
+        if let Some(ms) = dts.and_then(|dts| decode_ms(dts, origin)) {
+            packets.decoded_to_ms = Some(packets.decoded_to_ms.map_or(ms, |to| to.max(ms)));
+        }
+        let Some(pts) = pts else {
             continue;
         };
-        let flags = fields.next().unwrap_or("");
         if flags.contains('D') {
             continue;
         }
         let ms = frame_ms(pts, origin);
-        if keyframe_ms.is_none() && flags.contains('K') {
-            keyframe_ms = Some(ms);
+        if packets.keyframe_ms.is_none() && flags.contains('K') {
+            packets.keyframe_ms = Some(ms);
         }
-        frames.push(ms);
+        packets.frames.push(ms);
     }
+    Ok(packets)
+}
+
+fn scan(
+    program: &Path,
+    path: &Path,
+    origin: Option<Origin>,
+    window: Window,
+    duration_ms: u64,
+) -> Result<Scanned, String> {
+    let origin = match origin {
+        Some(origin) => origin,
+        None => probe_origin(program, path)?,
+    };
+    let mut margin = REORDER_MARGIN_MS;
+    let (packets, to_eof) = loop {
+        let read_end = window.end_ms.saturating_add(margin);
+        let to_eof = read_end >= duration_ms;
+        let packets = read_packets(
+            program,
+            path,
+            origin,
+            window.start_ms,
+            (!to_eof).then_some(read_end),
+        )?;
+        let complete = if to_eof {
+            !packets.truncated
+        } else {
+            // No packet at all: nothing shows in this window.
+            !packets.any || packets.decoded_to_ms.is_some_and(|to| to >= window.end_ms)
+        };
+        if complete {
+            let to_eof = to_eof && !packets.truncated;
+            break (packets, to_eof);
+        }
+        if packets.any && !packets.any_dts {
+            return Err(
+                "ffprobe returned no decode timestamps, so frame steps use the nominal frame rate"
+                    .into(),
+            );
+        }
+        if margin >= MAX_REORDER_MS || to_eof {
+            break (packets, false);
+        }
+        margin = margin.saturating_mul(4).min(MAX_REORDER_MS);
+    };
     let from_ms = if window.start_ms == 0 {
         0
     } else {
         // Reading starts at the keyframe before the window. Without one the
         // window start is not known to be complete.
-        keyframe_ms.unwrap_or(window.start_ms.saturating_add(1))
+        packets
+            .keyframe_ms
+            .unwrap_or(window.start_ms.saturating_add(1))
     };
-    let coverage = Coverage {
-        from_ms,
-        to_ms: (!to_eof).then_some(window.end_ms.max(from_ms)),
+    let to_ms = if to_eof {
+        None
+    } else if !packets.any {
+        Some(window.end_ms)
+    } else {
+        // Trust only what decode order proves complete.
+        Some(
+            packets
+                .decoded_to_ms
+                .unwrap_or(0)
+                .min(window.end_ms)
+                .max(from_ms),
+        )
     };
+    let coverage = Coverage { from_ms, to_ms };
+    let mut frames = packets.frames;
     frames.retain(|&ms| coverage.contains(ms));
     frames.sort_unstable();
     frames.dedup();
@@ -804,6 +979,11 @@ mod tests {
         };
         assert_eq!(frame_ms(126_000, shifted), 0);
         assert_eq!(frame_ms(129_003, shifted), 34);
+        // A decode time bounds frames at or before it, so it rounds down.
+        assert_eq!(decode_ms(8_192, origin), Some(533));
+        assert_eq!(decode_ms(7_680, origin), Some(500));
+        assert_eq!(decode_ms(125_999, shifted), None);
+        assert_eq!(decode_ms(129_003, shifted), Some(33));
     }
 
     #[test]
@@ -817,7 +997,7 @@ mod tests {
             num: 1,
             den: 1_000,
         };
-        let mut index = FrameIndex::new(key, Some("ffprobe".into()));
+        let mut index = FrameIndex::new(key, None, Some("ffprobe".into()));
         let scanned = |from_ms, to_ms: Option<u64>, frames: Vec<u64>| Scanned {
             origin,
             frames,

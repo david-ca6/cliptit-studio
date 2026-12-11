@@ -313,3 +313,168 @@ fn media_steps_report_nominal_timing_without_ffprobe() {
     assert_eq!(transport.frame_step_timing, Some(FrameStepTiming::Nominal));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reordered_b_frames_behind_the_window_end_are_read_before_a_step() {
+    if !ffmpeg_ready() || !has_encoder("libx264") {
+        eprintln!("skipped: ffmpeg, ffprobe, or libx264 is not installed");
+        return;
+    }
+    let dir = temp_dir("bframes");
+    // One frame per second, one keyframe, three B-frames between references.
+    // Decode order lags presentation order by several seconds, so a packet
+    // after the window end arrives before frames inside the window.
+    let path = dir.join("bframes.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=1",
+            "-frames:v",
+            "20",
+            "-c:v",
+            "libx264",
+            "-g",
+            "100",
+            "-bf",
+            "3",
+            "-x264-params",
+            "b-adapt=0:scenecut=0",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let f = frame_times(&path);
+    assert_eq!(f, (0..20).map(|n| n * 1_000).collect::<Vec<_>>());
+    // A fresh engine has no cached frames, so every step reads a new window.
+    for n in 1..20 {
+        let engine = engine_with(&path, 20_000);
+        seek(&engine, f[n]);
+        assert_eq!(step(&engine, -1), f[n - 1], "step back from {}", f[n]);
+        let engine = engine_with(&path, 20_000);
+        seek(&engine, f[n - 1]);
+        assert_eq!(step(&engine, 1), f[n], "step forward from {}", f[n - 1]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_replaced_at_the_same_path_drops_cached_frame_times() {
+    if !ffmpeg_ready() {
+        eprintln!("skipped: ffmpeg and ffprobe are not installed");
+        return;
+    }
+    let dir = temp_dir("replaced");
+    let path = short_vfr(&dir, "mpeg4");
+    assert_eq!(frame_times(&path), [0, 500, 534, 1_000]);
+    let engine = engine_with(&path, 1_033);
+    assert_eq!(step(&engine, 1), 500);
+    assert_eq!(step(&engine, 1), 534);
+    assert_eq!(step(&engine, 1), 1_000);
+    // Overwrite the same file with other frame times. The path, duration,
+    // and project stay the same.
+    let replaced = fixture(
+        &dir,
+        "short-mpeg4.mp4",
+        30,
+        4,
+        "if(eq(N\\,0)\\,0\\,if(eq(N\\,1)\\,7/30\\,if(eq(N\\,2)\\,22/30\\,1)))",
+        "mpeg4",
+    );
+    assert_eq!(replaced, path);
+    assert_eq!(frame_times(&path), [0, 234, 734, 1_000]);
+    seek(&engine, 0);
+    assert_eq!(step(&engine, 1), 234);
+    assert_eq!(step(&engine, 1), 734);
+    assert_eq!(step(&engine, -1), 234);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step that cancels out while a later scan runs leaves no delayed move.
+#[cfg(unix)]
+#[test]
+fn opposite_taps_during_a_later_scan_settle_on_the_anchor_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    if !ffmpeg_ready() {
+        eprintln!("skipped: ffmpeg and ffprobe are not installed");
+        return;
+    }
+    let real = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("ffprobe"))
+                .find(|path| path.is_file())
+        })
+        .unwrap();
+    let dir = temp_dir("cancel");
+    let path = fixture(
+        &dir,
+        "long.mp4",
+        150,
+        160,
+        "if(lt(N\\,100)\\,N*0.04\\,7+(N-100)/30)",
+        "mpeg4",
+    );
+    let f = frame_times(&path);
+    // This ffprobe stand-in delays every scan that starts after source time
+    // zero by two seconds and marks when that delay begins.
+    let helpers = dir.join("helpers");
+    std::fs::create_dir_all(&helpers).unwrap();
+    let marker = dir.join("slow-scan-started");
+    let wrapper = helpers.join("ffprobe");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -read_intervals \"[1-9]*) : > '{}'; sleep 2 ;;\nesac\nexec '{}' \"$@\"\n",
+            marker.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let engine = Engine::new(Project::default()).with_helper_config(HelperConfig {
+        search_dirs: vec![helpers],
+        ..HelperConfig::default()
+    });
+    import(&engine, &path, 9_000);
+
+    // The first scan finds 99 of the 100 frames. The last one needs a second,
+    // slow scan past the gap. The playhead stays at zero until then.
+    engine
+        .execute_json(json!({"command":"step_frames","frames":100}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the second scan never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let transport = engine.status().transport;
+    assert_eq!(transport.frame_step_pending, 1);
+    assert_eq!(transport.position_ms, 0);
+
+    // The opposite tap leaves the 99 frames found so far. The engine shows
+    // that frame now and keeps no waiting step.
+    engine
+        .execute_json(json!({"command":"step_frames","frames":-1}))
+        .unwrap();
+    let transport = engine.status().transport;
+    assert_eq!(transport.frame_step_pending, 0);
+    assert_eq!(transport.position_ms, f[99]);
+    assert_eq!(transport.frame_step_timing, Some(FrameStepTiming::Decoded));
+    let revision = transport.seek_revision;
+
+    // The slow scan finishes later and moves nothing.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let transport = engine.status().transport;
+    assert_eq!(transport.frame_step_pending, 0);
+    assert_eq!(transport.position_ms, f[99]);
+    assert_eq!(transport.seek_revision, revision);
+    // Its frame times stay cached for the next step.
+    assert_eq!(step(&engine, 1), f[100]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

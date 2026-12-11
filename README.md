@@ -46,7 +46,7 @@ Transport and marker keys work while the timeline is selected. The timeline is s
 | I, then M | Open the marker editor for that range |
 | + / - | Zoom the timeline |
 
-Frame steps use nearby video packet timestamps from local ffprobe, including variable frame rate media. The first step in an uncached area waits for a background scan. If timestamps are unavailable, steps use the decoder's nominal frame rate, or 30 fps when unknown. The API reports this fallback in `transport.frame_step_timing`. Reverse playback runs on the editor clock and moves the picture with exact seeks, because the native player does not decode backward.
+Frame steps use nearby video packet timestamps from local ffprobe, including variable frame rate media. The first step in an uncached area waits for a background scan. A scan reads past the window in decode order, so reordered B-frames are complete, and a media file replaced at the same path is scanned again. If timestamps are unavailable, steps use the decoder's nominal frame rate, or 30 fps when unknown. The API reports this fallback in `transport.frame_step_timing`. Reverse playback runs on the editor clock and moves the picture with exact seeks, because the native player does not decode backward.
 
 | Key (anywhere) | Action |
 | --- | --- |
