@@ -265,6 +265,24 @@ pub struct Transport {
     /// Frames per second reported by the media decoder. `None` until known.
     #[serde(default)]
     pub frame_rate: Option<f64>,
+    /// Frames that `step_frames` still has to move. Not zero while the engine
+    /// reads decoded frame timestamps for the target.
+    #[serde(default)]
+    pub frame_step_pending: i64,
+    /// How the last completed `step_frames` found its target. `None` before the first step.
+    #[serde(default)]
+    pub frame_step_timing: Option<FrameStepTiming>,
+}
+
+/// The timing source of a frame step.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStepTiming {
+    /// Actual presentation timestamps of the video frames.
+    Decoded,
+    /// Constant spacing from `frame_rate` (30 fps when unknown). Variable
+    /// frame rate media can show the same picture after a nominal step.
+    Nominal,
 }
 
 impl Default for Transport {
@@ -276,6 +294,8 @@ impl Default for Transport {
             seek_revision: 0,
             external_clock: false,
             frame_rate: None,
+            frame_step_pending: 0,
+            frame_step_timing: None,
         }
     }
 }
@@ -391,6 +411,7 @@ pub(crate) struct State {
     precise_position_ms: f64,
     chat_index: Vec<String>,
     transcript_index: Vec<String>,
+    pub(crate) frame_steps: crate::frame_timing::FrameSteps,
 }
 
 impl State {
@@ -545,6 +566,7 @@ impl State {
         self.selection = None;
         self.project_path = path;
         self.generation = self.generation.wrapping_add(1);
+        crate::frame_timing::reset(self);
         self.rebuild_index();
         if let Some(recovery) = self.recovery.as_mut() {
             recovery.carried_artifacts.clear();
@@ -555,6 +577,7 @@ impl State {
     /// Start playback in the direction of the current rate. Forward playback at the end
     /// restarts from zero. Reverse playback at zero stays paused.
     fn start_playback(&mut self) -> Result<(), CoreError> {
+        crate::frame_timing::cancel_pending(self);
         if self.transport.rate < 0.0 {
             if self.transport.position_ms == 0 {
                 return Ok(());
@@ -566,7 +589,7 @@ impl State {
         Ok(())
     }
 
-    fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
+    pub(crate) fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
         if position_ms > self.project.duration_ms {
             return Err(CoreError::validation(
                 "position_ms exceeds the source duration",
@@ -628,6 +651,7 @@ impl Engine {
             precise_position_ms: 0.0,
             chat_index: Vec::new(),
             transcript_index: Vec::new(),
+            frame_steps: Default::default(),
         };
         state.rebuild_index();
         Ok(Self {
@@ -888,7 +912,10 @@ impl Engine {
                 state.mark_saved(revision);
                 return Ok(serde_json::to_value(state.snapshot())?);
             }
-            Command::Seek { position_ms } => state.set_position(position_ms, true)?,
+            Command::Seek { position_ms } => {
+                state.set_position(position_ms, true)?;
+                crate::frame_timing::cancel_pending(&mut state);
+            }
             Command::SyncPosition {
                 position_ms,
                 seek_revision,
@@ -949,15 +976,7 @@ impl Engine {
                         "frames must be between -{MAX_FRAME_STEP} and {MAX_FRAME_STEP}"
                     )));
                 }
-                let fps = state.transport.frame_rate.unwrap_or(DEFAULT_FRAME_RATE);
-                let target = step_frame_position(
-                    state.transport.position_ms,
-                    frames,
-                    fps,
-                    state.project.duration_ms,
-                );
-                state.transport.playing = false;
-                state.set_position(target, true)?;
+                self.step_frames_locked(&mut state, frames)?;
             }
             Command::SetZoom { start_ms, end_ms } => {
                 validate_range(
@@ -1300,7 +1319,7 @@ impl Engine {
             ),
             (
                 "step_frames",
-                "Pause and move by whole media frames; negative steps go backward",
+                "Pause and move by whole frames; negative steps go backward. Media steps use decoded frame timestamps through ffprobe; transport.frame_step_pending is not zero while they load, and transport.frame_step_timing reports decoded or nominal",
                 json!({"command":"step_frames","frames":-1}),
             ),
             (
@@ -1425,7 +1444,7 @@ impl Engine {
 
 /// Frame rate for frame steps when the decoder has not reported one.
 pub const DEFAULT_FRAME_RATE: f64 = 30.0;
-const MAX_FRAME_STEP: u64 = 1_000_000;
+pub(crate) const MAX_FRAME_STEP: u64 = 1_000_000;
 
 /// Accept `#rrggbb` in either case and store it uppercase.
 fn normalize_color(color: Option<String>) -> Option<String> {

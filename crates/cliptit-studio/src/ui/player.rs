@@ -58,7 +58,8 @@ impl Preview {
 }
 
 pub(super) fn wake_interval(s: &State) -> Duration {
-    if s.preview.is_priming() {
+    // A frame step that waits for decoded timestamps lands from a core worker.
+    if s.preview.is_priming() || s.snapshot.transport.frame_step_pending != 0 {
         PRIME_POLL_INTERVAL
     } else if s.snapshot.transport.playing {
         Duration::from_millis(33)
@@ -124,7 +125,8 @@ pub(super) fn sync(s: &mut State) -> bool {
     changed
 }
 
-/// Report the decoder's nominal frame rate to the core so frame steps match the media.
+/// Report the decoder's nominal frame rate to the core. Media frame steps use
+/// decoded timestamps and fall back to this rate only when those are unavailable.
 fn sync_frame_rate(s: &mut State, player: &Player) -> bool {
     let Some(frame_rate) = player
         .frame_duration()
@@ -420,6 +422,19 @@ mod tests {
         assert_eq!(state.preview.pending_seek, Some(12_345));
         assert_eq!(state.preview.last_seek_revision, 7);
         assert_eq!(state.snapshot.transport.position_ms, 12_345);
+    }
+
+    #[test]
+    fn pending_frame_steps_poll_fast_until_the_core_moves_the_playhead() {
+        let mut state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: PathBuf::from("unused-preview-step-settings.json"),
+            startup_error: None,
+        });
+        assert_eq!(wake_interval(&state), Duration::from_millis(120));
+        state.snapshot.transport.frame_step_pending = 1;
+        assert_eq!(wake_interval(&state), PRIME_POLL_INTERVAL);
     }
 
     #[test]
