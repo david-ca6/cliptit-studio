@@ -78,6 +78,20 @@ For one batch command, use `--command '<JSON>'`. Add `--wait` for a `start_job` 
   --wait --save analyzed.cliptit.json
 ```
 
+## Prepare a stream from one link
+
+Open **Import source**, keep **Prepare stream** selected, paste a YouTube or Twitch VOD link, and press **Prepare**. One preparation produces playable media, replay chat, a waveform, a word-timed transcript, YAMNet class bands, and the chat activity and unique-author graphs. The same workflow is API command `prepare_source` and, headless:
+
+```sh
+cliptit-studio --command '{"command":"prepare_source","url":"https://www.twitch.tv/videos/ID"}' --wait --save stream.cliptit.json
+```
+
+The preflight checks dependencies and models before any download or decoding. When something is missing, the preparation stops with status `needs_setup` and lists each dependency group and model download with its size and license. Nothing installs or downloads until you agree in the dialog, or pass `install_dependencies` and `allow_model_download` to `retry_preparation`. Use `allow_partial` to run only the stages that are ready.
+
+Each stage runs as an ordinary cancellable job. Stage status, job progress, partial failures, and a result summary appear in the dialog and in `get_status` under `preparations`. `cancel_preparation` stops the workflow and its jobs. `retry_preparation` reruns only unfinished stages on the same source; it refuses after the source changes. Completed results for the same link, media file, clock, and model are reused, so a retry does not download the VOD again or repeat full-length inference.
+
+Transcription uses the native GGUF helper. The preparation and plain transcription or audio-class jobs select a validated local model: the saved choice, or the best model found under the model roots. Roots are `<app data>/models`, `CLIPTIT_MODEL_DIRS`, folders added with `add_model_root`, the HEX model folder, the pinned Hugging Face cache repositories, and the TF Hub cache. Discovery uses fixed depth and entry limits and reads GGUF metadata (`general.architecture`, `stt.variant`) or the YAMNet SavedModel layout. A Parakeet request never runs Cohere weights. `list_models` and `select_model` show and change the choice. Consented downloads use pinned HTTPS sources, staging files, size and SHA-256 checks for GGUF files, and a free-space check.
+
 ## Media adapters
 
 Use a Python environment for only the adapters you need:
@@ -101,7 +115,7 @@ Native transcription runs `cliptit-asr` with a local GGUF file. It supports Para
 
 The optional Python adapters also support NeMo Parakeet and the current Transformers Cohere models. They require separate extras and large local model dependencies. [Helper setup](docs/helpers.md), [native ASR and model references](docs/native-asr.md).
 
-Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, and `CLIPTIT_JOB_DIR`. These select installed programs and durable job storage. No commands execute through a shell.
+Environment overrides: `CLIPTIT_PYTHON`, `CLIPTIT_HELPER`, `CLIPTIT_ASR`, `CLIPTIT_JOB_DIR`, and `CLIPTIT_MODEL_DIRS`. These select installed programs, durable job storage, and extra model folders. No commands execute through a shell.
 
 ## Check
 
