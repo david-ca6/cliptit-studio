@@ -30,6 +30,7 @@ pub use models::{
 };
 pub use persistence::{Settings, default_settings_path};
 pub use recovery::{RECOVERY_FORMAT_VERSION, RecoveredArtifact, RecoveryEntry, RecoveryStatus};
+pub use setup::{BoundedCommandOutcome, run_bounded_command};
 pub use workflow::{
     DownloadState, Preparation, PreparationStageState, PreparationStatus, PrepareOptions,
     PrepareStage, StageStatus,

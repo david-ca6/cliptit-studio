@@ -1,12 +1,11 @@
-use cliptit_core::Snapshot;
+use cliptit_core::{BoundedCommandOutcome, Snapshot, run_bounded_command};
 use rune::{Pixels, Waker};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -384,6 +383,7 @@ pub(crate) struct ThumbnailStrip {
     visual_revision: u64,
     synced_visual_revision: u64,
     min_accepted_generation: u64,
+    min_status_generation: u64,
     observed_graph_w: Cell<f32>,
     last_viewport: Option<ViewportRequestKey>,
     pending_dispatch: Option<(ViewportRequestKey, Instant)>,
@@ -430,6 +430,7 @@ impl ThumbnailStrip {
             visual_revision: 0,
             synced_visual_revision: 0,
             min_accepted_generation: 0,
+            min_status_generation: 0,
             observed_graph_w: Cell::new(1320.0),
             last_viewport: None,
             pending_dispatch: None,
@@ -596,7 +597,20 @@ impl ThumbnailStrip {
             let (step_ms, slots) =
                 plan_slots(snapshot.project.duration_ms, start_ms, end_ms, graph_w);
             self.update_visible_protection(&slots);
-            Some((graph_w, start_ms, end_ms, step_ms, slots))
+            let viewport_key = ViewportRequestKey {
+                start_ms,
+                end_ms,
+                step_ms,
+                width_px: graph_w.round() as u32,
+            };
+            let viewport_changed = self.last_viewport != Some(viewport_key);
+            let first_for_source = self.last_viewport.is_none();
+            if !slots.is_empty() && viewport_changed && !first_for_source {
+                // Cancel stale viewport work and fence its Failed/Unavailable results
+                // before draining so old terminal errors cannot abort the new viewport.
+                self.cancel_viewport_work();
+            }
+            Some((viewport_key, viewport_changed, first_for_source, slots))
         } else {
             self.protected_frames.clear();
             None
@@ -611,7 +625,7 @@ impl ThumbnailStrip {
         let Some(source) = self.source.clone() else {
             return self.finish_sync(changed);
         };
-        let Some((graph_w, start_ms, end_ms, step_ms, slots)) = planned else {
+        let Some((viewport_key, viewport_changed, first_for_source, slots)) = planned else {
             return self.finish_sync(changed);
         };
         if slots.is_empty() {
@@ -621,25 +635,13 @@ impl ThumbnailStrip {
             self.update_visible_protection(&slots);
         }
 
-        let viewport_key = ViewportRequestKey {
-            start_ms,
-            end_ms,
-            step_ms,
-            width_px: graph_w.round() as u32,
-        };
-        let viewport_changed = self.last_viewport != Some(viewport_key);
-        let first_for_source = self.last_viewport.is_none();
-
         if viewport_changed {
             self.last_viewport = Some(viewport_key);
             if first_for_source || self.debounce.is_zero() {
                 self.pending_dispatch = None;
                 self.dispatch_missing(&source, &slots, waker);
             } else {
-                // Cancel stale zoom/pan decode work immediately and debounce new spawn slightly.
-                if let Some(worker) = &self.worker {
-                    worker.cancel_in_flight();
-                }
+                // Keep stale zoom/pan decode work cancelled and debounce the new spawn.
                 self.pending_dispatch = Some((viewport_key, Instant::now() + self.debounce));
             }
         } else if let Some((pending_key, deadline)) = self.pending_dispatch
@@ -672,6 +674,8 @@ impl ThumbnailStrip {
     pub(crate) fn shutdown(&mut self) {
         self.pending_dispatch = None;
         self.worker = None;
+        self.min_accepted_generation = 0;
+        self.min_status_generation = 0;
     }
 
     fn inspect_media_file_tracked(&mut self, path_str: &str) -> Result<(u64, u128), String> {
@@ -680,6 +684,13 @@ impl ThumbnailStrip {
             self.metadata_check_count += 1;
         }
         inspect_media_file(path_str)
+    }
+
+    fn cancel_viewport_work(&mut self) {
+        if let Some(worker) = &self.worker {
+            let fence = worker.cancel_in_flight();
+            self.min_status_generation = self.min_status_generation.max(fence);
+        }
     }
 
     fn clear_cache_and_cancel_in_flight(&mut self) {
@@ -691,7 +702,9 @@ impl ThumbnailStrip {
         self.access_clock.set(0);
 
         if let Some(worker) = &self.worker {
-            self.min_accepted_generation = worker.cancel_in_flight();
+            let fence = worker.cancel_in_flight();
+            self.min_accepted_generation = fence;
+            self.min_status_generation = fence;
         }
     }
 
@@ -777,17 +790,19 @@ impl ThumbnailStrip {
             }
         }
         if missing.is_empty() {
+            self.cancel_viewport_work();
             return;
         }
         let worker = self
             .worker
             .get_or_insert_with(|| ThumbnailWorker::spawn(self.extractor.clone()));
-        worker.submit(DecodeBatch {
+        let generation = worker.submit(DecodeBatch {
             generation: 0,
             source: source.clone(),
             timestamps_ms: missing,
             waker: waker.cloned(),
         });
+        self.min_status_generation = self.min_status_generation.max(generation);
     }
 
     fn drain_worker(&mut self) -> bool {
@@ -803,58 +818,61 @@ impl ThumbnailStrip {
         }
         let mut changed = false;
         for result in results {
-            match result {
-                DecodeResult::Frame {
-                    generation,
-                    source,
-                    time_ms,
-                    rgba,
-                } => {
-                    if generation < self.min_accepted_generation
-                        || self.source.as_ref() != Some(&source)
-                    {
-                        continue;
-                    }
-                    if rgba.len() != THUMB_RGBA_BYTES {
-                        continue;
-                    }
-                    let pixels = Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, rgba);
-                    self.insert_frame(time_ms, pixels);
-                    changed = true;
-                }
-                DecodeResult::Failed {
-                    generation,
-                    source,
-                    time_ms,
-                } => {
-                    if generation < self.min_accepted_generation
-                        || self.source.as_ref() != Some(&source)
-                    {
-                        continue;
-                    }
-                    if self.failed.len() < MAX_FAILED_TIMESTAMPS {
-                        self.failed.insert(time_ms);
-                    }
-                }
-                DecodeResult::Unavailable {
-                    generation,
-                    source,
-                    reason,
-                } => {
-                    if generation < self.min_accepted_generation
-                        || self.source.as_ref() != Some(&source)
-                    {
-                        continue;
-                    }
-                    if self.frames.is_empty() {
-                        self.status = StripStatus::Unavailable(reason);
-                        self.visual_revision = self.visual_revision.wrapping_add(1);
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.apply_decode_result(result);
         }
         changed
+    }
+
+    fn apply_decode_result(&mut self, result: DecodeResult) -> bool {
+        let min_status_generation = self.min_accepted_generation.max(self.min_status_generation);
+        match result {
+            DecodeResult::Frame {
+                generation,
+                source,
+                time_ms,
+                rgba,
+            } => {
+                if generation < self.min_accepted_generation
+                    || self.source.as_ref() != Some(&source)
+                {
+                    return false;
+                }
+                if rgba.len() != THUMB_RGBA_BYTES {
+                    return false;
+                }
+                let pixels = Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, rgba);
+                self.insert_frame(time_ms, pixels);
+                true
+            }
+            DecodeResult::Failed {
+                generation,
+                source,
+                time_ms,
+            } => {
+                if generation < min_status_generation || self.source.as_ref() != Some(&source) {
+                    return false;
+                }
+                if self.failed.len() < MAX_FAILED_TIMESTAMPS {
+                    self.failed.insert(time_ms);
+                }
+                false
+            }
+            DecodeResult::Unavailable {
+                generation,
+                source,
+                reason,
+            } => {
+                if generation < min_status_generation || self.source.as_ref() != Some(&source) {
+                    return false;
+                }
+                if self.frames.is_empty() {
+                    self.status = StripStatus::Unavailable(reason);
+                    self.visual_revision = self.visual_revision.wrapping_add(1);
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     fn insert_frame(&mut self, time_ms: u64, pixels: Pixels) {
@@ -908,7 +926,6 @@ impl ThumbnailStrip {
         self.shutdown();
         self.extractor = extractor;
         self.debounce = debounce;
-        self.min_accepted_generation = 0;
     }
 }
 
@@ -1008,6 +1025,16 @@ fn run_ffmpeg_frame(
     time_ms: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<FrameOutcome> {
+    run_ffmpeg_frame_with_timeout(ffmpeg, media_path, time_ms, EXTRACT_TIMEOUT, cancelled)
+}
+
+fn run_ffmpeg_frame_with_timeout(
+    ffmpeg: &Path,
+    media_path: &str,
+    time_ms: u64,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<FrameOutcome> {
     if cancelled() {
         return None;
     }
@@ -1038,104 +1065,49 @@ fn run_ffmpeg_frame(
     ];
 
     let mut command = Command::new(ffmpeg);
-    command
-        .args(args)
-        .arg("pipe:1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).arg("pipe:1");
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Some(FrameOutcome::MissingFfmpeg);
+    match run_bounded_command(
+        command,
+        timeout,
+        CANCEL_POLL_INTERVAL,
+        THUMB_RGBA_BYTES + 1,
+        8 * 1024,
+        cancelled,
+    ) {
+        BoundedCommandOutcome::Cancelled => None,
+        BoundedCommandOutcome::TimedOut => Some(FrameOutcome::Failed),
+        BoundedCommandOutcome::SpawnError(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some(FrameOutcome::MissingFfmpeg)
         }
-        Err(_) => return Some(FrameOutcome::Failed),
-    };
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-
-    // Drain stdout and stderr concurrently so FFmpeg can never deadlock on a full pipe,
-    // while the current thread polls cancellation and timeout and kills the child on demand.
-    let mut out_bytes = Vec::with_capacity(THUMB_RGBA_BYTES);
-    let mut err_bytes = Vec::new();
-    let mut timed_out_or_cancelled = false;
-
-    let status = thread::scope(|scope| {
-        let out_handle = scope.spawn(|| {
-            let mut buf = Vec::with_capacity(THUMB_RGBA_BYTES);
-            if let Some(mut reader) = stdout.take() {
-                let mut limited = reader.by_ref().take((THUMB_RGBA_BYTES + 1) as u64);
-                let _ = limited.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_handle = scope.spawn(|| {
-            let mut buf = Vec::new();
-            if let Some(mut reader) = stderr.take() {
-                let mut limited = reader.by_ref().take(8 * 1024);
-                let _ = limited.read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        let deadline = Instant::now() + EXTRACT_TIMEOUT;
-        let exit = loop {
+        BoundedCommandOutcome::SpawnError(_) => Some(FrameOutcome::Failed),
+        BoundedCommandOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        } => {
             if cancelled() {
-                timed_out_or_cancelled = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                return None;
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out_or_cancelled = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    thread::sleep(CANCEL_POLL_INTERVAL);
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
+            if stdout.len() == THUMB_RGBA_BYTES {
+                return Some(FrameOutcome::Frame(Arc::from(stdout)));
             }
-        };
 
-        out_bytes = out_handle.join().unwrap_or_default();
-        err_bytes = err_handle.join().unwrap_or_default();
-        exit
-    });
+            let stderr_text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+            if stderr_text.contains("does not contain any stream")
+                || stderr_text.contains("matches no streams")
+                || stderr_text.contains("no video")
+            {
+                return Some(FrameOutcome::NoVideoTrack);
+            }
 
-    if cancelled() {
-        return None;
+            if status.success() && stdout.is_empty() && time_ms == 0 {
+                return Some(FrameOutcome::NoVideoTrack);
+            }
+
+            Some(FrameOutcome::Failed)
+        }
     }
-    if timed_out_or_cancelled {
-        return Some(FrameOutcome::Failed);
-    }
-
-    if out_bytes.len() == THUMB_RGBA_BYTES {
-        return Some(FrameOutcome::Frame(Arc::from(out_bytes)));
-    }
-
-    let stderr_text = String::from_utf8_lossy(&err_bytes).to_ascii_lowercase();
-    if stderr_text.contains("does not contain any stream")
-        || stderr_text.contains("matches no streams")
-        || stderr_text.contains("no video")
-    {
-        return Some(FrameOutcome::NoVideoTrack);
-    }
-
-    if status.is_some_and(|s| s.success()) && out_bytes.is_empty() && time_ms == 0 {
-        return Some(FrameOutcome::NoVideoTrack);
-    }
-
-    Some(FrameOutcome::Failed)
 }
 
 #[cfg(test)]
@@ -2015,5 +1987,406 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canceled_viewport_terminal_results_are_fenced_while_same_source_frames_remain_cacheable() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-vp-fence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("viewport_fence.mp4");
+        std::fs::write(&media, b"viewport-fence-media-bytes").unwrap();
+
+        let (vp1_failed_tx, vp1_failed_rx) = mpsc::channel::<()>();
+        let vp1_failures = Arc::new(AtomicUsize::new(0));
+        let vp1_failures_ref = vp1_failures.clone();
+        let extractor: FrameExtractor = Arc::new(move |_path, time_ms, _dur, cancelled| {
+            if cancelled() {
+                return None;
+            }
+            if time_ms < 60_000 {
+                if vp1_failures_ref.fetch_add(1, Ordering::AcqRel) == 2 {
+                    let _ = vp1_failed_tx.send(());
+                }
+                return Some(FrameOutcome::Failed);
+            }
+            Some(FrameOutcome::Frame(solid_rgba(40, 190, 120)))
+        });
+
+        let engine = Engine::new(Project {
+            id: "vp-fence-proj".into(),
+            duration_ms: 600_000,
+            media_path: Some(media.to_string_lossy().into_owned()),
+            ..Project::default()
+        });
+        engine
+            .execute_json(serde_json::json!({
+                "command": "set_zoom",
+                "start_ms": 0,
+                "end_ms": 60_000
+            }))
+            .unwrap();
+        let snap_vp1 = engine.snapshot();
+
+        let mut strip = ThumbnailStrip::with_extractor(extractor, Duration::from_millis(40));
+        strip.observe_graph_width(720.0);
+
+        // 1. Dispatch viewport 1 (gen 1) and wait until its 3 failing probes queue Failed + Unavailable.
+        strip.sync(&snap_vp1, None);
+        vp1_failed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("viewport 1 should hit 3 failing probes");
+        // Give the worker a brief moment to enqueue the resulting Unavailable message.
+        thread::sleep(Duration::from_millis(20));
+
+        // 2. Switch to viewport 2 before draining viewport 1's Unavailable.
+        engine
+            .execute_json(serde_json::json!({
+                "command": "set_zoom",
+                "start_ms": 300_000,
+                "end_ms": 360_000
+            }))
+            .unwrap();
+        let snap_vp2 = engine.snapshot();
+        let (_, slots_vp2) = plan_slots(600_000, 300_000, 360_000, 720.0);
+
+        strip.sync(&snap_vp2, None);
+        assert_eq!(
+            strip.status(),
+            &StripStatus::Active,
+            "queued Unavailable from canceled viewport must not abort the new viewport"
+        );
+        assert!(
+            strip.failed.is_empty(),
+            "queued Failed timestamps from canceled viewport must be fenced"
+        );
+        assert!(
+            strip.pending_dispatch.is_some(),
+            "debounced viewport 2 dispatch must stay scheduled"
+        );
+        assert!(
+            strip.min_status_generation > 1,
+            "viewport cancellation must advance min_status_generation past gen 1"
+        );
+        assert_eq!(
+            strip.min_accepted_generation, 0,
+            "same-source pixel cache fence must stay at 0 across viewport cancellation"
+        );
+
+        // 3. Reproduce the exact post-drain / pre-cancel race window: gen-1 Failed and Unavailable
+        //    arrive on the next poll while viewport 2 is still debouncing, along with a late
+        //    same-source gen-1 Frame.
+        let same_source = strip.source.clone().expect("active source identity");
+        assert!(
+            !strip.apply_decode_result(DecodeResult::Failed {
+                generation: 1,
+                source: same_source.clone(),
+                time_ms: slots_vp2[0].sample_ms,
+            }),
+            "late Failed from canceled viewport must be rejected"
+        );
+        assert!(
+            strip.failed.is_empty(),
+            "late Failed from canceled viewport must not poison failed timestamps"
+        );
+        assert!(
+            !strip.apply_decode_result(DecodeResult::Unavailable {
+                generation: 1,
+                source: same_source.clone(),
+                reason: "Video thumbnails could not be decoded from this media file.".into(),
+            }),
+            "late Unavailable from canceled viewport must be rejected"
+        );
+        assert_eq!(
+            strip.status(),
+            &StripStatus::Active,
+            "late Unavailable must not lock strip into Unavailable before Retry"
+        );
+        assert!(
+            strip.apply_decode_result(DecodeResult::Frame {
+                generation: 1,
+                source: same_source.clone(),
+                time_ms: 12_000,
+                rgba: solid_rgba(15, 95, 210),
+            }),
+            "late valid pixel frame for the same source remains eligible for cache reuse"
+        );
+        assert!(strip.frames.contains_key(&12_000));
+
+        // 4. After debounce expires, viewport 2 dispatches and decodes without requiring Retry.
+        thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots_vp2.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(
+                Instant::now() < deadline,
+                "viewport 2 failed to decode after canceled viewport 1 error"
+            );
+            strip.sync(&snap_vp2, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(strip.status(), &StripStatus::Active);
+        assert_eq!(
+            first_pixel_rgba(strip.pixels_for_slot(&slots_vp2[0]).unwrap()),
+            [40, 190, 120, 255]
+        );
+
+        // 5. Explicit retry still advances min_accepted_generation and rejects stale frames too.
+        let pre_retry_gen = strip.min_status_generation;
+        assert!(strip.retry(&snap_vp2, None));
+        assert!(
+            strip.min_accepted_generation > pre_retry_gen,
+            "retry must advance source/frame generation fence"
+        );
+        assert!(
+            !strip.apply_decode_result(DecodeResult::Frame {
+                generation: pre_retry_gen,
+                source: same_source,
+                time_ms: 12_000,
+                rgba: solid_rgba(15, 95, 210),
+            }),
+            "stale frame from before retry must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct LauncherTestDir {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LauncherTestDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cliptit-thumb-launcher-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn write_executable(&self, name: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let script = self.path.join(name);
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LauncherTestDir {
+        fn drop(&mut self) {
+            for name in ["launcher.pid", "descendant.pid"] {
+                if let Ok(pid) = std::fs::read_to_string(self.path.join(name)) {
+                    let pid = pid.trim();
+                    if !pid.is_empty() {
+                        let _ = Command::new("/bin/kill")
+                            .args(["-9", pid])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: &str) -> bool {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .is_ok_and(|output| {
+                let stat = String::from_utf8_lossy(&output.stdout);
+                output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+    }
+
+    #[cfg(unix)]
+    fn wait_for_file(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "expected {} to appear",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_stopped(path: &Path) {
+        let pid = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("failed reading {}: {err}", path.display()));
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "empty pid in {}", path.display());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unix_pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "leaked process pid={pid} from {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_launcher_parent_exit_with_sleeping_descendant_does_not_hang_or_leak() {
+        // Case A: parent launcher exits immediately while sleeping descendant retains stdout.
+        let dir_stdout = LauncherTestDir::new("parent-exit-stdout");
+        let launcher_stdout = dir_stdout.write_executable(
+            "fake_ffmpeg_stdout.sh",
+            "#!/bin/sh\nd=\"${0%/*}\"\nsleep 30 2>/dev/null &\necho $! > \"$d/descendant.pid\"\nexit 1\n",
+        );
+        let started = Instant::now();
+        let outcome = run_ffmpeg_frame_with_timeout(
+            &launcher_stdout,
+            "dummy.mp4",
+            1_000,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        assert!(matches!(outcome, Some(FrameOutcome::Failed)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stdout-retaining descendant stalled extraction for {:?}",
+            started.elapsed()
+        );
+        assert_pid_stopped(&dir_stdout.path.join("descendant.pid"));
+
+        // Case B: parent launcher exits immediately while sleeping descendant retains stderr.
+        let dir_stderr = LauncherTestDir::new("parent-exit-stderr");
+        let launcher_stderr = dir_stderr.write_executable(
+            "fake_ffmpeg_stderr.sh",
+            "#!/bin/sh\nd=\"${0%/*}\"\nsleep 30 >/dev/null &\necho $! > \"$d/descendant.pid\"\nexit 1\n",
+        );
+        let started = Instant::now();
+        let outcome = run_ffmpeg_frame_with_timeout(
+            &launcher_stderr,
+            "dummy.mp4",
+            1_000,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        assert!(matches!(outcome, Some(FrameOutcome::Failed)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stderr-retaining descendant stalled extraction for {:?}",
+            started.elapsed()
+        );
+        assert_pid_stopped(&dir_stderr.path.join("descendant.pid"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_launcher_timeout_and_shutdown_stop_descendants_promptly() {
+        const HANGING_LAUNCHER: &str = "#!/bin/sh\nd=\"${0%/*}\"\necho $$ > \"$d/launcher.pid\"\nsleep 30 &\necho $! > \"$d/descendant.pid\"\n: > \"$d/ready\"\nsleep 30\n";
+
+        // Subcase A: extraction timeout stops both launcher and sleeping descendant promptly.
+        let dir_timeout = LauncherTestDir::new("timeout");
+        let launcher_timeout =
+            dir_timeout.write_executable("fake_ffmpeg_timeout.sh", HANGING_LAUNCHER);
+        let started = Instant::now();
+        let outcome = run_ffmpeg_frame_with_timeout(
+            &launcher_timeout,
+            "dummy.mp4",
+            1_000,
+            Duration::from_millis(600),
+            &|| false,
+        );
+        assert!(matches!(outcome, Some(FrameOutcome::Failed)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            dir_timeout.path.join("ready").exists(),
+            "launcher should have spawned its sleeping descendant before timeout"
+        );
+        assert_pid_stopped(&dir_timeout.path.join("launcher.pid"));
+        assert_pid_stopped(&dir_timeout.path.join("descendant.pid"));
+
+        // Subcase B: cancellation flag stops launcher and descendant promptly without hanging.
+        let dir_cancel = LauncherTestDir::new("cancel");
+        let launcher_cancel =
+            dir_cancel.write_executable("fake_ffmpeg_cancel.sh", HANGING_LAUNCHER);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let launcher_bg = launcher_cancel.clone();
+        let handle = thread::spawn(move || {
+            run_ffmpeg_frame_with_timeout(
+                &launcher_bg,
+                "dummy.mp4",
+                1_000,
+                EXTRACT_TIMEOUT,
+                &|| cancel_bg.load(Ordering::Acquire),
+            )
+        });
+        wait_for_file(&dir_cancel.path.join("ready"));
+        let started = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let outcome = handle.join().unwrap();
+        assert!(
+            outcome.is_none(),
+            "cancelled call must return None: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+        assert_pid_stopped(&dir_cancel.path.join("launcher.pid"));
+        assert_pid_stopped(&dir_cancel.path.join("descendant.pid"));
+
+        // Subcase C: ThumbnailStrip::shutdown() (called by on_quit) joins worker promptly
+        // and cleans up both launcher and descendant processes.
+        let dir_shutdown = LauncherTestDir::new("shutdown");
+        let launcher_shutdown =
+            dir_shutdown.write_executable("fake_ffmpeg_shutdown.sh", HANGING_LAUNCHER);
+        let media = dir_shutdown.path.join("clip.mp4");
+        std::fs::write(&media, b"shutdown-regression-media").unwrap();
+        let launcher_ref = Arc::new(launcher_shutdown);
+        let extractor: FrameExtractor = Arc::new(move |path, time_ms, _dur, cancelled| {
+            run_ffmpeg_frame_with_timeout(&launcher_ref, path, time_ms, EXTRACT_TIMEOUT, cancelled)
+        });
+        let snap = Engine::new(Project {
+            id: "shutdown-proj".into(),
+            duration_ms: 60_000,
+            media_path: Some(media.to_string_lossy().into_owned()),
+            ..Project::default()
+        })
+        .snapshot();
+        let mut strip = ThumbnailStrip::with_extractor(extractor, Duration::ZERO);
+        strip.observe_graph_width(720.0);
+        strip.sync(&snap, None);
+        wait_for_file(&dir_shutdown.path.join("ready"));
+
+        let started = Instant::now();
+        strip.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "ThumbnailStrip::shutdown took {:?}",
+            started.elapsed()
+        );
+        assert_pid_stopped(&dir_shutdown.path.join("launcher.pid"));
+        assert_pid_stopped(&dir_shutdown.path.join("descendant.pid"));
     }
 }

@@ -80,12 +80,7 @@ impl Engine {
                 }
             }
         };
-        #[cfg(unix)]
-        // A wrapper can exit while descendants still hold its output pipes.
-        // This group was created for this check; no editor process shares it.
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
+        kill_process_group(child.id());
         // Return a timeout or cancellation now. The readers stop at EOF.
         let status = status?;
         let output = output_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -117,21 +112,263 @@ impl Engine {
     }
 }
 
+/// Result of running a single short-lived external command with process-group
+/// cleanup, bounded stdout/stderr capture, timeout, and cancellation.
+#[derive(Debug)]
+pub enum BoundedCommandOutcome {
+    Completed {
+        status: std::process::ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    Cancelled,
+    TimedOut,
+    SpawnError(std::io::Error),
+}
+
+enum PipeWaitResult {
+    Data(Vec<u8>),
+    Cancelled,
+    TimedOut,
+}
+
+/// Run an isolated command with bounded stdout/stderr pipes, a wall-clock
+/// deadline, and active cancellation polling both before and after the direct
+/// child exits. On Unix, runs the command in its own process group and kills
+/// that group on exit, timeout, or cancellation so descendants cannot keep
+/// output pipes open.
+pub fn run_bounded_command(
+    mut command: Command,
+    timeout: Duration,
+    poll_interval: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> BoundedCommandOutcome {
+    if cancelled() {
+        return BoundedCommandOutcome::Cancelled;
+    }
+    let poll_interval = poll_interval.max(Duration::from_millis(1));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return BoundedCommandOutcome::SpawnError(error),
+    };
+    let child_pid = child.id();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let out_handle = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let _ = out_tx.send(read_bounded_limit(pipe, max_stdout));
+        })
+    });
+    let err_handle = child.stderr.take().map(|pipe| {
+        thread::spawn(move || {
+            let _ = err_tx.send(read_bounded_limit(pipe, max_stderr));
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancelled() {
+            kill_group(&mut child);
+            let _ = child.wait();
+            return BoundedCommandOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    return BoundedCommandOutcome::TimedOut;
+                };
+                if remaining.is_zero() {
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    return BoundedCommandOutcome::TimedOut;
+                }
+                thread::sleep(poll_interval.min(remaining));
+            }
+            Err(error) => {
+                kill_group(&mut child);
+                let _ = child.wait();
+                return BoundedCommandOutcome::SpawnError(error);
+            }
+        }
+    };
+
+    // A launcher can exit while descendants still hold stdout or stderr.
+    // Kill the isolated process group now so in-group descendants close their
+    // pipe ends promptly instead of stalling output collection or shutdown.
+    kill_process_group(child_pid);
+
+    if cancelled() {
+        return BoundedCommandOutcome::Cancelled;
+    }
+
+    let stdout = if out_handle.is_some() {
+        match wait_for_pipe_output(&out_rx, deadline, poll_interval, cancelled) {
+            PipeWaitResult::Data(bytes) => bytes,
+            PipeWaitResult::Cancelled => {
+                kill_process_group(child_pid);
+                return BoundedCommandOutcome::Cancelled;
+            }
+            PipeWaitResult::TimedOut => {
+                kill_process_group(child_pid);
+                return BoundedCommandOutcome::TimedOut;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let stderr = if err_handle.is_some() {
+        match wait_for_pipe_output(&err_rx, deadline, poll_interval, cancelled) {
+            PipeWaitResult::Data(bytes) => bytes,
+            PipeWaitResult::Cancelled => {
+                kill_process_group(child_pid);
+                return BoundedCommandOutcome::Cancelled;
+            }
+            PipeWaitResult::TimedOut => {
+                kill_process_group(child_pid);
+                return BoundedCommandOutcome::TimedOut;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if let Some(handle) = out_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = err_handle {
+        let _ = handle.join();
+    }
+
+    BoundedCommandOutcome::Completed {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn wait_for_pipe_output(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    poll_interval: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> PipeWaitResult {
+    loop {
+        match rx.try_recv() {
+            Ok(bytes) => return PipeWaitResult::Data(bytes),
+            Err(mpsc::TryRecvError::Disconnected) => return PipeWaitResult::Data(Vec::new()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if cancelled() {
+            return PipeWaitResult::Cancelled;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return PipeWaitResult::TimedOut;
+        };
+        if remaining.is_zero() {
+            return PipeWaitResult::TimedOut;
+        }
+        match rx.recv_timeout(poll_interval.min(remaining)) {
+            Ok(bytes) => return PipeWaitResult::Data(bytes),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return PipeWaitResult::Data(Vec::new()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 fn cancelled() -> CoreError {
     CoreError::new(ErrorCode::Io, "The setup check was cancelled")
 }
 
-fn kill_group(child: &mut std::process::Child) {
+fn kill_process_group(pid: u32) {
     #[cfg(unix)]
-    // SAFETY: this check created the group for this child only.
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    if let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: callers created an isolated process group with PGID == pid
+        // via CommandExt::process_group(0), so -pgid targets only that child
+        // and its descendants.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
 }
 
 fn read_bounded(reader: impl Read) -> Vec<u8> {
+    read_bounded_limit(reader, 64 * 1024 + 1)
+}
+
+fn read_bounded_limit(reader: impl Read, limit: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let _ = reader.take(64 * 1024 + 1).read_to_end(&mut bytes);
+    let _ = reader.take(limit as u64).read_to_end(&mut bytes);
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn wait_for_pipe_output_honors_timeout_when_pipe_stays_open() {
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+        let started = Instant::now();
+        let result = wait_for_pipe_output(
+            &rx,
+            started + Duration::from_millis(60),
+            Duration::from_millis(10),
+            &|| false,
+        );
+        assert!(matches!(result, PipeWaitResult::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "pipe timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_for_pipe_output_honors_cancellation_when_pipe_stays_open() {
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = wait_for_pipe_output(
+            &rx,
+            started + Duration::from_secs(5),
+            Duration::from_millis(10),
+            &|| cancel.load(Ordering::Acquire),
+        );
+        trigger.join().unwrap();
+        assert!(matches!(result, PipeWaitResult::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "pipe cancellation took {:?}",
+            started.elapsed()
+        );
+    }
 }
