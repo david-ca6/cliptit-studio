@@ -114,6 +114,8 @@ pub enum Command {
     ClearSelection,
     /// Omit `end_ms` (or repeat `start_ms`) for a point marker.
     AddMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         start_ms: u64,
         #[serde(default)]
         end_ms: Option<u64>,
@@ -125,6 +127,8 @@ pub enum Command {
     /// Omitted fields keep their value. `start_ms` alone moves the marker and keeps
     /// its length. `"color": null` clears the color.
     UpdateMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         id: String,
         #[serde(default)]
         start_ms: Option<u64>,
@@ -140,6 +144,8 @@ pub enum Command {
         color: Option<Option<String>>,
     },
     DeleteMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         id: String,
     },
     Search {
@@ -308,6 +314,9 @@ pub struct Timeline {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
+    /// Process-local project instance, advanced even when reloading the same ID.
+    #[serde(default)]
+    pub project_generation: u64,
     pub project: Project,
     pub transport: Transport,
     pub timeline: Timeline,
@@ -329,6 +338,8 @@ pub struct Snapshot {
 /// Lightweight polling data. The project arrays are cloned only by `snapshot`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EngineStatus {
+    #[serde(default)]
+    pub project_generation: u64,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
@@ -452,6 +463,7 @@ impl State {
     fn snapshot(&mut self) -> Snapshot {
         self.refresh_transport();
         Snapshot {
+            project_generation: self.generation,
             project: self.project.clone(),
             transport: self.transport.clone(),
             timeline: self.timeline,
@@ -474,6 +486,7 @@ impl State {
     fn status(&mut self) -> EngineStatus {
         self.refresh_transport();
         EngineStatus {
+            project_generation: self.generation,
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
@@ -889,6 +902,27 @@ impl Engine {
     fn execute_locked(&self, command: Command) -> Result<Value, CoreError> {
         let mut state = self.lock();
         state.refresh_transport();
+        let expected_generation = match &command {
+            Command::AddMarker {
+                expected_generation,
+                ..
+            }
+            | Command::UpdateMarker {
+                expected_generation,
+                ..
+            }
+            | Command::DeleteMarker {
+                expected_generation,
+                ..
+            } => *expected_generation,
+            _ => None,
+        };
+        if expected_generation.is_some_and(|generation| generation != state.generation) {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The project was replaced. Open the marker editor again.",
+            ));
+        }
         match command {
             Command::NewProject {
                 title,
@@ -1023,6 +1057,7 @@ impl Engine {
                 end_ms,
                 label,
                 color,
+                ..
             } => {
                 let end_ms = end_ms.unwrap_or(start_ms);
                 let color = normalize_color(color);
@@ -1050,6 +1085,7 @@ impl Engine {
                 end_ms,
                 label,
                 color,
+                ..
             } => {
                 let duration_ms = state.project.duration_ms;
                 let marker = state
@@ -1071,12 +1107,18 @@ impl Engine {
                     (None, Some(end)) => (marker.start_ms, end),
                     (None, None) => (marker.start_ms, marker.end_ms),
                 };
-                let label = label.unwrap_or_else(|| marker.label.clone());
                 let color = match color {
                     Some(color) => normalize_color(color),
                     None => marker.color.clone(),
                 };
-                validate_marker_fields(start_ms, end_ms, &label, color.as_deref(), duration_ms)?;
+                validate_marker_fields(
+                    start_ms,
+                    end_ms,
+                    label.as_deref().unwrap_or(""),
+                    color.as_deref(),
+                    duration_ms,
+                )?;
+                let label = label.unwrap_or_else(|| marker.label.clone());
                 *marker = Marker {
                     id,
                     start_ms,
@@ -1086,7 +1128,7 @@ impl Engine {
                 };
                 state.touch_project();
             }
-            Command::DeleteMarker { id } => {
+            Command::DeleteMarker { id, .. } => {
                 let index = state
                     .project
                     .markers

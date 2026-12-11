@@ -785,6 +785,7 @@ fn selection_markers_and_zoom_share_validation() {
     let engine = Engine::new(small_project());
     let marker = engine
         .execute(Command::AddMarker {
+            expected_generation: None,
             start_ms: 2_000,
             end_ms: Some(4_000),
             label: "Reveal".into(),
@@ -814,6 +815,7 @@ fn selection_markers_and_zoom_share_validation() {
     assert!(
         engine
             .execute(Command::UpdateMarker {
+                expected_generation: None,
                 id: id.clone(),
                 start_ms: Some(2_000),
                 end_ms: Some(12_000),
@@ -823,7 +825,12 @@ fn selection_markers_and_zoom_share_validation() {
             .is_err()
     );
     assert_eq!(engine.snapshot().project.markers[0].label, "Reveal");
-    engine.execute(Command::DeleteMarker { id }).unwrap();
+    engine
+        .execute(Command::DeleteMarker {
+            id,
+            expected_generation: None,
+        })
+        .unwrap();
     assert!(engine.snapshot().project.markers.is_empty());
     assert!(
         engine
@@ -833,6 +840,62 @@ fn selection_markers_and_zoom_share_validation() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn legacy_marker_labels_survive_loading_resaving_and_other_field_edits() {
+    let dir = TestDir::new();
+    for (index, label) in ["a\nb".to_owned(), "x".repeat(501)].into_iter().enumerate() {
+        let mut project = small_project();
+        project.markers = vec![cliptit_core::Marker {
+            id: "legacy".into(),
+            start_ms: 1,
+            end_ms: 2,
+            label: label.clone(),
+            color: None,
+        }];
+        let path = dir.path(&format!("legacy-{index}.json"));
+        project.save(&path).unwrap();
+        let engine = Engine::new(Project::load(&path).unwrap());
+        engine
+            .execute_json(json!({"command":"update_marker","id":"legacy","color":"#71DED5"}))
+            .unwrap();
+        let edited = engine.snapshot().project;
+        assert_eq!(edited.markers[0].label, label);
+        assert_eq!(edited.markers[0].color.as_deref(), Some("#71DED5"));
+        edited.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap(), edited);
+        assert!(
+            engine
+                .execute_json(json!({"command":"update_marker","id":"legacy","label":label}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn marker_commands_reject_a_replaced_project_instance_under_the_lock() {
+    let engine = Engine::demo();
+    let opened = engine.snapshot();
+    let marker_id = opened.project.markers[0].id.clone();
+    engine
+        .execute_json(
+            json!({"command":"import_project","project":opened.project,"discard_unsaved":true}),
+        )
+        .unwrap();
+    let reloaded = engine.snapshot();
+    assert_ne!(opened.project_generation, reloaded.project_generation);
+    for command in [
+        json!({"command":"add_marker","start_ms":1,"expected_generation":opened.project_generation}),
+        json!({"command":"update_marker","id":marker_id,"label":"Stale draft","expected_generation":opened.project_generation}),
+        json!({"command":"delete_marker","id":marker_id,"expected_generation":opened.project_generation}),
+    ] {
+        assert_eq!(
+            engine.execute_json(command).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(engine.snapshot().project, reloaded.project);
+    }
 }
 
 #[test]
@@ -1137,6 +1200,7 @@ fn lightweight_status_distinguishes_project_changes_from_transport_changes() {
     assert_eq!(after.project_revision, before.project_revision);
     engine
         .execute(Command::AddMarker {
+            expected_generation: None,
             start_ms: 100,
             end_ms: Some(200),
             label: "New".into(),

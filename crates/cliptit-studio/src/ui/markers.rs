@@ -21,6 +21,7 @@ pub(super) const MARKER_COLORS: [(Option<&str>, &str); 7] = [
 /// The marker being created (`id: None`) or edited.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarkerDraft {
+    pub(super) project_generation: u64,
     pub(super) id: Option<String>,
     pub(super) start_ms: u64,
     pub(super) end_ms: u64,
@@ -75,6 +76,7 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
     open(
         s,
         MarkerDraft {
+            project_generation: s.snapshot.project_generation,
             id: None,
             start_ms,
             end_ms,
@@ -91,6 +93,7 @@ pub(super) fn open_edit(s: &mut State, id: &str, tx: &mut Tx) {
         return;
     };
     let draft = MarkerDraft {
+        project_generation: s.snapshot.project_generation,
         id: Some(marker.id.clone()),
         start_ms: marker.start_ms,
         end_ms: marker.end_ms,
@@ -120,10 +123,18 @@ pub(super) fn commit(s: &mut State) {
     let Some(draft) = s.marker_draft.clone() else {
         return;
     };
+    let unchanged_label = draft.id.as_ref().is_some_and(|id| {
+        s.snapshot
+            .project
+            .markers
+            .iter()
+            .any(|marker| marker.id == *id && marker.label == s.marker_text.text)
+    });
     let label = s.marker_text.text.trim().to_owned();
-    let command = match &draft.id {
+    let mut command = match &draft.id {
         None => json!({
             "command": "add_marker",
+            "expected_generation": draft.project_generation,
             "start_ms": draft.start_ms,
             "end_ms": draft.end_ms,
             "label": label,
@@ -131,11 +142,16 @@ pub(super) fn commit(s: &mut State) {
         }),
         Some(id) => json!({
             "command": "update_marker",
+            "expected_generation": draft.project_generation,
             "id": id,
             "label": label,
             "color": draft.color,
         }),
     };
+    // An unchanged legacy label must not be revalidated as new input.
+    if unchanged_label && let Some(fields) = command.as_object_mut() {
+        fields.remove("label");
+    }
     if s.try_dispatch(command) {
         s.notice = if draft.id.is_some() {
             "Marker updated".into()
@@ -150,10 +166,15 @@ pub(super) fn commit(s: &mut State) {
 }
 
 fn delete(s: &mut State) {
-    let Some(id) = s.marker_draft.as_ref().and_then(|draft| draft.id.clone()) else {
+    let Some(draft) = s.marker_draft.as_ref() else {
         return;
     };
-    if s.try_dispatch(json!({"command":"delete_marker","id":id})) {
+    let Some(id) = draft.id.clone() else {
+        return;
+    };
+    if s.try_dispatch(
+        json!({"command":"delete_marker","id":id,"expected_generation":draft.project_generation}),
+    ) {
         s.notice = "Marker deleted".into();
         close(s);
     }

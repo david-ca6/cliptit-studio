@@ -391,7 +391,7 @@ struct State {
     error: Option<String>,
     notice: String,
     last_follow_key: String,
-    last_project: String,
+    last_project_generation: u64,
     marker_in: Option<u64>,
     /// The marker the marker editor creates or changes.
     marker_draft: Option<markers::MarkerDraft>,
@@ -424,7 +424,7 @@ impl State {
         };
         Self {
             saved_settings: snapshot.settings.clone(),
-            last_project: snapshot.project.id.clone(),
+            last_project_generation: snapshot.project_generation,
             engine: boot.engine,
             snapshot,
             server: boot.server,
@@ -650,6 +650,7 @@ impl State {
             self.snapshot.settings = status.settings;
             self.snapshot.jobs = status.jobs;
             self.snapshot.revision = status.revision;
+            self.snapshot.project_generation = status.project_generation;
             self.snapshot.project_path = status.project_path;
             self.snapshot.dirty = status.dirty;
             self.snapshot.recovery = status.recovery;
@@ -741,8 +742,8 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         || previous_time != s.snapshot.transport.position_ms;
     changed |= s.poll_setup_check();
     changed |= s.poll_dependency_install();
-    if s.last_project != s.snapshot.project.id {
-        s.last_project = s.snapshot.project.id.clone();
+    if s.last_project_generation != s.snapshot.project_generation {
+        s.last_project_generation = s.snapshot.project_generation;
         s.marker_in = None;
         transport_keys::release(s);
         markers::close(s);
@@ -1564,6 +1565,52 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!((range.start_ms, range.end_ms), (42_123, 45_000));
+    }
+
+    #[test]
+    fn marker_editor_preserves_legacy_text_when_only_color_changes() {
+        for label in ["a\nb".to_owned(), "x".repeat(501)] {
+            let mut project = Engine::demo().snapshot().project;
+            project.markers[0].label = label.clone();
+            let marker_id = project.markers[0].id.clone();
+            let mut rt = runtime_with(Engine::new(project), 1480.0, 940.0);
+            rt.update(move |state, tx| markers::open_edit(state, &marker_id, tx));
+            rt.frame(0.016);
+            click(&mut rt, "marker-color-1");
+            click(&mut rt, "marker-save");
+            let marker = &rt.state.engine.snapshot().project.markers[0];
+            assert_eq!(marker.label, label);
+            assert_eq!(marker.color.as_deref(), Some("#F07167"));
+            assert!(rt.state.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn marker_drafts_cannot_save_or_delete_after_a_same_id_project_reload() {
+        for delete in [false, true] {
+            let mut rt = runtime(1480.0, 940.0);
+            let marker_id = rt.state.snapshot.project.markers[0].id.clone();
+            rt.update(move |state, tx| markers::open_edit(state, &marker_id, tx));
+            rt.frame(0.016);
+            rt.state.marker_text = TextEdit::new("Stale draft");
+            let reloaded = rt.state.engine.snapshot().project;
+            // Replace through the API without giving the UI another poll first.
+            rt.state
+                .engine
+                .execute_json(
+                    json!({"command":"import_project","project":reloaded,"discard_unsaved":true}),
+                )
+                .unwrap();
+            if delete {
+                click(&mut rt, "marker-delete");
+            } else {
+                markers::commit(&mut rt.state);
+            }
+            assert_eq!(rt.state.engine.snapshot().project, reloaded);
+            rt.frame(0.016);
+            assert!(rt.state.marker_draft.is_none());
+            assert!(rt.state.dialog != Some(Dialog::Marker));
+        }
     }
 
     #[test]

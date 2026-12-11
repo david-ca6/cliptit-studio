@@ -775,7 +775,9 @@ impl Project {
             validate_marker_fields(
                 marker.start_ms,
                 marker.end_ms,
-                &marker.label,
+                // Stored version-1 labels predate input length and text limits.
+                // Keep them readable and resavable without changing user data.
+                "",
                 marker.color.as_deref(),
                 self.duration_ms,
             )?;

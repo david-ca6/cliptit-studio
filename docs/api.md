@@ -73,7 +73,7 @@ Transport, viewport, selection, settings, and marker update/delete commands retu
 
 ### Markers
 
-A marker is a point when `start_ms == end_ms` and a range otherwise. `label` is optional text (default empty, at most 500 characters, no control characters). `color` is optional `#RRGGBB` and is stored uppercase. Markers without a color use the default amber.
+A marker is a point when `start_ms == end_ms` and a range otherwise. New `label` input is optional text (default empty, at most 500 characters, no control characters). Existing version-1 labels remain readable and can be resaved; updates that omit `label` preserve them. `color` is optional `#RRGGBB` and is stored uppercase. Markers without a color use the default amber. Marker commands accept optional `expected_generation`, checked under the core lock against `project_generation` from the state or status response. A mismatch returns `conflict` without changing a reloaded project.
 
 ```json
 {"command":"add_marker","start_ms":42000}
