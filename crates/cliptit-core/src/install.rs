@@ -312,6 +312,16 @@ pub(crate) fn installer_status(config: &HelperConfig, report: &Value) -> Value {
     })
 }
 
+// Release the lock explicitly before closing our handle. A concurrently
+// spawned child can briefly inherit a duplicate before its exec closes it.
+struct EnvironmentLock(fs::File);
+
+impl Drop for EnvironmentLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 struct InstallGuard<'a>(&'a Engine);
 impl Drop for InstallGuard<'_> {
     fn drop(&mut self) {
@@ -948,6 +958,7 @@ impl Engine {
             }
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        let _environment_lock = EnvironmentLock(environment_lock);
         let mut installer = Installer {
             engine: self,
             cancel,
@@ -990,6 +1001,34 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_lock_releases_before_inherited_handles_close() {
+        let path = std::env::temp_dir().join(format!(
+            "cliptit-env-lock-{}",
+            crate::model::random_id().unwrap()
+        ));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        drop(EnvironmentLock(file));
+        let next = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        next.try_lock()
+            .expect("finished install must release the lock even while a duplicate is open");
+        next.unlock().unwrap();
+        drop((next, inherited));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn groups_parse_and_reject_unknown_values() {
