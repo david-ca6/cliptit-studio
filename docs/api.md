@@ -58,8 +58,8 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Dependencies | `install_dependencies` |
 | Project | `new_project`, `load_demo`, `load_project`, `save_project`, `import_project` |
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
-| Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate`, `set_frame_rate`, `step_frames` |
-| Timeline | `set_zoom`, `zoom`, `select_range`, `clear_selection` |
+| Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `play_range`, `pause`, `toggle_play`, `set_rate`, `set_frame_rate`, `step_frames` |
+| Timeline | `set_zoom`, `zoom`, `set_in`, `set_out`, `select_range`, `clear_selection`, `save_selection` |
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
 | Settings | `set_chat_delay`, `set_follow`, `update_settings`, `load_settings`, `save_settings` |
@@ -69,9 +69,24 @@ Status and snapshots report `dirty` and `recovery`. Commands that replace the pr
 
 `install_dependencies` requires an explicit `feature`: `tools`, `python`, `downloads`, `yamnet`, `parakeet`, or `cohere`. For example, `{"command":"install_dependencies","feature":"downloads"}` installs the download packages in the managed Python 3.12 environment. The command blocks until installation ends and returns a refreshed setup report with an `install` summary. It refuses concurrent installs and running media jobs. It does not download model weights. See [local setup](setup.md) for prerequisites and manual steps.
 
-Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID.
+Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` and `save_selection` return the new marker with its stable ID.
 
 ### Markers
+
+The UI calls range markers clips and point markers bookmarks. Send these commands one at a time to collect a clip.
+
+```json
+{"command":"seek","position_ms":42000}
+{"command":"set_in"}
+{"command":"seek","position_ms":45250}
+{"command":"set_out"}
+{"command":"play_range","start_ms":42000,"end_ms":45250}
+{"command":"save_selection","expected_selection":{"start_ms":42000,"end_ms":45250}}
+```
+
+- `set_in` records the playhead in `pending_in_ms` and clears any completed selection. `set_out` uses the playhead as the other endpoint and orders the two times. Equal endpoints return a validation error and keep In. A subsequent `set_out` adjusts the range from its start.
+- `select_range` sets a complete range. `clear_selection` clears both pending and complete ranges. Only `save_selection` writes the selection into the project. It adds a range marker and clears the selection in one operation. Optional `expected_selection` rejects a changed range.
+- `play_range` starts a one-time preview at 1x. It leaves the selection intact. Both clocks stop at `transport.preview_end_ms` and advance `seek_revision` to reject late decoder samples. A seek, pause, frame step, reverse playback, or source change cancels the stop point. `play_range` and `save_selection` accept the same optional `expected_generation` as marker commands.
 
 A marker is a point when `start_ms == end_ms` and a range otherwise. New `label` input is optional text (default empty, at most 500 characters, no control characters). Existing version-1 labels remain readable and can be resaved; updates that omit `label` preserve them. `color` is optional `#RRGGBB` and is stored uppercase. Markers without a color use the default amber. Marker commands accept optional `expected_generation`, checked under the core lock against `project_generation` from the state or status response. A mismatch returns `conflict` without changing a reloaded project.
 
@@ -181,7 +196,7 @@ let result = engine.execute_json(serde_json::json!({"command":"get_status"}))?;
 
 Use `Engine::try_new` for untrusted in-memory projects. `Engine::new` requires a valid project and panics if that contract is broken. `Project::load` validates files before construction. `Engine::with_settings` applies startup preferences. `Engine::with_helper_config` selects installed helper paths and durable job storage.
 
-`Engine::status` returns cheap editor metadata without cloning the project arrays. `revision` changes on editor commands and job transitions. `project_revision` changes only when project data changes. Poll status and call `snapshot` only after a project revision changes. This keeps playback polling cheap on long sources. Call `shutdown_jobs` when the application exits. Dropping `ApiServer`, or calling its idempotent `shutdown`, stops the listener.
+`Engine::status` returns cheap editor metadata without cloning the project arrays. `revision` changes on editor commands and job transitions. `project_revision` changes only when project data changes. `source_revision` changes when the source or its analysis changes. Marker edits keep this value. Rust hosts can use `Engine::refresh_snapshot` to update a snapshot from the same engine without copying source arrays after marker edits. This keeps playback polling cheap on long sources. Call `shutdown_jobs` when the application exits. Dropping `ApiServer`, or calling its idempotent `shutdown`, stops the listener.
 
 The built-in 12-minute demo marks all content, waveform values, timestamps, and class scores as synthetic. The duck boss reveal begins near 340200 ms. Demo scores are not model inference.
 

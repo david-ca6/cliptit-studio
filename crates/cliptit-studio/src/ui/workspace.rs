@@ -243,10 +243,12 @@ pub(super) fn topbar(s: &State, width: f32) -> El {
 }
 
 pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
-    let screen_height = (height - 92.0).max(0.0);
+    let screen_height = (height - 128.0).max(0.0);
     let preview_error = s.preview.error();
     let monitor_detail = if preview_error.is_some() {
         "PREVIEW FAILED"
+    } else if s.snapshot.transport.preview_end_ms.is_some() {
+        "CLIP PREVIEW / 1x"
     } else if s.player.is_some() {
         "FIT / SOURCE"
     } else if s.snapshot.project.is_demo {
@@ -415,6 +417,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
     }
     let time = s.snapshot.transport.position_ms;
     let playing = s.snapshot.transport.playing;
+    let loaded = s.snapshot.project.duration_ms > 0;
     col()
         .w(width)
         .h(height)
@@ -425,7 +428,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
         .child(
             row()
                 .w_full()
-                .h(56.0)
+                .h(50.0)
                 .px(16.0)
                 .center_y()
                 .gap(8.0)
@@ -446,14 +449,31 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                                 .center_y()
                                 .gap(7.0)
                                 .child(
-                                    mono(format_time(time), if width<560.0 {16.0} else {18.0}, CYAN)
-                                        .font(TextStyle::new(if width<560.0 {16.0} else {18.0}, 550.0).mono()),
+                                    mono(
+                                        format_time(time),
+                                        if width < 560.0 { 16.0 } else { 18.0 },
+                                        CYAN,
+                                    )
+                                    .font(
+                                        TextStyle::new(
+                                            if width < 560.0 { 16.0 } else { 18.0 },
+                                            550.0,
+                                        )
+                                        .mono(),
+                                    ),
                                 )
-                                .child(if width>=560.0 {mono(
-                                    format!("/ {}", format_time(s.snapshot.project.duration_ms)),
-                                    10.0,
-                                    MUTED,
-                                )} else {el()}),
+                                .child(if width >= 560.0 {
+                                    mono(
+                                        format!(
+                                            "/ {}",
+                                            format_time(s.snapshot.project.duration_ms)
+                                        ),
+                                        10.0,
+                                        MUTED,
+                                    )
+                                } else {
+                                    el()
+                                }),
                         ),
                 )
                 .child(el().grow(1.0))
@@ -462,153 +482,294 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                 } else {
                     el()
                 })
-                .child(button("seek-back", "-5s", false, |s| {
-                    s.seek(s.snapshot.transport.position_ms.saturating_sub(5_000))
-                }))
+                .child(action_button_tx(
+                    "seek-back",
+                    "-5s",
+                    false,
+                    loaded,
+                    State::seek_from_list(time.saturating_sub(5_000)),
+                ))
                 .child(
-                    button("play", if playing { "Pause" } else { "Play" }, playing, |s| {
-                        s.dispatch(json!({"command":"toggle_play"}))
-                    })
+                    action_button_tx(
+                        "play",
+                        if playing { "Pause" } else { "Play" },
+                        playing,
+                        loaded,
+                        |s, tx| {
+                            transport_keys::toggle_play(s);
+                            tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+                        },
+                    )
                     .px(14.0),
                 )
-                .child(button("seek-forward", "+5s", false, |s| {
-                    s.seek(s.snapshot.transport.position_ms.saturating_add(5_000))
-                }))
+                .child(action_button_tx(
+                    "seek-forward",
+                    "+5s",
+                    false,
+                    loaded,
+                    State::seek_from_list(time.saturating_add(5_000)),
+                ))
                 .child(el().w(1.0).h(20.0).fill(c(LINE)))
-                .child(button(
+                .child(action_button_tx(
                     "playback-rate",
                     &format!("{}x", s.snapshot.transport.rate),
                     false,
-                    |s| {
-                        let rate = s.snapshot.transport.rate;
-                        s.dispatch(json!({"command":"set_rate", "rate":if rate < 1.5 {1.5} else if rate < 2.0 {2.0} else {1.0}}));
+                    loaded,
+                    |s, tx| {
+                        transport_keys::cycle_rate(s);
+                        tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
                     },
                 )),
         )
+        .child(range_bar(s, width))
+}
+
+fn range_bar(s: &State, width: f32) -> El {
+    let range = s.snapshot.selection;
+    let start = s.snapshot.pending_in_ms.or(range.map(|r| r.start_ms));
+    let end = range.map(|r| r.end_ms);
+    let time = |ms: Option<u64>| ms.map(format_time).unwrap_or_else(|| "--:--.---".into());
+    let loaded = s.snapshot.project.duration_ms > 0;
+    let mut bar = row()
+        .key("range-bar")
+        .w_full()
+        .h(42.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .fill(c(PANEL))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE));
+    for (key, title, value, action) in [
+        ("set-in", "In", start, State::set_in as fn(&mut State)),
+        ("set-out", "Out", end, State::mark_range as fn(&mut State)),
+    ] {
+        let enabled = loaded && (key == "set-in" || start.is_some());
+        bar = bar.child(
+            action_button_tx(key, title, value.is_some(), enabled, move |s, tx| {
+                action(s);
+                tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+            })
+            .label(if key == "set-in" { "Set In" } else { "Set Out" })
+            .px(8.0)
+            .gap(7.0)
+            .child(mono(
+                time(value),
+                10.0,
+                if value.is_some() { AMBER } else { MUTED },
+            )),
+        );
+    }
+    let length = start.map(|a| a.abs_diff(end.unwrap_or(s.snapshot.transport.position_ms)));
+    bar = bar.child(if width >= 550.0 {
+        mono(
+            length.map(format_time).unwrap_or_else(|| "DURATION".into()),
+            10.0,
+            if length.is_some() { AMBER } else { MUTED },
+        )
+    } else {
+        el()
+    });
+    bar.child(el().grow(1.0))
+        .child(action_button(
+            "clear-range",
+            "Clear",
+            false,
+            start.is_some(),
+            State::clear_range,
+        ))
+        .child(action_button_tx(
+            "preview-range",
+            "Preview",
+            false,
+            range.is_some(),
+            |s, tx| {
+                if let Some(r) = s.snapshot.selection {
+                    s.preview_clip(r.start_ms, r.end_ms);
+                    tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+                }
+            },
+        ))
+        .child(action_button_tx(
+            "add-clip",
+            "+ Add clip",
+            true,
+            range.is_some(),
+            |s, tx| {
+                s.save_clip(tx);
+                tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+            },
+        ))
+}
+
+fn marker_row(s: &State, marker: &cliptit_core::Marker) -> El {
+    let (start, end) = (marker.start_ms, marker.end_ms);
+    let id = marker.id.clone();
+    let edit_id = id.clone();
+    let point = marker.is_point();
+    let name = markers::display_label(marker);
+    let generation = s.snapshot.project_generation;
+    let now = s.snapshot.transport.position_ms;
+    let current = (start..end).contains(&now) || (point && start == now);
+    let mut content = col()
+        .key(format!("marker-row-{id}"))
+        .frame_motion(rune::Anim::INSTANT)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .py(8.0)
+        .px(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c(LINE))
+        .fill(if current {
+            c(CYAN).alpha(0.06)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(c(INK).alpha(0.035))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    el().w(if point { 7.0 } else { 3.0 })
+                        .h(if point { 7.0 } else { 15.0 })
+                        .radius(if point { 3.5 } else { 1.0 })
+                        .fill(markers::marker_color(marker)),
+                )
+                .child(
+                    label(name.clone(), 12.0, INK)
+                        .font(TextStyle::new(12.0, 550.0))
+                        .key(format!("marker-label-{id}"))
+                        .truncate()
+                        .help_when_truncated(name)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .on_press(State::seek_from_list(start)),
+                )
+                .child(if point {
+                    el()
+                } else {
+                    mono(format_time(end - start), 10.0, AMBER)
+                }),
+        );
+    if !point {
+        content = content.child(
+            mono(markers::time_text(start, end), 10.0, MUTED)
+                .w_full()
+                .key(format!("clip-time-{id}"))
+                .on_press(State::seek_from_list(start)),
+        );
+    }
+    let mut actions = row().w_full().center_y().gap(5.0);
+    if point {
+        actions = actions
+            .child(mono(format_time(start), 10.0, MUTED).on_press(State::seek_from_list(start)));
+    } else {
+        actions = actions.child(
+            button_tx(format!("preview-{id}"), "Preview", false, move |s, tx| {
+                s.preview_clip(start, end);
+                tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+            })
+            .h(24.0),
+        );
+    }
+    content.child(
+        actions
+            .child(el().grow(1.0))
+            .child(
+                button_tx(format!("edit-marker-{id}"), "Edit", false, move |s, tx| {
+                    markers::open_edit(s, &edit_id, tx)
+                })
+                .frame_motion(rune::Anim::INSTANT)
+                .h(24.0),
+            )
+            .child(
+                button(format!("delete-{id}"), "x", false, move |s| {
+                    s.dispatch(
+                        json!({"command":"delete_marker","id":id,"expected_generation":generation}),
+                    )
+                })
+                .frame_motion(rune::Anim::INSTANT)
+                .label(if point {
+                    "Delete bookmark"
+                } else {
+                    "Delete clip"
+                })
+                .h(24.0)
+                .px(8.0),
+            ),
+    )
+}
+
+fn collection(s: &State) -> El {
+    let p = &s.snapshot.project;
+    let mut items = p.markers.iter().collect::<Vec<_>>();
+    items.sort_unstable_by_key(|m| (m.is_point(), m.start_ms, &m.id));
+    let split = items.partition_point(|m| !m.is_point());
+    let (clips, points) = items.split_at(split);
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .child(inspector_heading("CLIPS", format!("{:02}", clips.len()), AMBER).pb(6.0));
+    if clips.is_empty() {
+        list = list.child(
+            wrapped_label(
+                "Set In and Out, then press Enter to add a clip.",
+                12.0,
+                MUTED,
+            )
+            .py(8.0),
+        );
+    }
+    for marker in clips {
+        list = list.child(marker_row(s, marker));
+    }
+    list = list.child(
+        inspector_heading("BOOKMARKS", format!("{:02}", points.len()), CYAN)
+            .pt(18.0)
+            .pb(6.0),
+    );
+    for marker in points {
+        list = list.child(marker_row(s, marker));
+    }
+    list
 }
 
 pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
     let p = &s.snapshot.project;
-    let mut source = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(inspector_heading(
-            "SOURCE",
-            if p.media_path.is_some() {
-                "MEDIA ATTACHED".into()
-            } else {
-                "NO MEDIA".into()
-            },
-            if p.media_path.is_some() { CYAN } else { QUIET },
-        ))
-        .child(wrapped_label("Source overview", 15.0, INK).font(TextStyle::new(15.0, 560.0)))
-        .child(wrapped_label(
-            "Evidence on the source timeline.",
-            10.0,
-            MUTED,
-        ));
-    for (name, value) in [
-        ("DURATION", format_time(p.duration_ms)),
-        ("TRANSCRIPT", format!("{} passages", p.transcript.len())),
-        ("CHAT", format!("{} messages", p.chat.len())),
-        (
-            "AUDIO EVENTS",
-            format!("{} intervals", p.classifications.len()),
-        ),
-    ] {
-        source = source.child(source_metric(name, value));
-    }
-
-    let mut markers = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .child(inspector_heading(
-            "MARKERS",
-            format!("{:02}", p.markers.len()),
-            AMBER,
-        ))
-        .child(
-            button_tx("add-marker", "+ Marker at playhead", false, |s, tx| {
-                transport_keys::release(s);
-                markers::open_new(s, tx);
-            })
-            .disabled(p.duration_ms == 0),
-        );
-    if let Some(start) = s.marker_in {
-        markers = markers.child(wrapped_mono(
-            format!("IN {} / O ADDS RANGE / M LABELS IT", format_time(start)),
-            8.0,
-            AMBER,
-        ));
-    } else if p.markers.is_empty() {
-        markers = markers.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(wrapped_label(
-                    "Select the timeline, then press M for a marker at the playhead.",
-                    10.0,
-                    MUTED,
-                ))
-                .child(wrapped_label("I / O marks a source range.", 10.0, MUTED)),
-        );
-    }
-    for marker in &p.markers {
-        let at = marker.start_ms;
-        let id = marker.id.clone();
-        let edit_id = marker.id.clone();
-        let unlabeled = marker.label.trim().is_empty();
-        markers = markers.child(
-            row()
-                .key(format!("marker-row-{id}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().w(if marker.is_point() { 6.0 } else { 2.0 })
-                        .h(if marker.is_point() { 6.0 } else { 30.0 })
-                        .radius(if marker.is_point() { 3.0 } else { 0.0 })
-                        .fill(markers::marker_color(marker).alpha(0.85)),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .on_press(move |s: &mut State| s.seek(at))
-                        .child(
-                            label(
-                                markers::display_label(marker),
-                                11.0,
-                                if unlabeled { MUTED } else { INK },
-                            )
-                            .key(format!("marker-label-{id}"))
-                            .truncate()
-                            .w_full(),
-                        )
-                        .child(
-                            mono(
-                                markers::time_text(marker.start_ms, marker.end_ms),
-                                9.0,
-                                AMBER,
-                            )
-                            .truncate()
-                            .w_full(),
-                        ),
-                )
-                .child(button_tx(
-                    format!("edit-marker-{id}"),
-                    "Edit",
-                    false,
-                    move |s, tx| markers::open_edit(s, &edit_id, tx),
-                ))
-                .child(button(format!("delete-{id}"), "x", false, move |s| {
-                    s.dispatch(json!({"command":"delete_marker","id":id}))
-                })),
-        );
+    let mut source = col().w_full().min_w(0.0).gap(6.0).child(button(
+        "source-details",
+        if s.source_details {
+            "- Source details"
+        } else {
+            "+ Source details"
+        },
+        false,
+        |s| {
+            s.source_details = !s.source_details;
+        },
+    ));
+    if s.source_details {
+        for (name, value) in [
+            (
+                "MEDIA",
+                if p.media_path.is_some() {
+                    "Attached"
+                } else {
+                    "Offline"
+                }
+                .to_string(),
+            ),
+            ("DURATION", format_time(p.duration_ms)),
+            ("TRANSCRIPT", format!("{} passages", p.transcript.len())),
+            ("CHAT", format!("{} messages", p.chat.len())),
+            (
+                "AUDIO EVENTS",
+                format!("{} intervals", p.classifications.len()),
+            ),
+        ] {
+            source = source.child(source_metric(name, value));
+        }
     }
 
     let active_jobs = s
@@ -722,14 +883,13 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
     }
 
     let body = col()
+        .key("collection-scroll")
         .w_full()
         .min_w(0.0)
-        .gap(18.0)
-        .padding(14.0)
+        .gap(16.0)
+        .padding(12.0)
+        .child(collection(s))
         .child(source)
-        .child(divider())
-        .child(markers)
-        .child(divider())
         .child(jobs);
     col()
         .key("inspector")
@@ -737,7 +897,31 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
         .h(height)
         .fill(c(PANEL))
         .border_sides([0.0, 0.0, 0.0, 1.0], c("#303840"))
-        .child(section("INSPECTOR", "SOURCE / EDIT"))
+        .child(
+            row()
+                .w_full()
+                .h(42.0)
+                .center_y()
+                .px(12.0)
+                .justify_between()
+                .fill(c(HEADER_BG))
+                .child(label("MOMENTS", 10.0, INK).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
+                .child(action_button_tx(
+                    "add-marker",
+                    if s.snapshot.pending_in_ms.is_some() {
+                        "+ Label range"
+                    } else {
+                        "+ Bookmark"
+                    },
+                    false,
+                    p.duration_ms > 0,
+                    |s, tx| {
+                        transport_keys::release(s);
+                        markers::open_new(s, tx);
+                    },
+                )),
+        )
+        .child(divider())
         .child(
             body.scroll(rune::ScrollSpec::default())
                 .grow(1.0)

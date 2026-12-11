@@ -21,6 +21,7 @@ enum Prime {
 }
 
 pub(super) struct Preview {
+    generation: u64,
     path: Option<String>,
     last_seek_revision: u64,
     pending_seek: Option<u64>,
@@ -36,6 +37,7 @@ pub(super) struct Preview {
 impl Default for Preview {
     fn default() -> Self {
         Self {
+            generation: 0,
             path: None,
             last_seek_revision: u64::MAX,
             pending_seek: None,
@@ -70,17 +72,17 @@ pub(super) fn wake_interval(s: &State) -> Duration {
 
 pub(super) fn sync(s: &mut State) -> bool {
     let mut changed = false;
-    if s.preview.path != s.snapshot.project.media_path {
-        if s.preview.error.is_some() && s.error == s.preview.error {
-            s.error = None;
+    if s.preview.generation != s.snapshot.project_generation
+        || s.preview.path != s.snapshot.project.media_path
+    {
+        if let Some(player) = s.player.take() {
+            player.pause();
         }
-        s.preview.path = s.snapshot.project.media_path.clone();
-        s.preview.error = None;
-        s.preview.last_seek_revision = u64::MAX;
-        s.preview.pending_seek = None;
-        s.preview.prime = Prime::Idle;
-        s.preview.reverse = false;
-        s.preview.reverse_shown = None;
+        s.preview = Preview {
+            generation: s.snapshot.project_generation,
+            path: s.snapshot.project.media_path.clone(),
+            ..Preview::default()
+        };
         s.player = s.preview.path.clone().map(|path| open_player(&path, s));
         changed = true;
     }
@@ -97,11 +99,7 @@ pub(super) fn sync(s: &mut State) -> bool {
         s.preview.prime = Prime::Idle;
         let message = format_preview_error(s.preview.path.as_deref(), &raw_error);
         if s.preview.error.as_deref() != Some(message.as_str()) {
-            s.preview.error = Some(message.clone());
-            s.error = Some(message);
-            changed = true;
-        } else if s.error.is_none() {
-            s.error = Some(message);
+            s.preview.error = Some(message);
             changed = true;
         }
         if s.snapshot.transport.playing {
@@ -110,11 +108,7 @@ pub(super) fn sync(s: &mut State) -> bool {
         }
         return changed;
     }
-    if s.preview.error.is_some() {
-        if s.error == s.preview.error {
-            s.error = None;
-        }
-        s.preview.error = None;
+    if s.preview.error.take().is_some() {
         changed = true;
     }
     changed |= sync_frame_rate(s, &player);
@@ -311,7 +305,6 @@ fn sync_transport(s: &mut State, player: &Player) {
         && !new_seek
         && s.preview.pending_seek.is_none();
     if ended && transport.playing {
-        let _ = s.engine.execute_json(json!({"command":"pause"}));
         let _ = s.engine.execute_json(json!({
             "command": "sync_position",
             "position_ms": s.snapshot.project.duration_ms,
@@ -329,7 +322,11 @@ fn sync_transport(s: &mut State, player: &Player) {
     if !transport.playing && player.is_playing() {
         player.pause();
     }
-    if player.is_playing() && !player.is_seeking() && !new_seek && s.preview.pending_seek.is_none()
+    if transport.playing
+        && player.is_playing()
+        && !player.is_seeking()
+        && !new_seek
+        && s.preview.pending_seek.is_none()
     {
         let ms = (player.time().max(0.0) * 1000.0).round() as u64;
         let _ = s.engine.execute_json(json!({

@@ -23,10 +23,13 @@ The app does not install Python packages or model weights at startup. The core, 
 
 ## Workspace
 
-- Left: a shared timestamp column, transcript column, and chat column. Click a word or message to seek. Follow mode tracks the playhead; manual scrolling pauses it.
-- Center: native video preview and transport. Audio is enabled for attached media.
-- Right: source details, markers (edit text and color, or delete), and job progress/errors. This area reserves space for future editing controls.
-- Bottom: markers, source video thumbnails, an audio waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one source-time viewport.
+Use **All** to read speech and chat side by side. **Transcript** and **Chat** work with or without a search. Click a word, message, or search result to seek to its source time and return keyboard control to the timeline. Scrolling pauses follow mode. **Resume** returns to the playhead.
+
+To collect a clip, press **I** at one end and **O** at the other. The amber band shows the selection. Press **O** again to adjust the end. **Preview** plays the range once at 1x and stops at Out. Press **Enter** or click **Add clip** to keep it in **Moments**. This replaces the previous shortcut where O saved a range immediately.
+
+**Moments** lists clips and point bookmarks separately in source order. Click a name or time to seek, or use **Edit** to change its label and color. Save the project to keep these markers. Clips refer to the original VOD. They do not create new video files.
+
+The source timeline shows markers, video thumbnails, a waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one viewport.
 
 Activity means messages per bucket. Search hits cover the full query and follow the chat offset and transcript word times. Audio events show class labels, confidence, and data provenance. Demo events are labeled as synthetic data. Video thumbnails use local FFmpeg extraction and show an unavailable state when no video can be read.
 
@@ -42,7 +45,9 @@ Transport and marker keys work while the timeline is selected. The timeline is s
 | Shift + Left / Right | Seek 5 seconds |
 | Home / End | Go to the source start or end |
 | M | Add a marker at the playhead. Type optional text, pick an optional color, press Enter |
-| I, then O | Add a range marker from the in point to the playhead |
+| I, then O | Select a range in either direction |
+| Enter | Add the selected clip to Moments |
+| Escape | Clear a pending In or a selection |
 | I, then M | Open the marker editor for that range |
 | + / - | Zoom the timeline |
 
@@ -50,7 +55,7 @@ Frame steps use nearby video packet timestamps from local ffprobe, including var
 
 | Key (anywhere) | Action |
 | --- | --- |
-| Escape | Close a dialog |
+| Escape | Close a dialog or clear a focused search |
 | Cmd/Ctrl + F | Search chat and transcript |
 | Cmd/Ctrl + O | Import or analyze a source |
 | Cmd/Ctrl + S | Save a project |

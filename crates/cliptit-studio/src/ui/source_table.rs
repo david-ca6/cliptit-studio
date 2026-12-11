@@ -8,7 +8,7 @@ pub(super) struct TranscriptChunk {
     pub word_start: usize,
     pub word_end: usize,
     bucket_ms: u64,
-    time_ms: u64,
+    pub time_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,9 +144,11 @@ impl SourceRow {
 #[derive(Debug)]
 pub(super) struct SourceTable {
     project_id: String,
-    project_revision: u64,
+    source_revision: u64,
     chat_delay_ms: i64,
     pub rows: Vec<SourceRow>,
+    transcript_rows: Vec<usize>,
+    chat_rows: Vec<usize>,
     active_words: ActiveWordIndex,
     pub generation: u64,
 }
@@ -155,9 +157,11 @@ impl SourceTable {
     pub fn new(snapshot: &Snapshot) -> Self {
         let mut table = Self {
             project_id: String::new(),
-            project_revision: u64::MAX,
+            source_revision: u64::MAX,
             chat_delay_ms: i64::MIN,
             rows: Vec::new(),
+            transcript_rows: Vec::new(),
+            chat_rows: Vec::new(),
             active_words: ActiveWordIndex::default(),
             generation: 0,
         };
@@ -169,23 +173,54 @@ impl SourceTable {
     /// Rows contain source indices and adjusted chat times, never copies of source items.
     pub fn sync(&mut self, snapshot: &Snapshot) -> bool {
         if self.project_id == snapshot.project.id
-            && self.project_revision == snapshot.project_revision
+            && self.source_revision == snapshot.source_revision
             && self.chat_delay_ms == snapshot.settings.chat_delay_ms
         {
             return false;
         }
         self.project_id = snapshot.project.id.clone();
-        self.project_revision = snapshot.project_revision;
+        self.source_revision = snapshot.source_revision;
         self.chat_delay_ms = snapshot.settings.chat_delay_ms;
         self.rows = build_rows(snapshot);
+        self.transcript_rows.clear();
+        self.chat_rows.clear();
+        for (index, row) in self.rows.iter().enumerate() {
+            if !row.transcript.is_empty() {
+                self.transcript_rows.push(index);
+            }
+            if !row.chat.is_empty() {
+                self.chat_rows.push(index);
+            }
+        }
         self.active_words = ActiveWordIndex::new(&self.rows, &snapshot.project);
         self.generation = self.generation.wrapping_add(1);
         true
     }
 
-    /// Find the last populated bucket at or before the playhead's current second.
-    pub fn follow_index(&self, time_ms: u64) -> Option<usize> {
+    fn filtered(&self, filter: &str) -> Option<&[usize]> {
+        match filter {
+            "chat" => Some(&self.chat_rows),
+            "transcript" => Some(&self.transcript_rows),
+            _ => None,
+        }
+    }
+
+    pub fn count(&self, filter: &str) -> usize {
+        self.filtered(filter)
+            .map_or(self.rows.len(), <[usize]>::len)
+    }
+
+    pub fn row_index(&self, filter: &str, index: usize) -> usize {
+        self.filtered(filter).map_or(index, |rows| rows[index])
+    }
+
+    /// Map the visible bucket to its original row, even in single-source views.
+    pub fn follow_index(&self, time_ms: u64, filter: &str) -> Option<usize> {
         let bucket_ms = bucket(time_ms);
+        if let Some(rows) = self.filtered(filter) {
+            let end = rows.partition_point(|&i| self.rows[i].bucket_ms <= bucket_ms);
+            return end.checked_sub(1).map(|i| rows[i]);
+        }
         self.rows
             .partition_point(|row| row.bucket_ms <= bucket_ms)
             .checked_sub(1)
@@ -195,10 +230,13 @@ impl SourceTable {
         self.active_words.active(time_ms)
     }
 
-    pub fn follow_row_index(&self, time_ms: u64) -> Option<usize> {
+    pub fn follow_row_index(&self, time_ms: u64, filter: &str) -> Option<usize> {
+        if filter == "chat" {
+            return self.follow_index(time_ms, filter);
+        }
         self.active_word(time_ms)
             .map(|word| word.row_index)
-            .or_else(|| self.follow_index(time_ms))
+            .or_else(|| self.follow_index(time_ms, filter))
     }
 }
 
@@ -375,10 +413,10 @@ mod tests {
             }]
         );
         assert_eq!(table.rows[1].bucket_ms, 200_000);
-        assert_eq!(table.follow_index(0), None);
-        assert_eq!(table.follow_index(10_000), Some(0));
-        assert_eq!(table.follow_index(199_999), Some(0));
-        assert_eq!(table.follow_index(200_000), Some(1));
+        assert_eq!(table.follow_index(0, "all"), None);
+        assert_eq!(table.follow_index(10_000, "all"), Some(0));
+        assert_eq!(table.follow_index(199_999, "all"), Some(0));
+        assert_eq!(table.follow_index(200_000, "all"), Some(1));
     }
 
     #[test]
@@ -409,7 +447,7 @@ mod tests {
                 .sum::<usize>(),
             30
         );
-        let row = &table.rows[table.follow_index(10_500).unwrap()];
+        let row = &table.rows[table.follow_index(10_500, "all").unwrap()];
         assert_eq!(row.bucket_ms, 10_000);
         assert_eq!(row.transcript.len(), 1);
         assert_eq!(
@@ -435,14 +473,14 @@ mod tests {
         }];
         snapshot.project.chat = vec![chat("later", 10_400)];
         let table = SourceTable::new(&snapshot);
-        assert_eq!(table.follow_index(10_500), Some(1));
+        assert_eq!(table.follow_index(10_500, "all"), Some(1));
         let active = table.active_word(10_500).unwrap();
         assert_eq!(active.row_index, 0);
         assert_eq!(active.span_index, 0);
         assert_eq!(active.word_index, 0);
-        assert_eq!(table.follow_row_index(10_500), Some(0));
+        assert_eq!(table.follow_row_index(10_500, "all"), Some(0));
         assert_eq!(table.active_word(11_200), None);
-        assert_eq!(table.follow_row_index(11_200), Some(1));
+        assert_eq!(table.follow_row_index(11_200, "all"), Some(1));
     }
 
     #[test]
@@ -513,7 +551,7 @@ mod tests {
         assert!(table.generation > generation);
 
         snapshot.project.id = "replacement".into();
-        snapshot.project_revision += 1;
+        snapshot.source_revision += 1;
         assert!(table.sync(&snapshot));
         assert_eq!(table.rows.len(), 3);
     }

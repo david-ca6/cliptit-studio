@@ -84,6 +84,13 @@ pub enum Command {
         external: bool,
     },
     Play,
+    /// Play a source range once at normal speed, independent of the draft selection.
+    PlayRange {
+        start_ms: u64,
+        end_ms: u64,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
     Pause,
     TogglePlay,
     SetRate {
@@ -111,7 +118,15 @@ pub enum Command {
         start_ms: u64,
         end_ms: u64,
     },
+    SetIn,
+    SetOut,
     ClearSelection,
+    SaveSelection {
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        #[serde(default)]
+        expected_selection: Option<TimeRange>,
+    },
     /// Omit `end_ms` (or repeat `start_ms`) for a point marker.
     AddMarker {
         #[serde(default)]
@@ -266,6 +281,9 @@ pub struct Transport {
     pub playing: bool,
     pub rate: f64,
     pub seek_revision: u64,
+    /// A one-shot preview stops here. Ordinary playback has no stop point.
+    #[serde(default)]
+    pub preview_end_ms: Option<u64>,
     #[serde(default)]
     pub external_clock: bool,
     /// Frames per second reported by the media decoder. `None` until known.
@@ -298,6 +316,7 @@ impl Default for Transport {
             playing: false,
             rate: 1.0,
             seek_revision: 0,
+            preview_end_ms: None,
             external_clock: false,
             frame_rate: None,
             frame_step_pending: 0,
@@ -321,6 +340,11 @@ pub struct Snapshot {
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
+    #[serde(default)]
+    pub pending_in_ms: Option<u64>,
+    /// Changes only when replacing source data, never on marker edits.
+    #[serde(default)]
+    pub source_revision: u64,
     pub settings: Settings,
     pub jobs: Vec<Job>,
     pub revision: u64,
@@ -343,6 +367,11 @@ pub struct EngineStatus {
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
+    #[serde(default)]
+    pub pending_in_ms: Option<u64>,
+    /// Changes only when replacing source data, never on marker edits.
+    #[serde(default)]
+    pub source_revision: u64,
     pub settings: Settings,
     pub jobs: Vec<Job>,
     pub revision: u64,
@@ -394,6 +423,8 @@ pub(crate) struct State {
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
+    pub pending_in_ms: Option<u64>,
+    pub source_revision: u64,
     pub settings: Settings,
     pub jobs: Vec<Job>,
     pub controls: HashMap<String, Arc<AtomicBool>>,
@@ -435,6 +466,7 @@ impl State {
                     * self.transport.rate)
                 .clamp(0.0, self.project.duration_ms as f64);
             self.transport.position_ms = self.precise_position_ms as u64;
+            self.finish_preview();
             let reverse = self.transport.rate < 0.0;
             if (!reverse && self.transport.position_ms >= self.project.duration_ms)
                 || (reverse && self.transport.position_ms == 0)
@@ -446,6 +478,7 @@ impl State {
     }
 
     pub(crate) fn rebuild_index(&mut self) {
+        self.source_revision = self.source_revision.wrapping_add(1);
         self.chat_index = self
             .project
             .chat
@@ -468,6 +501,8 @@ impl State {
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
+            pending_in_ms: self.pending_in_ms,
+            source_revision: self.source_revision,
             settings: self.settings.clone(),
             jobs: self.jobs.clone(),
             revision: self.revision,
@@ -490,6 +525,8 @@ impl State {
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
+            pending_in_ms: self.pending_in_ms,
+            source_revision: self.source_revision,
             settings: self.settings.clone(),
             jobs: self.jobs.clone(),
             revision: self.revision,
@@ -520,6 +557,33 @@ impl State {
         if let Some(recovery) = &self.recovery {
             recovery.notify();
         }
+    }
+
+    fn add_marker(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+        label: String,
+        color: Option<String>,
+    ) -> Result<Marker, CoreError> {
+        let color = normalize_color(color);
+        validate_marker_fields(
+            start_ms,
+            end_ms,
+            &label,
+            color.as_deref(),
+            self.project.duration_ms,
+        )?;
+        let marker = Marker {
+            id: random_id()?,
+            start_ms,
+            end_ms,
+            label,
+            color,
+        };
+        self.project.markers.push(marker.clone());
+        self.touch_project();
+        Ok(marker)
     }
 
     fn mark_saved(&mut self, revision: u64) {
@@ -577,6 +641,7 @@ impl State {
             end_ms: self.project.duration_ms,
         };
         self.selection = None;
+        self.pending_in_ms = None;
         self.project_path = path;
         self.generation = self.generation.wrapping_add(1);
         crate::frame_timing::reset(self);
@@ -602,6 +667,20 @@ impl State {
         Ok(())
     }
 
+    /// Both the internal clock and a decoder sample can overshoot Out. Fence
+    /// late samples and make the player seek back to the exact source time.
+    fn finish_preview(&mut self) {
+        if let Some(end) = self.transport.preview_end_ms
+            && self.transport.position_ms >= end
+        {
+            self.transport.position_ms = end;
+            self.precise_position_ms = end as f64;
+            self.transport.preview_end_ms = None;
+            self.transport.playing = false;
+            self.transport.seek_revision = self.transport.seek_revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
         if position_ms > self.project.duration_ms {
             return Err(CoreError::validation(
@@ -610,10 +689,13 @@ impl State {
         }
         self.transport.position_ms = position_ms;
         self.precise_position_ms = position_ms as f64;
-        if position_ms == self.project.duration_ms {
+        if (self.transport.rate >= 0.0 && position_ms == self.project.duration_ms)
+            || (self.transport.rate < 0.0 && position_ms == 0)
+        {
             self.transport.playing = false;
         }
         if seek {
+            self.transport.preview_end_ms = None;
             self.transport.seek_revision = self.transport.seek_revision.wrapping_add(1);
         }
         Ok(())
@@ -638,6 +720,8 @@ impl Engine {
             transport: Transport::default(),
             timeline,
             selection: None,
+            pending_in_ms: None,
+            source_revision: 0,
             settings: Settings::default(),
             jobs: Vec::new(),
             controls: HashMap::new(),
@@ -702,6 +786,36 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         self.lock().snapshot()
+    }
+
+    /// Refresh a previous snapshot of this engine under one lock. A marker
+    /// edit only needs the marker list, even for a multi-hour transcript.
+    pub fn refresh_snapshot(&self, snapshot: &mut Snapshot) {
+        let mut state = self.lock();
+        if snapshot.source_revision != state.source_revision
+            || snapshot.project_generation != state.generation
+            || snapshot.project.id != state.project.id
+        {
+            *snapshot = state.snapshot();
+            return;
+        }
+        if snapshot.project_revision != state.project_revision {
+            snapshot.project.markers.clone_from(&state.project.markers);
+            snapshot.project_revision = state.project_revision;
+        }
+        let status = state.status();
+        snapshot.transport = status.transport;
+        snapshot.timeline = status.timeline;
+        snapshot.selection = status.selection;
+        snapshot.pending_in_ms = status.pending_in_ms;
+        snapshot.settings = status.settings;
+        snapshot.jobs = status.jobs;
+        snapshot.revision = status.revision;
+        snapshot.project_generation = status.project_generation;
+        snapshot.project_path = status.project_path;
+        snapshot.dirty = status.dirty;
+        snapshot.recovery = status.recovery;
+        snapshot.preparations = status.preparations;
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -903,7 +1017,15 @@ impl Engine {
         let mut state = self.lock();
         state.refresh_transport();
         let expected_generation = match &command {
-            Command::AddMarker {
+            Command::PlayRange {
+                expected_generation,
+                ..
+            }
+            | Command::SaveSelection {
+                expected_generation,
+                ..
+            }
+            | Command::AddMarker {
                 expected_generation,
                 ..
             }
@@ -961,6 +1083,7 @@ impl Engine {
                     ));
                 }
                 state.set_position(position_ms, false)?;
+                state.finish_preview();
                 state.revision = state.revision.wrapping_add(1);
                 return Ok(serde_json::to_value(state.status())?);
             }
@@ -971,12 +1094,25 @@ impl Engine {
                 }
                 state.start_playback()?;
             }
-            Command::Pause => state.transport.playing = false,
+            Command::PlayRange {
+                start_ms, end_ms, ..
+            } => {
+                validate_range(start_ms, end_ms, state.project.duration_ms, "Preview")?;
+                state.set_position(start_ms, true)?;
+                state.transport.rate = 1.0;
+                state.transport.preview_end_ms = Some(end_ms);
+                state.start_playback()?;
+            }
+            Command::Pause => {
+                state.transport.playing = false;
+                state.transport.preview_end_ms = None;
+            }
             Command::TogglePlay => {
                 if state.project.duration_ms == 0 {
                     return Err(CoreError::validation("Load a source before playback"));
                 }
                 if state.transport.playing {
+                    state.transport.preview_end_ms = None;
                     state.transport.playing = false;
                 } else {
                     state.start_playback()?;
@@ -987,6 +1123,9 @@ impl Engine {
                     return Err(CoreError::validation(
                         "rate must be finite with magnitude between 0.1 and 8.0; negative rates play in reverse",
                     ));
+                }
+                if rate < 0.0 {
+                    state.transport.preview_end_ms = None;
                 }
                 state.transport.rate = rate;
             }
@@ -1010,6 +1149,7 @@ impl Engine {
                         "frames must be between -{MAX_FRAME_STEP} and {MAX_FRAME_STEP}"
                     )));
                 }
+                state.transport.preview_end_ms = None;
                 self.step_frames_locked(&mut state, frames)?;
             }
             Command::SetZoom { start_ms, end_ms } => {
@@ -1049,9 +1189,53 @@ impl Engine {
             }
             Command::SelectRange { start_ms, end_ms } => {
                 validate_range(start_ms, end_ms, state.project.duration_ms, "Selection")?;
+                state.pending_in_ms = None;
                 state.selection = Some(TimeRange { start_ms, end_ms });
             }
-            Command::ClearSelection => state.selection = None,
+            Command::SetIn => {
+                if state.project.duration_ms == 0 {
+                    return Err(CoreError::validation("Load a source before setting In"));
+                }
+                state.pending_in_ms = Some(state.transport.position_ms);
+                state.selection = None;
+            }
+            Command::SetOut => {
+                let anchor = state
+                    .pending_in_ms
+                    .or_else(|| state.selection.map(|r| r.start_ms))
+                    .ok_or_else(|| CoreError::validation("Set In before setting Out"))?;
+                let now = state.transport.position_ms;
+                if now == anchor {
+                    return Err(CoreError::validation(
+                        "Move the playhead away from In before setting Out",
+                    ));
+                }
+                state.selection = Some(TimeRange {
+                    start_ms: anchor.min(now),
+                    end_ms: anchor.max(now),
+                });
+                state.pending_in_ms = None;
+            }
+            Command::ClearSelection => {
+                state.pending_in_ms = None;
+                state.selection = None;
+            }
+            Command::SaveSelection {
+                expected_selection, ..
+            } => {
+                let range = state
+                    .selection
+                    .ok_or_else(|| CoreError::validation("Set In and Out before adding a clip"))?;
+                if expected_selection.is_some_and(|expected| expected != range) {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "The selection changed. Check In and Out again.",
+                    ));
+                }
+                let marker = state.add_marker(range.start_ms, range.end_ms, String::new(), None)?;
+                state.selection = None;
+                return Ok(serde_json::to_value(marker)?);
+            }
             Command::AddMarker {
                 start_ms,
                 end_ms,
@@ -1060,23 +1244,7 @@ impl Engine {
                 ..
             } => {
                 let end_ms = end_ms.unwrap_or(start_ms);
-                let color = normalize_color(color);
-                validate_marker_fields(
-                    start_ms,
-                    end_ms,
-                    &label,
-                    color.as_deref(),
-                    state.project.duration_ms,
-                )?;
-                let marker = Marker {
-                    id: random_id()?,
-                    start_ms,
-                    end_ms,
-                    label,
-                    color,
-                };
-                state.project.markers.push(marker.clone());
-                state.touch_project();
+                let marker = state.add_marker(start_ms, end_ms, label, color)?;
                 return Ok(serde_json::to_value(marker)?);
             }
             Command::UpdateMarker {
@@ -1345,6 +1513,26 @@ impl Engine {
                 json!({"command":"zoom","factor":2,"anchor_ms":20000}),
             ),
             (
+                "set_in",
+                "Start a selection at the playhead",
+                json!({"command":"set_in"}),
+            ),
+            (
+                "set_out",
+                "Set the other end at the playhead",
+                json!({"command":"set_out"}),
+            ),
+            (
+                "save_selection",
+                "Add the selected clip to the project and clear the selection",
+                json!({"command":"save_selection"}),
+            ),
+            (
+                "play_range",
+                "Preview once at 1x and stop at Out",
+                json!({"command":"play_range","start_ms":10000,"end_ms":12000}),
+            ),
+            (
                 "select_range",
                 "Select a half-open source range",
                 json!({"command":"select_range","start_ms":10000,"end_ms":12000}),
@@ -1549,7 +1737,9 @@ struct SearchCandidate<'a> {
     word_index: Option<usize>,
 }
 
-fn matching_word(
+/// Resolve a match in the lowercased passage to a model word. A token
+/// omitted or normalized by the recognizer need not invalidate later words.
+pub fn matching_word(
     span: &crate::TranscriptSpan,
     indexed: &str,
     match_offset: usize,
@@ -1560,7 +1750,13 @@ fn matching_word(
         if text.is_empty() {
             continue;
         }
-        let start = cursor + indexed[cursor..].find(&text)?;
+        let Some(relative) = indexed[cursor..].find(&text) else {
+            continue;
+        };
+        let start = cursor + relative;
+        if start > match_offset {
+            return None;
+        }
         let end = start + text.len();
         if match_offset < end {
             return Some(index);
@@ -1582,7 +1778,7 @@ fn search(
             "Search limit must be between 1 and 1000",
         ));
     }
-    if query.len() > 4_096 {
+    if query.trim().len() > 4_096 {
         return Err(CoreError::validation("Search query exceeds 4096 bytes"));
     }
     let needle = query.trim().to_lowercase();

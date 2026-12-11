@@ -42,9 +42,9 @@ pub(super) fn display_label(marker: &cliptit_core::Marker) -> String {
     if !marker.label.trim().is_empty() {
         marker.label.clone()
     } else if marker.is_point() {
-        "Marker".into()
+        "Bookmark".into()
     } else {
-        "Range marker".into()
+        format!("Clip at {}", format_time(marker.start_ms))
     }
 }
 
@@ -69,7 +69,7 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         .transport
         .position_ms
         .min(s.snapshot.project.duration_ms);
-    let (start_ms, end_ms) = match s.marker_in.take() {
+    let (start_ms, end_ms) = match s.snapshot.pending_in_ms {
         Some(start) => (start.min(now), start.max(now)),
         None => (now, now),
     };
@@ -153,6 +153,13 @@ pub(super) fn commit(s: &mut State) {
         fields.remove("label");
     }
     if s.try_dispatch(command) {
+        if draft.id.is_none()
+            && s.snapshot
+                .pending_in_ms
+                .is_some_and(|at| at == draft.start_ms || at == draft.end_ms)
+        {
+            s.clear_range();
+        }
         s.notice = if draft.id.is_some() {
             "Marker updated".into()
         } else {

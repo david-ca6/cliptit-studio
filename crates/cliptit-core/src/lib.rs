@@ -17,7 +17,7 @@ mod workflow;
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
 pub use engine::{
     Command, DEFAULT_FRAME_RATE, Engine, EngineStatus, FrameStepTiming, SearchHit, SearchPage,
-    SearchSource, Snapshot, Timeline, Transport, step_frame_position,
+    SearchSource, Snapshot, Timeline, Transport, matching_word, step_frame_position,
 };
 pub use error::{CoreError, ErrorCode};
 pub use install::DependencyFeature;

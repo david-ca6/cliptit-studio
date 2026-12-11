@@ -190,3 +190,37 @@ fn incomplete_request_body_has_a_deadline_and_does_not_block_shutdown() {
     server.shutdown();
     assert!(start.elapsed() < Duration::from_secs(4));
 }
+
+#[test]
+fn api_selects_saves_and_previews_a_clip_on_the_shared_source_clock() {
+    let engine = Engine::demo();
+    let server = ApiServer::start(engine.clone(), 0).unwrap();
+    let discovery = server.discovery();
+    let post = |body: Value| {
+        let (status, body, _) = request(
+            discovery.port,
+            "POST",
+            "/command",
+            Some(&discovery.token),
+            "Content-Type: application/json\r\n",
+            &body.to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    post(json!({"command":"seek","position_ms":42000}));
+    assert_eq!(post(json!({"command":"set_in"}))["pending_in_ms"], 42000);
+    post(json!({"command":"seek","position_ms":45250}));
+    let range = post(json!({"command":"set_out"}))["selection"].clone();
+    assert_eq!(range, json!({"start_ms":42000,"end_ms":45250}));
+    let marker = post(json!({"command":"save_selection","expected_selection":range}));
+    assert_eq!(
+        marker["id"],
+        engine.snapshot().project.markers.last().unwrap().id
+    );
+    post(json!({"command":"set_transport_clock","external":true}));
+    post(json!({"command":"play_range","start_ms":marker["start_ms"],"end_ms":marker["end_ms"]}));
+    let result = post(json!({"command":"sync_position","position_ms":45300}));
+    assert_eq!(result["transport"]["position_ms"], 45250);
+    assert_eq!(result["transport"]["playing"], false);
+}

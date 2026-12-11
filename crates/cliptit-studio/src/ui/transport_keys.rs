@@ -71,6 +71,18 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
         return false;
     }
+    // A focused button owns activation. Sliders and the navigator still
+    // accept the normal timeline shortcuts.
+    if (matches!(&event.key,Key::Text(t) if t==" ") || event.key == Key::Enter)
+        && tx.focused().is_some_and(|key| {
+            key.starts_with("zoom-")
+                || key.starts_with("timeline-marker-")
+                || key.starts_with("timeline-search-hit-")
+                || key == "timeline-thumbnails-retry"
+        })
+    {
+        return false;
+    }
     let repeat = tx.key_repeat();
     match &event.key {
         Key::Left | Key::Right => {
@@ -118,12 +130,18 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         _ if letter(event, 'i') => {
-            s.marker_in = Some(s.snapshot.transport.position_ms);
-            s.notice = "In point set. Press O for a range marker, or M to label it.".into();
+            if !repeat {
+                s.set_in();
+            }
         }
         _ if letter(event, 'o') => {
             if !repeat {
                 s.mark_range();
+            }
+        }
+        Key::Enter if s.snapshot.selection.is_some() => {
+            if !repeat {
+                s.save_clip(tx);
             }
         }
         Key::Home => s.seek(0),
@@ -229,11 +247,29 @@ pub(super) fn toggle_play(s: &mut State) {
     s.dispatch(json!({"command":"play"}));
 }
 
+/// An explicit rate choice overrides the rate remembered by a shuttle.
+pub(super) fn cycle_rate(s: &mut State) {
+    release(s);
+    s.keys.restore_rate = None;
+    let rate = s.snapshot.transport.rate;
+    let next = if !(1.0..2.0).contains(&rate) {
+        1.0
+    } else if rate < 1.5 {
+        1.5
+    } else {
+        2.0
+    };
+    s.dispatch(json!({"command":"set_rate","rate":next}));
+}
+
 /// J (`direction` -1) and L (1): play in that direction, or step to the next
 /// speed when already playing that way.
 pub(super) fn shuttle(s: &mut State, direction: i8) {
     release(s);
     let transport = &s.snapshot.transport;
+    if s.snapshot.project.duration_ms == 0 || (direction < 0 && transport.position_ms == 0) {
+        return;
+    }
     let same_way = transport.playing && transport.rate * f64::from(direction) > 0.0;
     let speed = if same_way {
         let current = transport.rate.abs();
