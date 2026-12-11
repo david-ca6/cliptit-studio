@@ -180,6 +180,7 @@ thread_local! { static BOOT: RefCell<Option<Boot>> = const { RefCell::new(None) 
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
+    Subtitle,
     Import,
     Settings,
     Setup,
@@ -808,6 +809,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             editor::command(s, cliptit_core::EditorCommand::AttachPreview);
         }
         changed |= editor::tick_display(s, previous_edit);
+        changed |= editor::captions::follow(s, tx);
     }
     if let (Some(editor), Some(sequence)) = (&s.snapshot.editor, &s.snapshot.sequence) {
         let previous = s.program.presentation();
@@ -2425,6 +2427,193 @@ mod tests {
                 samples[45], samples[85]
             );
         }
+    }
+
+    #[test]
+    fn subtitle_workflow_uses_shared_history_and_leaves_the_transcript_alone() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        let source = rt.state.snapshot.project.transcript.clone();
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        settle(&mut rt);
+        click(&mut rt, "cc-generate");
+        settle(&mut rt);
+        let track = |rt: &Runtime<State>| {
+            rt.state
+                .snapshot
+                .sequence
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .clone()
+        };
+        let generated = track(&rt);
+        assert_eq!(generated.cues[0].text, "I can make this.");
+        assert!(rt.find("edit-caption-overlay").is_some());
+        click(&mut rt, "cc-next");
+        settle(&mut rt);
+        assert!(track(&rt).cues[0].text.contains("Wait,"));
+        click(&mut rt, "cc-word-3");
+        settle(&mut rt);
+        assert_eq!(track(&rt).cues[0].text, "I can make this.");
+        assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().position_ms, 2800);
+        click(&mut rt, "cc-blue");
+        assert_eq!(track(&rt).style, cliptit_core::SubtitleStyle::blue());
+        click(&mut rt, "cc-font-2");
+        assert_eq!(track(&rt).style.font, "IBM Plex Sans");
+        click(&mut rt, "cc-fill-color");
+        settle(&mut rt);
+        click(&mut rt, "cc-swatch-5");
+        click(&mut rt, "cc-apply");
+        assert_eq!(track(&rt).style.fill, "#FF5858");
+        click(&mut rt, "cc-edit");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("Fun moment!".into()));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(track(&rt).cues[1].text, "Fun moment!");
+        click(&mut rt, "cc-generate");
+        assert_eq!(track(&rt).cues[1].text, "Fun moment!");
+        click(&mut rt, "cc-keep");
+        press(&mut rt, Key::Delete);
+        settle(&mut rt);
+        assert_eq!(track(&rt).cues.len(), generated.cues.len() - 1);
+        click(&mut rt, "edit-undo");
+        assert_eq!(track(&rt).cues[1].text, "Fun moment!");
+        click(&mut rt, "edit-video");
+        assert!(rt.find("edit-caption-overlay").is_some());
+        assert_eq!(rt.state.snapshot.project.transcript, source);
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn subtitle_selection_follows_seek_but_a_stale_text_edit_cannot_replace_a_new_cue() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        click(&mut rt, "cc-generate");
+        let api = rt.state.engine.clone();
+        api.execute_json(json!({"command":"editor","action":{"op":"seek","position_ms":3010}}))
+            .unwrap();
+        settle(&mut rt);
+        click(&mut rt, "cc-edit");
+        settle(&mut rt);
+        assert_eq!(
+            element_text(&rt, "cc-input"),
+            rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1].text
+        );
+        let id = rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1]
+            .id
+            .clone();
+        api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"delete","id":id}}})).unwrap();
+        settle(&mut rt);
+        let version = api.status().editor.unwrap().version;
+        click(&mut rt, "cc-apply");
+        assert!(
+            rt.state
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("sequence changed")
+        );
+        assert_eq!(api.status().editor.unwrap().version, version);
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.error.is_none());
+        click(&mut rt, "cc-add");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("Another moment".into()));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        let cue = &rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1];
+        assert_eq!(cue.text, "Another moment");
+        assert_eq!(cue.start_ms, 3010);
+    }
+
+    #[test]
+    fn subtitle_selection_keeps_its_id_in_a_gap_and_end_holds_the_final_caption() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        let api = rt.state.engine.clone();
+        let add = |text: &str, start: u64, end: u64| {
+            api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"add","text":text,"start_ms":start,"end_ms":end}}})).unwrap()
+        };
+        add("A", 0, 1000);
+        add("B", 2000, 3000);
+        add("C", 24000, 25600);
+        let seek = |at: u64| {
+            api.execute_json(json!({"command":"editor","action":{"op":"seek","position_ms":at}}))
+                .unwrap()
+        };
+        seek(2500);
+        settle(&mut rt);
+        seek(3000);
+        settle(&mut rt);
+        assert!(rt.find("edit-caption-overlay").is_none());
+        let id = rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[0]
+            .id
+            .clone();
+        api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"delete","id":id}}})).unwrap();
+        settle(&mut rt);
+        press(&mut rt, Key::Delete);
+        settle(&mut rt);
+        let seq = rt.state.snapshot.sequence.as_ref().unwrap();
+        assert_eq!(seq.subtitles.cues.len(), 1);
+        assert_eq!(seq.subtitles.cues[0].text, "C");
+        seek(25600);
+        settle(&mut rt);
+        assert!(rt.find("edit-caption-overlay").is_some());
+        click(&mut rt, "cc-edit");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("  ".into()));
+        click(&mut rt, "cc-apply");
+        assert!(rt.state.error.is_some());
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.state.error.is_none() && rt.state.dialog.is_none());
+    }
+
+    #[test]
+    fn subtitle_lane_drag_moves_and_trims_at_minimum_window_size() {
+        let mut rt = runtime(1120., 760.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "cc-open");
+        click(&mut rt, "cc-generate");
+        settle(&mut rt);
+        let cue = |rt: &Runtime<State>| {
+            rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[0].clone()
+        };
+        let original = cue(&rt);
+        let key = format!("cc-block-{}", original.id);
+        let (x, y) = rt.find(&key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 16., y);
+        rt.frame(0.016);
+        rt.pointer_up(x + 16., y);
+        settle(&mut rt);
+        let moved = cue(&rt);
+        assert!(moved.start_ms > 0);
+        assert_eq!(moved.end_ms - moved.start_ms, original.end_ms);
+        assert_eq!(moved.words[0].start_ms, moved.start_ms);
+        let [x, y, w, h] = rect(&rt, &key);
+        rt.pointer_down(x + w - 4., y + h / 2.);
+        rt.pointer_move(x + w + 12., y + h / 2.);
+        rt.frame(0.016);
+        rt.pointer_up(x + w + 12., y + h / 2.);
+        settle(&mut rt);
+        assert_eq!(cue(&rt).start_ms, moved.start_ms);
+        assert!(cue(&rt).end_ms > moved.end_ms);
+        click(&mut rt, "edit-undo");
+        assert_eq!(cue(&rt), moved);
+        click(&mut rt, "edit-undo");
+        assert_eq!(cue(&rt), original);
     }
 
     #[test]

@@ -36,6 +36,12 @@ Both timelines use the same shortcut handler. In the editor, the ruler shows In 
 
 The source clock and sequence clock are independent. Source playback stops when the editor opens. Returning to Source restores the review workspace. No action changes transcript word times.
 
+## Subtitles
+
+Select Subtitles or click the amber CC lane to switch from video tools to subtitle tools. The left panel groups transcript words from one dialogue track. Click a cue to seek. The toolbar merges neighboring cues. The inspector splits the selection after a word and sets the style for all cues. The program monitor draws the subtitle inside the picture after video zoom. Playback updates the overlay at cue boundaries.
+
+The CC lane uses independent sequence time. Moving an A/V segment leaves captions in place. If the move shortens the sequence, the editor removes captions beyond the new end and trims those that cross it. Check the last subtitle after the move. Undo restores the video and the captions. Regenerate after rearranging dialogue, then make manual corrections. Regeneration requires confirmation in the UI and supports Undo.
+
 ## Top bar
 
 The top bar uses a small native vector brand mark, a compact project label, and clear session controls. The synthetic demo badge uses amber text and an outlined treatment. Import is the primary action. The API control continues to show session state.

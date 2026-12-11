@@ -387,6 +387,15 @@ impl Drop for EditPlayer {
     }
 }
 
+/// The program holds the final frame at Out when paused or starting in reverse.
+pub(super) fn sample_ms(position: u64, duration: u64, playing: bool, rate: f64) -> u64 {
+    if !playing || rate < 0. {
+        position.min(duration.saturating_sub(1))
+    } else {
+        position
+    }
+}
+
 impl EditPlayer {
     /// Set playback shuttle speed before calling [`sync`](Self::sync).
     ///
@@ -423,14 +432,8 @@ impl EditPlayer {
         let reverse = playing && rate < 0.0;
         let forward = playing && rate > 0.0;
 
-        // At the exclusive end keep the last picture visible when paused or
-        // starting reverse playback. An actual gap within the edit stays black.
         let duration_ms = sequence.duration_ms();
-        let position_ms = if !playing || (reverse && position_ms >= duration_ms) {
-            position_ms.min(duration_ms.saturating_sub(1))
-        } else {
-            position_ms
-        };
+        let position_ms = sample_ms(position_ms, duration_ms, playing, rate);
 
         let lookahead_ms = if forward {
             (PREROLL_LEAD_WALL_MS * rate).round() as u64
@@ -841,6 +844,10 @@ impl EditPlayer {
         self.rate = 1.0;
     }
 
+    pub(super) fn picture_bounds(&self, width: f32, height: f32) -> [f32; 4] {
+        let frame = compute_zoom_layout(width, height, self.intrinsic_size, 1.).frame;
+        [frame.x, frame.y, frame.w, frame.h]
+    }
     pub(super) fn view(&self, width: f32, height: f32) -> El {
         let width = sanitize_extent(width);
         let height = sanitize_extent(height);
@@ -2047,6 +2054,7 @@ mod tests {
         let mut overlay = make_segment("overlay", 1, 0, 5000, 7000);
         overlay.volume = 0.5;
         let seq = Sequence {
+            subtitles: Default::default(),
             segments: vec![base, overlay],
             levels: [0.5, 0.25, 1.0],
         };
@@ -2096,6 +2104,7 @@ mod tests {
         top.volume = 0.8;
 
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![bottom, middle, top],
             levels: [0.5, 0.8, 0.25],
         };
@@ -2426,6 +2435,7 @@ mod tests {
     #[test]
     fn clear_and_generation_change_release_track_players() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 1_000, 5_000),
                 make_segment("b", 1, 0, 2_000, 6_000),
@@ -2457,6 +2467,7 @@ mod tests {
     #[test]
     fn view_renders_offline_error_gap_and_playing_multitrack_elements() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 1_000, 5_000),
                 make_segment("b", 2, 0, 2_000, 6_000),
@@ -2604,6 +2615,7 @@ mod tests {
         nan_seg.volume = f32::INFINITY;
 
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![bad_track, zero_dur, nan_seg],
             levels: [1.0, f32::NAN, 1.0],
         };
@@ -2621,6 +2633,7 @@ mod tests {
     #[test]
     fn shuttle_forward_rates_reach_rune_without_sync_storms_or_false_jumps() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![make_segment("a", 0, 0, 10_000, 90_000)],
             levels: [1.0, 1.0, 1.0],
         };
@@ -2808,6 +2821,7 @@ mod tests {
     #[test]
     fn reverse_shuttle_mutes_coalesces_seeks_parks_hidden_tracks_and_resumes_cleanly() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("base", 0, 0, 10_000, 30_000),
                 make_segment("overlay", 1, 0, 40_000, 60_000),
@@ -2907,6 +2921,7 @@ mod tests {
         base.volume = 0.0;
         let overlay = make_segment("overlay", 1, 0, 30_000, 35_000);
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![base, overlay],
             levels: [1.0, 1.0, 1.0],
         };
@@ -2951,6 +2966,7 @@ mod tests {
     #[test]
     fn upcoming_inactive_track_prerolls_muted_before_entry() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("base", 0, 0, 10_000, 20_000),
                 make_segment("broll", 1, 5_000, 30_000, 35_000),
@@ -2988,6 +3004,7 @@ mod tests {
         // Segment A (0..3000, offset +10_000) -> contiguous split A2 (2000..3000, offset +10_000)
         // -> jump cut B (3000..4000, offset +42_000) -> jump cut C (4000..7000, offset +76_000).
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("a1", 0, 0, 10_000, 12_000),
                 make_segment("a2", 0, 2_000, 12_000, 13_000),
@@ -3069,6 +3086,7 @@ mod tests {
     #[test]
     fn reverse_from_exclusive_end_keeps_last_frame_visible_and_primes_muted() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![make_segment("clip", 0, 0, 10_000, 15_000)],
             levels: [1.0, 1.0, 1.0],
         };
@@ -3086,6 +3104,7 @@ mod tests {
     #[test]
     fn standby_bridges_short_gap_into_track_preroll_and_entry() {
         let sequence = Sequence {
+            subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 10_000, 13_000),
                 make_segment("b", 0, 3_300, 45_000, 48_000),

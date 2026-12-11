@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = ["gui"]
-gui = ["dep:rune"]
+gui = ["dep:rune", "dep:ab_glyph"]
 
 [dependencies]
+ab_glyph = { version = "0.2", optional = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

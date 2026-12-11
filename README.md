@@ -77,6 +77,17 @@ In the editor, **M** bookmarks the original VOD time of the visible picture. **I
 
 The editor uses three linked audio/video tracks from the same VOD. Zoom ranges from 1x to 4x. Track and segment volumes range from 0% to 100% and multiply together. Preview uses independent native decoders. Slow media seeks can delay a cut or the start of a layer.
 
+### Subtitle a clip
+
+![Subtitle editor with Comic gold on a synthetic test video](assets/subtitle-editor.png)
+
+1. Open **Subtitles**. Choose the track with the dialogue and select **Generate from transcript**. The editor follows the cuts on that track and groups words by punctuation, pauses and length. Click the word or gap limit to change it. Choose **One word** to start with separate words and merge them by hand. If several words overlap, increase the limit to keep their timings.
+2. Select a subtitle in the list or the CC lane. **Merge previous** and **Merge next** join phrases. Click a word in the inspector to split after it. With the playhead inside a selected subtitle of at least two words, **S** splits at the nearest word boundary. Use **Edit text** for corrections or **+ Add** in a gap.
+3. Drag a subtitle to move it. Drag its left or right edge to change its duration. In subtitle mode, **Delete** removes the selected subtitle. **Undo** restores it.
+4. Choose **Comic gold** or **Blue pop**, then adjust the font, size, uppercase, fill, two outlines, shadow and bottom margin. Click a color swatch to enter a hex color. The style applies to the whole clip.
+
+The preview and saved project include subtitles. The CC lane keeps its own timing when you rearrange video. Shortening the sequence trims or removes subtitles past the new end. Undo restores them. Generate after the main cuts. Regenerating replaces manual text and timing edits after confirmation. It keeps the style. Saving an In/Out range as a Moment copies its subtitles.
+
 ## Scripting and headless mode
 
 The API is off by default. The top bar enables it for this session. Settings can enable it for future launches. CLI activation prints one JSON discovery record containing the URL, port, and process token to stdout. Logs go to stderr.
@@ -185,7 +196,7 @@ Tests cover timing, source offsets and gaps, project rollback, word seeking, ana
 
 [Validation results](docs/validation.md) record the checks, review corrections, and remaining test limits. [Timeline measurements](docs/performance.md) cover a synthetic four-hour source.
 
-Subtitle editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
+Final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
 
 The native UI was built and checked on Apple silicon. Other platform runtimes need their own validation. See [third-party notices](THIRD_PARTY_NOTICES.md) before distributing the application or model weights.
 

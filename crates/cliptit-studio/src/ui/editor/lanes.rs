@@ -7,7 +7,8 @@ const GUTTER: f32 = 142.0;
 const LANE: f32 = 64.0;
 const RULER: f32 = 26.0;
 const TOOLS: f32 = 44.0;
-pub(super) const HEIGHT: f32 = TOOLS + RULER + LANE * TRACKS as f32;
+const CC: f32 = 38.;
+pub(super) const HEIGHT: f32 = CC + TOOLS + RULER + LANE * TRACKS as f32;
 
 #[derive(Hash)]
 pub(super) struct DropTarget {
@@ -66,7 +67,7 @@ fn tools(s: &State, w: Window) -> El {
                 .any(|y| y.track == x.track && y.id != x.id && (y.at_ms > x.at_ms) == right)
         })
     };
-    row()
+    let bar = row()
         .h(TOOLS)
         .w_full()
         .center_y()
@@ -78,40 +79,44 @@ fn tools(s: &State, w: Window) -> El {
             label("SEQUENCE", 10.0, INK)
                 .font(TextStyle::new(10.0, 650.0).tracking(1.4))
                 .w(GUTTER - 18.0),
-        )
-        .child(action_button("split", "Split  S", true, can_split, split))
-        .child(
-            action_button("lift", "Delete", false, target.is_some(), |s| {
-                remove(s, false)
-            })
-            .help("Leave a gap"),
-        )
-        .child(
-            action_button(
-                "ripple",
-                "Ripple this track",
-                false,
-                target.is_some(),
-                |s| remove(s, true),
+        );
+    let bar = if s.edit.captions.open {
+        bar.child(captions::tools(s))
+    } else {
+        bar.child(action_button("split", "Split  S", true, can_split, split))
+            .child(
+                action_button("lift", "Delete", false, target.is_some(), |s| {
+                    remove(s, false)
+                })
+                .help("Leave a gap"),
             )
-            .help("Close the gap on this track"),
-        )
-        .child(el().w(1.0).h(18.0).fill(c(LINE)))
-        .child(action_button(
-            "swap-left",
-            "< Earlier",
-            false,
-            neighbor(false),
-            |s| swap(s, false),
-        ))
-        .child(action_button(
-            "swap-right",
-            "Later >",
-            false,
-            neighbor(true),
-            |s| swap(s, true),
-        ))
-        .child(el().grow(1.0))
+            .child(
+                action_button(
+                    "ripple",
+                    "Ripple this track",
+                    false,
+                    target.is_some(),
+                    |s| remove(s, true),
+                )
+                .help("Close the gap on this track"),
+            )
+            .child(el().w(1.0).h(18.0).fill(c(LINE)))
+            .child(action_button(
+                "swap-left",
+                "< Earlier",
+                false,
+                neighbor(false),
+                |s| swap(s, false),
+            ))
+            .child(action_button(
+                "swap-right",
+                "Later >",
+                false,
+                neighbor(true),
+                |s| swap(s, true),
+            ))
+    };
+    bar.child(el().grow(1.0))
         .child(mono(
             format!("{} visible", format_time(w.span)),
             10.0,
@@ -260,6 +265,7 @@ fn block(s: &State, w: Window, x: &Segment, from: u64, to: u64) -> El {
             }
             if d.phase == Phase::Down {
                 tx.focus(FOCUS, false);
+                s.edit.captions.open = false;
                 s.edit.track = track;
                 s.edit.selected = Some(id.clone());
                 s.edit.grab_version = Some(status(s).version);
@@ -387,6 +393,168 @@ pub(super) fn update_head(s: &mut State) -> bool {
     changed
 }
 
+#[derive(Hash, Clone, Copy)]
+pub(super) struct CueDrag {
+    index: usize,
+    edge: i8,
+    start: u64,
+    end: u64,
+    version: u64,
+}
+
+fn cc_lane(s: &State, w: Window) -> El {
+    let panel = &s.edit.captions;
+    let cues = &sequence(s).subtitles.cues;
+    let mut strip = el().w(w.width).h(CC).clip_soft(0.).key("cc-lane");
+    if cues.is_empty() {
+        strip = strip.child(
+            label(
+                "Generate subtitles from the transcript or add one at the playhead.",
+                11.,
+                MUTED,
+            )
+            .absolute(9., 11.),
+        );
+    }
+    let first = cues.partition_point(|cue| cue.end_ms <= w.start);
+    for (i, cue) in cues
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, cue)| cue.start_ms < w.start + w.span)
+    {
+        let x = w.x(cue.start_ms).max(0.);
+        let width = (w.x(cue.end_ms).min(w.width) - x - 1.).max(2.);
+        let selected = panel.open && panel.selected == Some(i);
+        let version = status(s).version;
+        let left = cue.start_ms >= w.start;
+        let right = cue.end_ms <= w.start + w.span;
+        let mut block = el()
+            .key(format!("cc-block-{}", cue.id))
+            .absolute(x, 3.)
+            .size(width, CC - 6.)
+            .clip_soft(0.)
+            .radius(4.)
+            .frame_motion(rune::Anim::INSTANT)
+            .fill(c(AMBER).alpha(if selected { 0.29 } else { 0.12 }))
+            .border(1., c(AMBER).alpha(if selected { 1. } else { 0.45 }))
+            .role("button")
+            .label(&cue.text)
+            .help(format!(
+                "{}   {}",
+                markers::time_text(cue.start_ms, cue.end_ms),
+                cue.text
+            ))
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if d.cancelled() || status(s).version != version {
+                    s.edit.captions.drag = None;
+                    return;
+                }
+                let cues = &sequence(s).subtitles.cues;
+                let Some(cue) = cues.get(i) else { return };
+                let start = cue.start_ms;
+                let end = cue.end_ms;
+                if d.phase == Phase::Down {
+                    tx.focus(FOCUS, false);
+                    let handle = (width * 0.25).min(8.);
+                    let edge = if left && d.x < handle {
+                        -1
+                    } else if right && d.x > width - handle {
+                        1
+                    } else {
+                        0
+                    };
+                    s.edit.captions.open = true;
+                    captions::choose(s, Some(i));
+                    s.edit.captions.drag = Some(CueDrag {
+                        index: i,
+                        edge,
+                        start,
+                        end,
+                        version,
+                    });
+                    s.edit.start = w.start;
+                } else if let Some(mut drag) = s
+                    .edit
+                    .captions
+                    .drag
+                    .filter(|d| d.index == i && d.version == version)
+                {
+                    let min = i.checked_sub(1).map_or(0, |prev| cues[prev].end_ms);
+                    let max = cues
+                        .get(i + 1)
+                        .map_or(status(s).duration_ms, |c| c.start_ms);
+                    let delta = (d.dx as f64 / w.width as f64 * w.span as f64).round() as i64;
+                    if d.dx.abs() <= 2. {
+                        drag.start = start;
+                        drag.end = end;
+                    } else {
+                        match drag.edge {
+                            -1 => {
+                                drag.start = start.saturating_add_signed(delta).clamp(min, end - 1)
+                            }
+                            1 => drag.end = end.saturating_add_signed(delta).clamp(start + 1, max),
+                            _ => {
+                                drag.start = start
+                                    .saturating_add_signed(delta)
+                                    .clamp(min, max - (end - start));
+                                drag.end = drag.start + (end - start);
+                            }
+                        }
+                    }
+                    if d.phase == Phase::Up {
+                        s.edit.captions.drag = None;
+                        if (drag.start, drag.end) != (start, end) {
+                            captions::retime(s, drag.start, drag.end);
+                        } else {
+                            seek(s, w.at(x + d.x).clamp(start, end - 1));
+                        }
+                    } else {
+                        s.edit.captions.drag = Some(drag);
+                    }
+                }
+                tx.instant();
+            });
+        if width > 20. {
+            block = block.child(
+                label(&cue.text, 11., if selected { INK } else { AMBER })
+                    .absolute(8., 7.)
+                    .w(width - 16.)
+                    .truncate(),
+            );
+            if selected {
+                for offset in [3., width - 5.] {
+                    block =
+                        block.child(el().absolute(offset, 8.).size(2., CC - 22.).fill(c(AMBER)));
+                }
+            }
+        }
+        strip = strip.child(block);
+    }
+    if let Some(d) = panel.drag {
+        strip = strip.child(
+            el().absolute(w.x(d.start), 2.)
+                .size((w.x(d.end) - w.x(d.start)).max(1.), CC - 4.)
+                .border(1., c(AMBER))
+                .fill(c(AMBER).alpha(0.14)),
+        );
+    }
+    row()
+        .w_full()
+        .h(CC)
+        .fill(c("#15171a"))
+        .border_sides([0., 0., 1., 0.], c(LINE))
+        .child(
+            row()
+                .w(GUTTER)
+                .h(CC)
+                .pl(9.)
+                .center_y()
+                .child(button("cc-open", "CC   Subtitles", panel.open, captions::show).h(25.)),
+        )
+        .child(strip)
+}
+
 pub(super) fn view(s: &State, width: f32) -> El {
     let w = Window::new(s, width - GUTTER);
     let mut ruler = el()
@@ -440,6 +608,19 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 .child(mono("LINKED A/V", 9.0, MUTED).w(GUTTER).pl(12.0).pt(6.0))
                 .child(ruler),
         )
+        .child(rune::memo(
+            "cc-timeline",
+            (
+                e.version,
+                s.edit.captions.open,
+                s.edit.captions.selected,
+                s.edit.captions.drag,
+                w.start,
+                w.span,
+                w.width.to_bits(),
+            ),
+            || cc_lane(s, w),
+        ))
         .child(rune::memo(
             "editor-lanes",
             (
