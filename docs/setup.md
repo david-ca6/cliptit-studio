@@ -164,3 +164,9 @@ checks remain separate acceptance work. See [validation.md](validation.md).
 
 ELI5 TL;DR: Check the tools first. Download a model only when you choose to.
 Give the app its local model path, run analysis, and save the results.
+
+Installers hold an OS file lock for the managed environment. A second app
+process must wait or retry after the first installation finishes. The lock file
+stays in place so a running lock cannot become detached from its path.
+Windows installer process-tree cleanup is not validated; use the manual setup
+steps on Windows. Automated cancellation is validated on macOS and Linux.

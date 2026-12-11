@@ -592,7 +592,11 @@ impl State {
             }
             Err(error) => {
                 self.install_details = error.details.clone();
-                if install.cancelling {
+                if error
+                    .details
+                    .as_ref()
+                    .is_some_and(|details| details["status"] == "cancelled")
+                {
                     let message = format!("Cancelled {} installation.", install.title);
                     self.setup_notice = Some(SetupNotice::Cancelled(message.clone()));
                     self.notice = message;
@@ -2624,6 +2628,42 @@ mod tests {
             rect(&rt, "dialog-error"),
             rect(&rt, "dialog"),
         );
+    }
+
+    #[test]
+    fn cancel_request_preserves_a_worker_failure_and_uses_the_confirmed_outcome() {
+        for (outcome, cancelling) in [("failed", true), ("cancelled", false)] {
+            let mut rt = runtime_with(Engine::new(Project::default()), 1120.0, 760.0);
+            let (sender, result) = mpsc::channel();
+            let mut error =
+                CoreError::new(cliptit_core::ErrorCode::JobFailed, "real package failure");
+            error.details = Some(json!({"status": outcome}));
+            sender.send(Err(error)).unwrap();
+            rt.state.dialog = Some(Dialog::Setup);
+            rt.state.dependency_install = Some(DependencyInstall {
+                feature: "python",
+                title: "Python",
+                cancel: Arc::new(AtomicBool::new(cancelling)),
+                cancelling,
+                result,
+                worker: None,
+            });
+            rt.update(|state, _| assert!(state.poll_dependency_install()));
+            rt.frame(0.016);
+            if outcome == "failed" {
+                assert!(
+                    rt.state
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("real package failure")
+                );
+                assert!(has_text(&rt, "real package failure"));
+            } else {
+                assert!(rt.state.error.is_none());
+                assert!(element_text(&rt, "install-status").contains("Cancelled"));
+            }
+        }
     }
 
     #[cfg(unix)]

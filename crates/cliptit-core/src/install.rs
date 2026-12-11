@@ -254,7 +254,9 @@ fn is_supported_python(version: &str) -> bool {
 }
 
 fn cancelled() -> CoreError {
-    CoreError::new(ErrorCode::Io, "The dependency installation was cancelled")
+    let mut error = CoreError::new(ErrorCode::Io, "The dependency installation was cancelled");
+    error.details = Some(json!({"status": "cancelled"}));
+    error
 }
 
 /// Cheap installer facts for the setup report. This runs no subprocess.
@@ -555,7 +557,11 @@ impl Installer<'_> {
         feature: DependencyFeature,
         status: &str,
     ) -> CoreError {
-        let status = if error.message.contains("cancelled") {
+        let status = if error
+            .details
+            .as_ref()
+            .is_some_and(|details| details["status"] == "cancelled")
+        {
             "cancelled"
         } else {
             status
@@ -733,7 +739,9 @@ impl Installer<'_> {
 
     fn ensure_pip(&mut self, feature: DependencyFeature, python: &Path) -> Result<(), CoreError> {
         let probe = ["-I", "-m", "pip", "--version"].map(OsString::from);
-        let output = self.run("Check pip", python, &probe, PROBE_TIMEOUT, false)?;
+        let output = self
+            .run("Check pip", python, &probe, PROBE_TIMEOUT, false)
+            .map_err(|error| self.with_details(error, feature, "failed"))?;
         if output.success {
             return Ok(());
         }
@@ -921,6 +929,25 @@ impl Engine {
             state.helper_config.clone()
         };
         let _guard = InstallGuard(self);
+        fs::create_dir_all(&config.managed_env_dir)?;
+        // Keep this file in place. Removing it could detach an active lock
+        // from the path used by another application process.
+        let environment_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(config.managed_env_dir.join(".install.lock"))?;
+        match environment_lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "Another CliptIt process is installing dependencies in this environment. Wait for it to finish.",
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
         let mut installer = Installer {
             engine: self,
             cancel,

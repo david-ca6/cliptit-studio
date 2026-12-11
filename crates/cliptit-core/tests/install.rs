@@ -398,6 +398,43 @@ fn cancelling_a_running_install_stops_its_process_group_and_allows_a_retry() {
 }
 
 #[test]
+fn separate_engines_lock_the_shared_environment_before_running_any_program() {
+    let fixture = Fixture::new("shared-environment");
+    fixture.script("bin/python3.12", BASE_PYTHON);
+    fs::write(fixture.root.join("pip-hangs"), "").unwrap();
+    let engine = fixture.engine();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (engine, cancel) = (engine.clone(), cancel.clone());
+        thread::spawn(move || engine.install_dependencies_cancellable("downloads", &cancel))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture.root.join("ready").exists() {
+        assert!(Instant::now() < deadline, "first install did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let before = fixture.log();
+    let error = fixture.engine().install_dependencies("python").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("Another CliptIt process"));
+    assert_eq!(fixture.log(), before);
+    cancel.store(true, Ordering::Release);
+    assert!(
+        worker
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("cancelled")
+    );
+    fs::remove_file(fixture.root.join("pip-hangs")).unwrap();
+    assert_eq!(
+        fixture.engine().install_dependencies("python").unwrap()["install"]["status"],
+        "complete"
+    );
+}
+
+#[test]
 fn shutdown_refuses_new_installs_before_any_program_starts() {
     let fixture = Fixture::new("shutdown");
     fixture.script("bin/python3.12", BASE_PYTHON);
