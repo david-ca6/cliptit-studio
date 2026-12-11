@@ -2,6 +2,8 @@
 
 mod api;
 mod demo;
+mod edit;
+mod editor;
 mod engine;
 mod error;
 mod frame_timing;
@@ -15,6 +17,8 @@ mod setup;
 mod workflow;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
+pub use edit::*;
+pub use editor::{EditorCommand, EditorStatus};
 pub use engine::{
     Command, DEFAULT_FRAME_RATE, Engine, EngineStatus, FrameStepTiming, SearchHit, SearchPage,
     SearchSource, Snapshot, Timeline, Transport, matching_word, step_frame_position,

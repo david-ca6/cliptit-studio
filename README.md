@@ -27,7 +27,7 @@ Use **All** to read speech and chat side by side. **Transcript** and **Chat** wo
 
 To collect a clip, press **I** at one end and **O** at the other. The amber band shows the selection. Press **O** again to adjust the end. **Preview** plays the range once at 1x and stops at Out. Press **Enter** or click **Add clip** to keep it in **Moments**. This replaces the previous shortcut where O saved a range immediately.
 
-**Moments** lists clips and point bookmarks separately in source order. Click a name or time to seek, or use **Edit** to change its label and color. Save the project to keep these markers. Clips refer to the original VOD. They do not create new video files.
+**Moments** lists clips and point bookmarks separately in source order. Click a name or time to seek, or use **Label** on a clip and **Edit** on a bookmark to change the text and color. Save the project to keep these markers. Clips refer to the original VOD. They do not create new video files.
 
 The source timeline shows markers, video thumbnails, a waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one viewport.
 
@@ -59,6 +59,21 @@ Frame steps use nearby video packet timestamps from local ffprobe, including var
 | Cmd/Ctrl + F | Search chat and transcript |
 | Cmd/Ctrl + O | Import or analyze a source |
 | Cmd/Ctrl + S | Save a project |
+
+## Edit a Moment
+
+Double-click a clip in **Moments**, or select **Open**. The clip editor starts at sequence time zero. Use **Source** or **Esc** to return to the VOD. The source playhead stays where you left it. **Resume** reopens an edited sequence. **Preview** in Moments always plays the original range.
+
+![Native clip editor with a synthetic test pattern and demo waveform](assets/clip-editor.png)
+
+1. Click a segment, then scrub the ruler. Press **S** to split. Split at both ends of an unwanted part, then select it.
+2. Press **Delete** to leave a gap. **Shift+Delete** closes the gap on that track only. Drag a segment to move it or use **Earlier** and **Later** to exchange neighbors.
+3. Select **T1**, **T2**, or **T3**. **Append** adds a source clip to the end of that track. **At playhead** places it at the current sequence time. Segments on the same track cannot overlap. Each segment keeps its video and audio together. The highest active track supplies the picture. All active tracks contribute sound.
+4. Use **Inspector** to set track volume, segment volume, and center zoom. For a fade or zoom, set a starting value and click **+ Keyframe**. Move the playhead within the segment and adjust the slider. Each adjustment creates or updates a key at that time. Use **<** and **>** to visit keys. **Reset** removes all keys for that control.
+5. Press **Space** to preview. **Left** and **Right** move 10 ms, or 1 second with **Shift**. Use **Cmd/Ctrl+Z** to undo and **Cmd/Ctrl+Shift+Z** to redo while the clip is open.
+6. **Save project** stores all sequences and original source ranges. Closing the editor clears its undo history. The recording and transcript times stay unchanged.
+
+The editor uses three linked audio/video tracks from the same VOD. Zoom ranges from 1x to 4x. Track and segment volumes range from 0% to 100% and multiply together. Preview uses independent native decoders. Slow media seeks can delay a cut or the start of a layer.
 
 ## Scripting and headless mode
 
@@ -168,7 +183,7 @@ Tests cover timing, source offsets and gaps, project rollback, word seeking, ana
 
 [Validation results](docs/validation.md) record the checks, review corrections, and remaining test limits. [Timeline measurements](docs/performance.md) cover a synthetic four-hour source.
 
-This release is a source-review and clip-discovery workspace. Full multitrack editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
+Subtitle editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
 
 The native UI was built and checked on Apple silicon. Other platform runtimes need their own validation. See [third-party notices](THIRD_PARTY_NOTICES.md) before distributing the application or model weights.
 

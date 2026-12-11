@@ -1,5 +1,5 @@
 #[path = "timeline_perf.rs"]
-mod perf;
+pub(super) mod perf;
 #[path = "thumbnails.rs"]
 mod thumbnails;
 

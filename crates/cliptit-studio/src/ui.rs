@@ -1,4 +1,6 @@
 mod dialogs;
+mod edit_player;
+mod editor;
 mod markers;
 mod player;
 mod source_table;
@@ -187,6 +189,10 @@ enum Dialog {
 
 /// A decision the user must make before the core runs a destructive action.
 enum Confirm {
+    DeleteClip {
+        id: String,
+        revision: u64,
+    },
     /// The core refused to replace unsaved work. Retry the command on approval.
     Replace {
         command: Value,
@@ -357,6 +363,8 @@ struct State {
     saved_settings: cliptit_core::Settings,
     player: Option<Player>,
     preview: player::Preview,
+    edit: editor::Workspace,
+    program: edit_player::EditPlayer,
     waker: Option<Waker>,
     search: TextEdit,
     results: Vec<Value>,
@@ -423,6 +431,8 @@ impl State {
             settings_path: boot.settings_path,
             player: None,
             preview: player::Preview::default(),
+            edit: editor::Workspace::default(),
+            program: edit_player::EditPlayer::default(),
             waker: None,
             search: TextEdit::new(""),
             results: Vec::new(),
@@ -631,7 +641,11 @@ impl State {
         true
     }
     fn refresh(&mut self) {
+        let version = self.snapshot.editor.as_ref().map(|e| e.version);
         self.engine.refresh_snapshot(&mut self.snapshot);
+        if version != self.snapshot.editor.as_ref().map(|e| e.version) {
+            editor::reconcile(self);
+        }
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
         }
@@ -758,6 +772,11 @@ fn setup(s: &mut State, wake: Waker) {
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let previous_revision = s.snapshot.revision;
     let previous_time = s.snapshot.transport.position_ms;
+    let previous_edit = s
+        .snapshot
+        .editor
+        .as_ref()
+        .map(|e| (e.position_ms, e.playing));
     s.refresh();
     let mut changed = previous_revision != s.snapshot.revision
         || previous_time != s.snapshot.transport.position_ms;
@@ -770,24 +789,46 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         markers::close(s);
         s.last_follow_key.clear();
     }
-    if !s.timeline_focused_once {
-        // Start with the timeline selected so transport shortcuts work at once.
-        s.timeline_focused_once = true;
-        if tx.focused().is_none() && s.dialog.is_none() && s.confirm.is_none() {
-            tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+    if let (Some(editor), Some(sequence)) = (&s.snapshot.editor, &s.snapshot.sequence) {
+        changed |= previous_edit != Some((editor.position_ms, editor.playing));
+        let previous = s.program.presentation();
+        s.program.sync(
+            sequence,
+            editor.position_ms,
+            editor.playing,
+            s.snapshot.project.media_path.as_deref(),
+            s.snapshot.project_generation,
+            s.waker.as_ref(),
+        );
+        let presentation = s.program.presentation();
+        changed |= previous != presentation;
+        tx.wake_after(std::time::Duration::from_millis(
+            if editor.playing || presentation.priming {
+                16
+            } else {
+                100
+            },
+        ));
+    } else {
+        if !s.timeline_focused_once {
+            // Start with the timeline selected so transport shortcuts work at once.
+            s.timeline_focused_once = true;
+            if tx.focused().is_none() && s.dialog.is_none() && s.confirm.is_none() {
+                tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+            }
         }
+        let hold_wait = transport_keys::tick(s, std::time::Instant::now());
+        changed |= player::sync(s);
+        changed |= s.thumbnails.sync(&s.snapshot, s.waker.as_ref());
+        let wake = match s.thumbnails.wake_interval() {
+            Some(thumb_wake) => player::wake_interval(s).min(thumb_wake),
+            None => player::wake_interval(s),
+        };
+        tx.wake_after(hold_wait.map_or(wake, |wait| wait.min(wake)));
+        changed |= sources::sync_search(s, tx);
+        s.timeline_index
+            .sync_search(&s.snapshot, &s.search.text, s.source_filter);
     }
-    let hold_wait = transport_keys::tick(s, std::time::Instant::now());
-    changed |= player::sync(s);
-    changed |= s.thumbnails.sync(&s.snapshot, s.waker.as_ref());
-    let wake = match s.thumbnails.wake_interval() {
-        Some(thumb_wake) => player::wake_interval(s).min(thumb_wake),
-        None => player::wake_interval(s),
-    };
-    tx.wake_after(hold_wait.map_or(wake, |wait| wait.min(wake)));
-    changed |= sources::sync_search(s, tx);
-    s.timeline_index
-        .sync_search(&s.snapshot, &s.search.text, s.source_filter);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
             s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
@@ -804,7 +845,10 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    if s.snapshot.settings.follow_playhead && s.search.text.trim().is_empty() {
+    if s.snapshot.editor.is_none()
+        && s.snapshot.settings.follow_playhead
+        && s.search.text.trim().is_empty()
+    {
         let time = s.snapshot.transport.position_ms;
         let active_word = (s.source_filter != "chat")
             .then(|| s.source_table.active_word(time))
@@ -851,6 +895,9 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
         return false;
     }
+    if s.snapshot.editor.is_some() {
+        return editor::on_key(s, event, tx);
+    }
     if event.is_command('f') {
         tx.focus("source-search", true);
         return true;
@@ -895,7 +942,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let right = (width * 0.185).clamp(240.0, 304.0);
     let left = (width * 0.35).clamp(376.0, 760.0);
     let main_h = (height - 52.0 - timeline::TIMELINE_HEIGHT - 26.0).max(250.0);
-    let mut root = col()
+    let mut root = if s.snapshot.editor.is_some() {
+        editor::view(s, width, height)
+    } else {
+        col()
         .key("workspace")
         .w_full()
         .h_full()
@@ -957,7 +1007,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     )
                     .truncate(),
                 )
-        });
+        })
+    };
     if let Some(dialog) = s.dialog {
         root = root.child(dialogs::view(s, dialog, width, height));
     }
@@ -2303,6 +2354,138 @@ mod tests {
             rt.state.player.as_ref().unwrap().source()
         ));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn editor_double_click_cut_keyframe_append_and_save_state() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "marker-label-demo-marker-duck");
+        click(&mut rt, "marker-label-demo-marker-duck");
+        settle(&mut rt);
+        assert!(rt.state.snapshot.editor.is_some());
+        let pos = rt.state.snapshot.transport.position_ms;
+        click(&mut rt, "sequence-ruler");
+        click(&mut rt, "split");
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            2
+        );
+        click(&mut rt, "key-zoom");
+        click(&mut rt, "key-volume");
+        click(&mut rt, "segment-end");
+        click(&mut rt, "zoom-plus");
+        click(&mut rt, "volume-minus");
+        click(&mut rt, "track-minus");
+        let seq = rt.state.snapshot.sequence.as_ref().unwrap();
+        assert_eq!(seq.segments[1].zoom_keys.len(), 2);
+        assert_eq!(seq.segments[1].volume_keys.len(), 2);
+        assert_eq!(seq.levels[0], 0.95);
+        click(&mut rt, "target-1");
+        click(&mut rt, "append-demo-marker-duck");
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            3
+        );
+        click(&mut rt, "edit-undo");
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            2
+        );
+        click(&mut rt, "edit-redo");
+        click(&mut rt, "edit-back");
+        settle(&mut rt);
+        assert!(rt.state.snapshot.editor.is_none());
+        assert_eq!(rt.state.snapshot.transport.position_ms, pos);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            3
+        );
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        click(&mut rt, "delete-demo-marker-duck");
+        assert!(rt.state.confirm.is_some());
+        click(&mut rt, "confirm-cancel");
+        assert!(
+            rt.state
+                .snapshot
+                .project
+                .sequences
+                .contains_key("demo-marker-duck")
+        );
+    }
+
+    #[test]
+    fn editor_rejects_drop_on_occupied_track_without_changing_history() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "target-1");
+        click(&mut rt, "track-minus");
+        click(&mut rt, "append-demo-marker-duck");
+        settle(&mut rt);
+        let before = rt.state.engine.snapshot();
+        assert_eq!(before.sequence.as_ref().unwrap().segments[1].track, 1);
+        let id = &before.sequence.as_ref().unwrap().segments[1].id;
+        let (x, y) = rt.find(&format!("segment-{id}")).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 64.);
+        rt.frame(0.016);
+        rt.pointer_up(x, y + 64.);
+        settle(&mut rt);
+        let after = rt.state.engine.snapshot();
+        assert_eq!(
+            before.editor.unwrap().version,
+            after.editor.unwrap().version
+        );
+        assert_eq!(before.sequence, after.sequence);
+        assert!(rt.state.error.as_deref().unwrap().contains("Track 1"));
+    }
+
+    #[test]
+    fn editor_drag_split_and_ripple_at_minimum_size() {
+        let mut rt = runtime(1120., 760.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        settle(&mut rt);
+        let key = format!(
+            "segment-{}",
+            rt.state.snapshot.sequence.as_ref().unwrap().segments[0].id
+        );
+        let (x, y) = rt.find(&key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 64.0);
+        rt.frame(0.016);
+        rt.pointer_up(x, y - 64.0);
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments[0].track,
+            1
+        );
+        click(&mut rt, "sequence-ruler");
+        press(&mut rt, Key::Text("s".into()));
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            2
+        );
+        click(&mut rt, "swap-left");
+        click(&mut rt, "ripple");
+        assert_eq!(
+            rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+            1
+        );
+        assert_eq!(
+            rt.state.snapshot.editor.as_ref().unwrap().duration_ms,
+            12800
+        );
+        click(&mut rt, "lift");
+        assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().duration_ms, 0);
+        click(&mut rt, "append-demo-marker-duck");
+        assert_eq!(
+            rt.state.snapshot.editor.as_ref().unwrap().duration_ms,
+            25600
+        );
     }
 
     #[test]

@@ -844,6 +844,30 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
     };
     let save_title = if path.is_some() { "Save" } else { "Save as..." };
     match confirm {
+        Confirm::DeleteClip { id, revision } => {
+            let id = id.clone();
+            let revision = *revision;
+            let actions=row().w_full().justify_end().gap(8.0)
+                .child(button("confirm-cancel","Cancel",false,|s|s.confirm=None))
+                .child(button("confirm-delete-clip","Delete clip and edits",false,move |s|{
+                    if s.try_dispatch(json!({"command":"delete_edited_clip","id":id,"expected_project_revision":revision})) {
+                        s.confirm=None;
+                        s.notice="Clip deleted".into();
+                    }
+                }));
+            confirm_frame(
+                "Delete this edited clip?",
+                wrapped_label(
+                    "This removes the clip and its entire sequence. The source recording and other clips will stay intact.",
+                    13.0,
+                    INK,
+                ),
+                actions,
+                s,
+                width,
+                height,
+            )
+        }
         Confirm::Replace {
             unsaved,
             active_jobs,

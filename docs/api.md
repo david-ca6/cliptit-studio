@@ -60,6 +60,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
 | Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `play_range`, `pause`, `toggle_play`, `set_rate`, `set_frame_rate`, `step_frames` |
 | Timeline | `set_zoom`, `zoom`, `set_in`, `set_out`, `select_range`, `clear_selection`, `save_selection` |
+| Clip editor | `open_editor`, `editor`, `delete_edited_clip` |
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
 | Settings | `set_chat_delay`, `set_follow`, `update_settings`, `load_settings`, `save_settings` |
@@ -99,6 +100,44 @@ A marker is a point when `start_ms == end_ms` and a range otherwise. New `label`
 `update_marker` changes only the fields it receives. `start_ms` alone moves the marker and keeps its length. `"color": null` clears the color. The earlier form with `start_ms`, `end_ms`, and `label` still works. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
 
 `seek` advances `transport.seek_revision`. `sync_position` applies a decoded media position without a new seek request. Send its optional `seek_revision` field with the revision captured by the media player. A stale decoder update returns `conflict` and cannot overwrite a newer seek. Headless playback uses elapsed monotonic time, applies the selected rate, and stops at the source duration. The UI sets `set_transport_clock` with `external: true` when a media player attaches. In this mode, only decoder updates advance the position. This keeps buffering from advancing the editor clock. Detaching the player restores the internal clock. Playback rate magnitudes are limited to 0.1 through 8.0. A negative rate plays in reverse on the internal clock and stops at zero; `play` at zero with a negative rate stays paused. The UI switches to the internal clock for reverse playback and moves the decoder with exact seeks. `set_frame_rate` stores the decoder frame rate (1 to 1000 fps, or `null`) in `transport.frame_rate`. `step_frames` pauses and moves to the first integer millisecond of the frame `frames` away, clamped to the first and last frames. On a media source the engine reads the actual video packet timestamps of a bounded window near the playhead with the local ffprobe, so variable frame rate media steps between real frames. Source time counts from the container `start_time`, the same origin as the player and transcript. When the window is not cached yet, the command returns at once with `transport.frame_step_pending` set to the frames still to move; the playhead moves when the scan finishes. A scan trusts its window only up to the decode timestamp of the last packet it read, so B-frames that arrive after a later packet are still counted; it reads further, within a bounded limit, until that timestamp passes the window end. More `step_frames` calls during the scan add to the pending count. When they add up to zero, the playhead moves at once to the frame that the scan has reached and no delayed move remains: `frame_step_pending` is zero only when no step waits. `seek`, `play`, and a source change cancel a pending step. Each step compares the media file length, modification time, and inode with the cached frame times; a file replaced at the same path drops the cache and a scan of the old file, and a waiting step whose file changes during its scan is canceled. `transport.frame_step_timing` reports `decoded` or `nominal` for the last completed step. Without ffprobe, without a video stream, or without media, steps use the nominal `frame_rate` (30 fps when unknown) and report `nominal`. A zoom factor above one narrows the viewport around the anchor.
+
+### Clip editor
+
+Open a range marker. The editor pauses the source transport and starts its own sequence clock at zero. Opening an untouched clip does not change the project. Use `get_state` to read the active `sequence` and segment IDs. Both state and status include `editor` with the marker ID, version, playhead, duration, playing flag and undo/redo availability. These fields are null when closed.
+
+Send each example separately. Replace IDs and version values with those returned by your session.
+
+```json
+{"command":"open_editor","marker_id":"demo-marker-duck"}
+{"command":"get_state"}
+{"command":"editor","action":{"op":"seek","position_ms":3000}}
+{"command":"editor","expected_version":1,"action":{"op":"apply","action":{"op":"split","id":"segment-id","at_ms":3000}}}
+{"command":"editor","action":{"op":"apply","action":{"op":"set_track","track":1,"volume":0.5}}}
+{"command":"editor","action":{"op":"apply","action":{"op":"set_key","id":"segment-id","parameter":"zoom","offset_ms":500,"value":1.5}}}
+{"command":"editor","action":{"op":"play"}}
+{"command":"editor","action":{"op":"pause"}}
+{"command":"editor","action":{"op":"undo"}}
+{"command":"editor","action":{"op":"redo"}}
+{"command":"editor","action":{"op":"close"}}
+```
+
+Use `expected_generation` on open and `expected_version` on editor commands to reject stale actions. Each open, edit, undo and redo changes the editor version. Seeking and editing pause sequence playback. Play at the end restarts at zero. Closing leaves edits in the project and clears session history. Save the project to write them to disk.
+
+| Apply operation | Fields | Effect |
+| --- | --- | --- |
+| `insert` | `track, at_ms, start_ms, end_ms` | Place a half-open source range at sequence time |
+| `split` | `id, at_ms` | Cut at sequence time and preserve the keyframe curves |
+| `move` | `id, track, at_ms` | Move to a free position |
+| `swap` | `id, right` | Exchange neighbors on one track |
+| `delete` | `id, ripple` | Optionally close the gap on that track |
+| `set_track` | `track, volume` | Set the track gain |
+| `set_value` | `id, parameter, value` | Set a constant and remove that parameter's keys |
+| `set_key` | `id, parameter, offset_ms, value` | Insert or replace a key |
+| `remove_key` | `id, parameter, offset_ms` | Remove one key |
+
+Track indices 0 through 2 map to T1 through T3. A segment cannot overlap another on the same track. Parameters are `zoom` (1 through 4) and `volume` (0 through 1). Track gain multiplies segment gain. Key offsets run from zero through segment duration inclusive. Values interpolate linearly and hold outside the first and last keys. Each operation validates the entire result before replacing the sequence.
+
+An open or edited clip keeps its original source bounds. Labels and colors remain editable. To remove a clip that has edits, close it and send `delete_edited_clip` with `id` and `expected_project_revision` from the latest state. The operation removes the marker and its sequence together.
 
 ### Search and chat analytics
 
@@ -175,7 +214,7 @@ On Unix, cancellation sends SIGTERM so the helper can stop its child processes. 
 
 ## Project format and settings
 
-Version 1 project files contain the source ID, title, integer `duration_ms`, optional local media path, demo flag, chat, transcript spans and original words, waveform peaks and resolutions, overlapping classification bands, provenance, and markers. Source ranges are half-open `[start_ms, end_ms)`. A marker with `start_ms == end_ms` is a point. Marker `label` and `color` are optional, so earlier project files load unchanged. Loads reject unsupported versions, duplicate IDs, out-of-range or non-monotonic start timestamps, malformed peaks, and non-finite confidence. Overlapping model words and zero-width subwords are preserved without timestamp changes. A failed load leaves the active project intact. Saves write a temporary file, synchronize it, then rename it.
+Version 1 project files contain the source ID, title, integer `duration_ms`, optional local media path, demo flag, chat, transcript spans and original words, waveform peaks and resolutions, overlapping classification bands, provenance, markers, and an optional `sequences` map keyed by range marker ID. Older builds reject files with this extra field. Source ranges are half-open `[start_ms, end_ms)`. A marker with `start_ms == end_ms` is a point. Marker `label` and `color` are optional, so earlier project files load unchanged. Loads reject unsupported versions, duplicate IDs, out-of-range or non-monotonic start timestamps, malformed peaks, and non-finite confidence. Overlapping model words and zero-width subwords are preserved without timestamp changes. A failed load leaves the active project intact. Saves write a temporary file, synchronize it, then rename it.
 
 `Settings::load` returns defaults if the file is absent. Partial settings use defaults for missing fields. Defaults are:
 

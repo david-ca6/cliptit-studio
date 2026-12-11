@@ -224,3 +224,36 @@ fn api_selects_saves_and_previews_a_clip_on_the_shared_source_clock() {
     assert_eq!(result["transport"]["position_ms"], 45250);
     assert_eq!(result["transport"]["playing"], false);
 }
+
+#[test]
+fn api_edits_a_multitrack_sequence_and_returns_its_clock() {
+    let engine = Engine::demo();
+    let server = ApiServer::start(engine.clone(), 0).unwrap();
+    let d = server.discovery();
+    let post = |command: Value| {
+        let (status, body, _) = request(
+            d.port,
+            "POST",
+            "/command",
+            Some(&d.token),
+            "Content-Type: application/json\r\n",
+            &command.to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    let result = post(json!({"command":"open_editor","marker_id":"demo-marker-duck"}));
+    let version = &result["editor"]["version"];
+    post(
+        json!({"command":"editor","expected_version":version,"action":{"op":"apply","action":{"op":"insert","track":2,"at_ms":1000,"start_ms":500,"end_ms":2000}}}),
+    );
+    post(json!({"command":"editor","action":{"op":"seek","position_ms":1100}}));
+    let state = post(json!({"command":"get_state"}));
+    assert_eq!(state["editor"]["position_ms"], 1100);
+    assert_eq!(state["sequence"]["segments"][1]["track"], 2);
+    assert_eq!(
+        state["sequence"],
+        state["project"]["sequences"]["demo-marker-duck"]
+    );
+    assert_eq!(state["sequence"], json!(engine.snapshot().sequence));
+}

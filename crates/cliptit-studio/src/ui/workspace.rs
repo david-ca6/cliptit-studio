@@ -612,6 +612,7 @@ fn marker_row(s: &State, marker: &cliptit_core::Marker) -> El {
     let current = (start..end).contains(&now) || (point && start == now);
     let mut content = col()
         .key(format!("marker-row-{id}"))
+        .on_press(State::seek_from_list(start))
         .frame_motion(rune::Anim::INSTANT)
         .w_full()
         .min_w(0.0)
@@ -643,8 +644,7 @@ fn marker_row(s: &State, marker: &cliptit_core::Marker) -> El {
                         .truncate()
                         .help_when_truncated(name)
                         .min_w(0.0)
-                        .grow(1.0)
-                        .on_press(State::seek_from_list(start)),
+                        .grow(1.0),
                 )
                 .child(if point {
                     el()
@@ -653,41 +653,70 @@ fn marker_row(s: &State, marker: &cliptit_core::Marker) -> El {
                 }),
         );
     if !point {
-        content = content.child(
-            mono(markers::time_text(start, end), 10.0, MUTED)
+        let open_id = id.clone();
+        let edited = s.snapshot.project.sequences.contains_key(&id);
+        content = content
+            .help("Double-click to open the clip editor")
+            .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                editor::open(s, &open_id, generation, tx)
+            })
+            .child(
+                mono(
+                    markers::time_text(start, end),
+                    10.0,
+                    if edited { CYAN } else { MUTED },
+                )
                 .w_full()
-                .key(format!("clip-time-{id}"))
-                .on_press(State::seek_from_list(start)),
-        );
+                .key(format!("clip-time-{id}")),
+            );
     }
     let mut actions = row().w_full().center_y().gap(5.0);
     if point {
         actions = actions
             .child(mono(format_time(start), 10.0, MUTED).on_press(State::seek_from_list(start)));
     } else {
-        actions = actions.child(
-            button_tx(format!("preview-{id}"), "Preview", false, move |s, tx| {
-                s.preview_clip(start, end);
-                tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
-            })
-            .h(24.0),
-        );
+        let open_id = id.clone();
+        actions = actions
+            .child(
+                button_tx(
+                    format!("open-clip-{id}"),
+                    if s.snapshot.project.sequences.contains_key(&id) {
+                        "Resume"
+                    } else {
+                        "Open"
+                    },
+                    true,
+                    move |s, tx| editor::open(s, &open_id, generation, tx),
+                )
+                .h(24.0)
+                .px(6.0),
+            )
+            .child(
+                button_tx(format!("preview-{id}"), "Preview", false, move |s, tx| {
+                    s.preview_clip(start, end);
+                    tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+                })
+                .label("Preview original source range")
+                .px(6.0)
+                .h(24.0),
+            );
     }
     content.child(
         actions
             .child(el().grow(1.0))
             .child(
-                button_tx(format!("edit-marker-{id}"), "Edit", false, move |s, tx| {
-                    markers::open_edit(s, &edit_id, tx)
-                })
+                button_tx(
+                    format!("edit-marker-{id}"),
+                    if point { "Edit" } else { "Label" },
+                    false,
+                    move |s, tx| markers::open_edit(s, &edit_id, tx),
+                )
                 .frame_motion(rune::Anim::INSTANT)
                 .h(24.0),
             )
             .child(
                 button(format!("delete-{id}"), "x", false, move |s| {
-                    s.dispatch(
-                        json!({"command":"delete_marker","id":id,"expected_generation":generation}),
-                    )
+                    markers::request_delete(s, &id, generation);
                 })
                 .frame_motion(rune::Anim::INSTANT)
                 .label(if point {

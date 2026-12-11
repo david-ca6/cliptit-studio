@@ -22,11 +22,17 @@ The transport bar gives the current playhead the strongest text treatment. Durat
 
 ## Moments
 
-Clips and bookmarks appear in separate lists in source order. Each clip shows its source range, duration, and a Preview action. Click a label or time to seek. Edit opens the marker dialog. Source details start collapsed. Jobs show progress, errors, and cancellation controls for active work.
+Clips and bookmarks appear in separate lists in source order. Each clip shows its source range, duration, and a Preview action. Click a label or time to seek. Label opens the clip label dialog. Edit changes a bookmark. Source details start collapsed. Jobs show progress, errors, and cancellation controls for active work.
 
 The source timeline shades the span from a pending In to the playhead. O sets the other endpoint. Enter saves the range as a clip. Esc clears the draft. M opens a bookmark dialog, or labels the range from a pending In to the playhead. Canceling the dialog leaves In in place.
 
-Future editing can reference a clip by its marker ID and source times. Store sequence order, trims, and subtitle adjustments separately from the original model word times. The current workspace does not render an edited sequence.
+## Clip editor
+
+Double-click a clip or use Open to switch to a sequence. The project stores edited sequences by marker ID. The source clip list stays on the left. The program monitor shows the highest active track. The inspector on the right edits track volume, segment volume, and zoom. A keyframe changes one parameter at a segment-local offset. Values interpolate linearly between keys.
+
+The bottom timeline has three linked audio/video tracks. Track 3 is on top. A segment shows its source In time, length, and audio waveform when available. Amber points indicate zoom keys. Cyan points indicate volume keys. Stacked audio plays together. A track gap reveals lower tracks. A gap on every track gives black and silence. At the exclusive end the paused monitor holds the last picture.
+
+The source clock and sequence clock are independent. Source playback stops when the editor opens. Returning to Source restores the review workspace. No action changes transcript word times.
 
 ## Top bar
 

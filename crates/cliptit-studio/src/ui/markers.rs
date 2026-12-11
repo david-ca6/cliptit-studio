@@ -179,9 +179,20 @@ fn delete(s: &mut State) {
     let Some(id) = draft.id.clone() else {
         return;
     };
-    if s.try_dispatch(
-        json!({"command":"delete_marker","id":id,"expected_generation":draft.project_generation}),
-    ) {
+    request_delete(s, &id, draft.project_generation);
+}
+
+pub(super) fn request_delete(s: &mut State, id: &str, generation: u64) {
+    if s.snapshot.project_generation == generation && s.snapshot.project.sequences.contains_key(id)
+    {
+        close(s);
+        s.confirm = Some(Confirm::DeleteClip {
+            id: id.to_owned(),
+            revision: s.snapshot.project_revision,
+        });
+        return;
+    }
+    if s.try_dispatch(json!({"command":"delete_marker","id":id,"expected_generation":generation})) {
         s.notice = "Marker deleted".into();
         close(s);
     }

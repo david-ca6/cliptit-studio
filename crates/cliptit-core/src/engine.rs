@@ -33,6 +33,20 @@ pub enum Command {
     GetState,
     GetStatus,
     GetCommands,
+    OpenEditor {
+        marker_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    Editor {
+        action: crate::EditorCommand,
+        #[serde(default)]
+        expected_version: Option<u64>,
+    },
+    DeleteEditedClip {
+        id: String,
+        expected_project_revision: u64,
+    },
     CheckSetup,
     InstallDependencies {
         feature: crate::DependencyFeature,
@@ -336,7 +350,11 @@ pub struct Snapshot {
     /// Process-local project instance, advanced even when reloading the same ID.
     #[serde(default)]
     pub project_generation: u64,
+    #[serde(default)]
+    pub editor: Option<crate::EditorStatus>,
     pub project: Project,
+    #[serde(default)]
+    pub sequence: Option<crate::Sequence>,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
@@ -364,6 +382,8 @@ pub struct Snapshot {
 pub struct EngineStatus {
     #[serde(default)]
     pub project_generation: u64,
+    #[serde(default)]
+    pub editor: Option<crate::EditorStatus>,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
@@ -420,6 +440,7 @@ pub(crate) struct MediaGuard {
 
 pub(crate) struct State {
     pub project: Project,
+    pub(crate) editor: Option<crate::editor::Session>,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
@@ -459,6 +480,9 @@ pub(crate) struct State {
 impl State {
     fn refresh_transport(&mut self) {
         let now = Instant::now();
+        if let Some(editor) = &mut self.editor {
+            editor.tick(now);
+        }
         if self.transport.playing && !self.transport.external_clock {
             self.precise_position_ms = (self.precise_position_ms
                 + now.duration_since(self.last_clock).as_secs_f64()
@@ -497,7 +521,9 @@ impl State {
         self.refresh_transport();
         Snapshot {
             project_generation: self.generation,
+            editor: self.editor.as_ref().map(|e| e.status.clone()),
             project: self.project.clone(),
+            sequence: self.active_sequence().cloned(),
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
@@ -522,6 +548,7 @@ impl State {
         self.refresh_transport();
         EngineStatus {
             project_generation: self.generation,
+            editor: self.editor.as_ref().map(|e| e.status.clone()),
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
@@ -630,6 +657,7 @@ impl State {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.project = project;
+        self.editor = None;
         self.transport = Transport {
             seek_revision: self.transport.seek_revision.wrapping_add(1),
             ..Transport::default()
@@ -718,6 +746,7 @@ impl Engine {
         let mut state = State {
             project,
             transport: Transport::default(),
+            editor: None,
             timeline,
             selection: None,
             pending_in_ms: None,
@@ -801,9 +830,18 @@ impl Engine {
         }
         if snapshot.project_revision != state.project_revision {
             snapshot.project.markers.clone_from(&state.project.markers);
+            snapshot
+                .project
+                .sequences
+                .clone_from(&state.project.sequences);
             snapshot.project_revision = state.project_revision;
         }
         let status = state.status();
+        if status.editor.as_ref().map(|e| e.version) != snapshot.editor.as_ref().map(|e| e.version)
+        {
+            snapshot.sequence = state.active_sequence().cloned();
+        }
+        snapshot.editor = status.editor;
         snapshot.transport = status.transport;
         snapshot.timeline = status.timeline;
         snapshot.selection = status.selection;
@@ -1017,7 +1055,11 @@ impl Engine {
         let mut state = self.lock();
         state.refresh_transport();
         let expected_generation = match &command {
-            Command::PlayRange {
+            Command::OpenEditor {
+                expected_generation,
+                ..
+            }
+            | Command::PlayRange {
                 expected_generation,
                 ..
             }
@@ -1045,7 +1087,53 @@ impl Engine {
                 "The project was replaced. Open the marker editor again.",
             ));
         }
+        if state.editor.is_some()
+            && matches!(
+                command,
+                Command::Play
+                    | Command::TogglePlay
+                    | Command::PlayRange { .. }
+                    | Command::StepFrames { .. }
+                    | Command::SyncPosition { .. }
+            )
+        {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "Close the clip editor before source playback",
+            ));
+        }
         match command {
+            Command::OpenEditor { marker_id, .. } => state.open_editor(marker_id)?,
+            Command::Editor {
+                action,
+                expected_version,
+            } => state.run_editor(action, expected_version)?,
+            Command::DeleteEditedClip {
+                id,
+                expected_project_revision,
+            } => {
+                if state.project_revision != expected_project_revision
+                    || !state.project.sequences.contains_key(&id)
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "The clip changed. Confirm deletion again.",
+                    ));
+                }
+                if state
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.status.marker_id == id)
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "Close this clip before deleting it",
+                    ));
+                }
+                state.project.sequences.remove(&id);
+                state.project.markers.retain(|marker| marker.id != id);
+                state.touch_project();
+            }
             Command::NewProject {
                 title,
                 discard_unsaved,
@@ -1256,6 +1344,18 @@ impl Engine {
                 ..
             } => {
                 let duration_ms = state.project.duration_ms;
+                if (start_ms.is_some() || end_ms.is_some())
+                    && (state.project.sequences.contains_key(&id)
+                        || state
+                            .editor
+                            .as_ref()
+                            .is_some_and(|e| e.status.marker_id == id))
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "The source bounds of an open or edited clip cannot change",
+                    ));
+                }
                 let marker = state
                     .project
                     .markers
@@ -1297,6 +1397,17 @@ impl Engine {
                 state.touch_project();
             }
             Command::DeleteMarker { id, .. } => {
+                if state.project.sequences.contains_key(&id)
+                    || state
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.status.marker_id == id)
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "Close the editor and use delete_edited_clip to remove edits",
+                    ));
+                }
                 let index = state
                     .project
                     .markers
@@ -1526,6 +1637,21 @@ impl Engine {
                 "save_selection",
                 "Add the selected clip to the project and clear the selection",
                 json!({"command":"save_selection"}),
+            ),
+            (
+                "open_editor",
+                "Open the non-destructive sequence of a range marker",
+                json!({"command":"open_editor","marker_id":"clip-id"}),
+            ),
+            (
+                "editor",
+                "Edit the active sequence. Operations: seek, play, pause, apply, undo, redo, close",
+                json!({"command":"editor","action":{"op":"apply","action":{"op":"split","id":"segment-id","at_ms":1000}}}),
+            ),
+            (
+                "delete_edited_clip",
+                "Remove a clip and its sequence at the confirmed project revision",
+                json!({"command":"delete_edited_clip","id":"clip-id","expected_project_revision":2}),
             ),
             (
                 "play_range",

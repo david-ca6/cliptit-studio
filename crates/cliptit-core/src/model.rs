@@ -46,6 +46,9 @@ pub struct Project {
     pub classifications_provenance: Option<Provenance>,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Edited moments by range marker ID. Untouched moments use the source range.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sequences: HashMap<String, crate::Sequence>,
 }
 
 impl Default for Project {
@@ -66,6 +69,7 @@ impl Default for Project {
             classifications: Vec::new(),
             classifications_provenance: None,
             markers: Vec::new(),
+            sequences: HashMap::new(),
         }
     }
 }
@@ -772,6 +776,9 @@ impl Project {
         ids.clear();
         for marker in &self.markers {
             unique_id(&mut ids, &marker.id, "Marker")?;
+            if marker.is_point() && self.sequences.contains_key(&marker.id) {
+                return Err(CoreError::validation("Bookmarks cannot own a sequence"));
+            }
             validate_marker_fields(
                 marker.start_ms,
                 marker.end_ms,
@@ -781,6 +788,12 @@ impl Project {
                 marker.color.as_deref(),
                 self.duration_ms,
             )?;
+        }
+        for (id, sequence) in &self.sequences {
+            if !ids.contains(id.as_str()) {
+                return Err(CoreError::validation("Sequence references a missing clip"));
+            }
+            sequence.validate(self.duration_ms)?;
         }
         Ok(())
     }

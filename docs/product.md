@@ -4,7 +4,7 @@ CliptIt Studio helps VTuber clippers find useful moments in long recordings. It 
 
 ## Workspace
 
-The workspace uses a dense NLE layout. A searchable source table sits on the left with columns in this order: timestamp, transcript, chat. Transcript and chat appear side by side on one source clock. The video viewer sits above the timeline in the center. An inspector on the right reserves space for future editing controls. A bottom timeline shows the waveform, audio event bands, chat activity, and chat engagement.
+The workspace uses a dense NLE layout. A searchable source table sits on the left with columns in this order: timestamp, transcript, chat. Transcript and chat appear side by side on one source clock. The video viewer sits above the timeline in the center. The Moments panel on the right collects clips and bookmarks. A bottom timeline shows the waveform, audio event bands, chat activity, and chat engagement.
 
 The playhead is the single source of time. Seeking from a transcript word, chat message, graph, keyboard shortcut, or script updates the viewer and source table. Follow mode keeps the current transcript and nearby chat visible. Manual scrolling pauses follow mode until the user resumes it. Presentation rows can group nearby source events, but word and chat clicks retain their exact millisecond times.
 
@@ -19,7 +19,7 @@ Use a dark graphite surface, clear type, thin separators, cyan transport and wav
 5. Run YAMNet on 16 kHz mono audio. Draw class-colored bands behind the waveform, with confidence available for inspection. Keep overlapping events and an unknown state. A class is model evidence, not a judgment that a moment is good.
 6. Transcribe with Parakeet v3, Cohere Transcribe 2, or Transcribe 2 Nano. Keep word or subword start/end times from the model. Never distribute segment time evenly across words and label it word timing.
 7. Search chat and transcript together or separately. Return source, exact text, and seek time. Search must remain usable on multi-hour recordings.
-8. Mark source ranges for later clip work. Full multitrack editing, effects, caption styling, and final clip rendering are later milestones.
+8. Mark source ranges and open each clip in its own three-track editor. Split, delete, move and reorder linked video and audio segments. Adjust track and segment volume, center zoom, and keyframes. Save edits with the project. Caption editing and final clip rendering are later milestones.
 
 ## Agent control
 
