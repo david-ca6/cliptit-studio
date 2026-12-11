@@ -570,7 +570,16 @@ impl State {
                 let has_manual = report["install"]["manual_steps"]
                     .as_array()
                     .is_some_and(|steps| !steps.is_empty());
-                let (notice, status_line) = if status == "incomplete" || has_manual {
+                let setup_incomplete = report
+                    .get("setup_check")
+                    .is_some_and(|check| check["status"] != "succeeded");
+                let (notice, status_line) = if setup_incomplete {
+                    let message = format!(
+                        "Installed {}. The setup report is unavailable. Re-check setup.",
+                        install.title
+                    );
+                    (SetupNotice::Incomplete(message.clone()), message)
+                } else if status == "incomplete" || has_manual {
                     let message = format!(
                         "{} installation is incomplete. Follow the manual steps below, then re-check setup.",
                         install.title
@@ -580,13 +589,14 @@ impl State {
                     let message = format!("Installed {}. Setup report refreshed.", install.title);
                     (SetupNotice::Complete(message.clone()), message)
                 };
-                self.setup_report = Some(report);
+                self.setup_report = if setup_incomplete { None } else { Some(report) };
                 self.install_details = details;
                 self.setup_notice = Some(notice);
                 self.notice = status_line;
                 self.error = None;
             }
             Err(error) => {
+                self.setup_report = None;
                 self.install_details = error.details.clone();
                 if error
                     .details
@@ -1914,7 +1924,6 @@ mod tests {
             }
         }
     }
-    #[cfg(unix)]
     fn has_text(rt: &Runtime<State>, needle: &str) -> bool {
         rt.elements()
             .into_iter()
@@ -2556,6 +2565,28 @@ mod tests {
             rect(&rt, "dialog-error"),
             rect(&rt, "dialog"),
         );
+    }
+
+    #[test]
+    fn completed_install_without_a_fresh_setup_report_clears_stale_readiness() {
+        let mut rt = runtime_with(Engine::new(Project::default()), 1120.0, 760.0);
+        let (sender, result) = mpsc::channel();
+        sender.send(Ok(json!({"install":{"status":"complete"},"setup_check":{"status":"cancelled"},"features":{}}))).unwrap();
+        rt.state.setup_report = Some(json!({"python":{"version":"old"}}));
+        rt.state.dialog = Some(Dialog::Setup);
+        rt.state.dependency_install = Some(DependencyInstall {
+            feature: "python",
+            title: "Python",
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancelling: false,
+            result,
+            worker: None,
+        });
+        rt.update(|state, _| assert!(state.poll_dependency_install()));
+        rt.frame(0.016);
+        assert!(rt.state.setup_report.is_none());
+        assert!(element_text(&rt, "install-status").contains("Installed Python"));
+        assert!(element_text(&rt, "install-status").contains("Re-check setup"));
     }
 
     #[test]

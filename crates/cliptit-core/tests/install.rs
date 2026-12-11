@@ -68,6 +68,8 @@ echo "brew $*" >> "ROOT/log"
 if [ "$2" = "ffmpeg" ]; then
   printf '#!/bin/sh\n' > "ROOT/bin/ffmpeg"; cp "ROOT/bin/ffmpeg" "ROOT/bin/ffprobe"
   chmod 755 "ROOT/bin/ffmpeg" "ROOT/bin/ffprobe"
+elif [ "$2" = "python@3.12" ] && [ ! -f "ROOT/skip-python" ]; then
+  cp "ROOT/base-python" "ROOT/bin/python3.12"; chmod 755 "ROOT/bin/python3.12"
 fi
 "#;
 
@@ -88,6 +90,7 @@ impl Fixture {
         fs::write(root.join("helpers/cliptit_helper.py"), "").unwrap();
         let fixture = Self { root };
         fixture.script("venv-python", VENV_PYTHON);
+        fixture.script("base-python", BASE_PYTHON);
         fixture.script("bin/python3", OLD_PYTHON);
         fixture
     }
@@ -463,7 +466,7 @@ fn missing_python_312_gives_an_actionable_error_or_uses_uv_without_downloads() {
     fixture.script("bin/uv", UV);
     let report = engine.install_dependencies("python").unwrap();
     assert!(fixture.log().contains(&format!(
-        "uv venv --seed --no-python-downloads --python 3.12 {}",
+        "uv venv --seed --allow-existing --no-python-downloads --python 3.12 {}",
         fixture.root.join("env/venv").display()
     )));
     assert_eq!(report["python"]["version"], "3.12.11");
@@ -536,6 +539,121 @@ fn installer_never_replaces_a_directory_it_did_not_create() {
 }
 
 #[test]
+fn a_failed_attempt_does_not_claim_a_later_user_created_environment() {
+    let fixture = Fixture::new("later-foreign-env");
+    let engine = fixture.engine();
+    assert!(engine.install_dependencies("python").is_err());
+    fs::create_dir_all(fixture.root.join("env/venv")).unwrap();
+    let keep = fixture.root.join("env/venv/user-file");
+    fs::write(&keep, "user data").unwrap();
+    fixture.script("bin/python3.12", BASE_PYTHON);
+    let error = engine.install_dependencies("python").unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(fs::read_to_string(keep).unwrap(), "user data");
+}
+
+#[test]
+fn a_probe_timeout_preserves_the_owned_environment() {
+    let fixture = Fixture::new("probe-timeout");
+    fs::create_dir_all(fixture.root.join("env/venv/bin")).unwrap();
+    fs::write(
+        fixture.root.join("env/environment.json"),
+        r#"{"format_version":1}"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("env/venv/.cliptit-created.json"),
+        r#"{"format_version":1}"#,
+    )
+    .unwrap();
+    fixture.script("env/venv/bin/python", "#!/bin/sh\nsleep 30\n");
+    let keep = fixture.root.join("env/venv/user-file");
+    fs::write(&keep, "installed packages").unwrap();
+    fixture.script("bin/python3.12", BASE_PYTHON);
+    let error = fixture.engine().install_dependencies("python").unwrap_err();
+    assert!(
+        error.message.contains("timed out") || error.message.contains("time limit"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(keep).unwrap(), "installed packages");
+    assert!(!fixture.log().contains("base -m venv"));
+}
+
+#[test]
+fn tools_report_incomplete_if_a_successful_manager_does_not_provide_python() {
+    let fixture = Fixture::new("manager-no-python");
+    fixture.script("bin/brew", BREW);
+    fs::write(fixture.root.join("skip-python"), "").unwrap();
+    let report = fixture.engine().install_dependencies("tools").unwrap();
+    assert_eq!(report["install"]["status"], "incomplete");
+    assert!(
+        report["install"]["manual_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step
+                .as_str()
+                .unwrap()
+                .contains("Python 3.12 is still unavailable"))
+    );
+}
+
+#[test]
+fn a_failed_final_probe_keeps_the_previous_selection() {
+    let fixture = Fixture::new("final-probe");
+    fixture.script("bin/python3.12", BASE_PYTHON);
+    fixture.script(
+        "venv-python",
+        &VENV_PYTHON
+            .replace(
+                "  -I) echo 3.12.11 ;;",
+                "  -I) if [ -f \"ROOT/final-broken\" ]; then exit 1; fi; echo 3.12.11 ;;",
+            )
+            .replace(
+                "echo \"Successfully installed fake\"",
+                ": > \"ROOT/final-broken\"; echo \"Successfully installed fake\"",
+            ),
+    );
+    let engine = fixture.engine();
+    let error = engine.install_dependencies("downloads").unwrap_err();
+    assert!(
+        error.message.contains("previous selection was kept"),
+        "{error}"
+    );
+    assert!(!fixture.config().apply_selected_environment());
+    assert_eq!(engine.check_setup().unwrap()["python"]["version"], "3.15.0");
+}
+
+#[test]
+fn cancellation_of_the_final_setup_check_keeps_the_completed_install() {
+    let fixture = Fixture::new("cancel-final-check");
+    fixture.script("bin/python3.12", BASE_PYTHON);
+    fixture.script(
+        "venv-python",
+        &VENV_PYTHON.replace(
+            "  *) echo 'REPORT_312' ;;",
+            "  *) : > \"ROOT/doctor-ready\"; sleep 30 ;;",
+        ),
+    );
+    let engine = fixture.engine();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (engine, cancel) = (engine.clone(), cancel.clone());
+        thread::spawn(move || engine.install_dependencies_cancellable("python", &cancel))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture.root.join("doctor-ready").exists() {
+        assert!(Instant::now() < deadline, "final doctor did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::Release);
+    let report = worker.join().unwrap().unwrap();
+    assert_eq!(report["install"]["status"], "complete");
+    assert_eq!(report["setup_check"]["status"], "cancelled");
+    assert!(fixture.config().apply_selected_environment());
+}
+
+#[test]
 fn command_layer_documents_and_validates_the_install_command() {
     let discovery = Engine::command_discovery();
     let entry = discovery["commands"]
@@ -557,11 +675,21 @@ fn command_layer_documents_and_validates_the_install_command() {
 }
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("ps")
+    let output = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", pid])
         .output()
-        .is_ok_and(|output| {
-            let stat = String::from_utf8_lossy(&output.stdout);
-            output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-        })
+        .expect("cannot inspect the cancelled process");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        assert!(
+            output.status.code() == Some(1) && stat.trim().is_empty() && output.stderr.is_empty(),
+            "ps failed to inspect {pid}: {output:?}"
+        );
+        return false;
+    }
+    assert!(
+        !stat.trim().is_empty(),
+        "ps returned no process status for {pid}"
+    );
+    !stat.trim().starts_with('Z')
 }

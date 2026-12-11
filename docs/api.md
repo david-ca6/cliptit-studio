@@ -178,3 +178,9 @@ ELI5 TL;DR: The UI and scripts control one shared project. Every time value poin
 Dependency installation continues if its API client disconnects. The native
 Cancel control applies to installs started in that window; API installs stop
 when they finish or the application shuts down. Only one install runs at a time.
+
+Dependency installation reports `install.status` separately from
+`setup_check.status`. A completed install can return a failed or cancelled
+setup check with an empty `features` object; run `check_setup` again before
+using dependency readiness. A job prepared before the selected helper changed
+returns Conflict at registration and can be retried with the new environment.
