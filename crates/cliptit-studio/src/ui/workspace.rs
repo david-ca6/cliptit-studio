@@ -525,17 +525,20 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
         .min_w(0.0)
         .gap(10.0)
         .child(inspector_heading(
-            "CLIP CANDIDATES",
+            "MARKERS",
             format!("{:02}", p.markers.len()),
             AMBER,
         ))
         .child(
-            button("add-marker", "+ Mark next 15 seconds", false, State::mark)
-                .disabled(p.duration_ms == 0),
+            button_tx("add-marker", "+ Marker at playhead", false, |s, tx| {
+                transport_keys::release(s);
+                markers::open_new(s, tx);
+            })
+            .disabled(p.duration_ms == 0),
         );
     if let Some(start) = s.marker_in {
         markers = markers.child(wrapped_mono(
-            format!("IN {} / PRESS O TO CLOSE", format_time(start)),
+            format!("IN {} / O ADDS RANGE / M LABELS IT", format_time(start)),
             8.0,
             AMBER,
         ));
@@ -545,19 +548,31 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
-                .child(wrapped_label("I / O marks a source range.", 10.0, MUTED))
-                .child(wrapped_label("M marks the next 15 seconds.", 10.0, MUTED)),
+                .child(wrapped_label(
+                    "Select the timeline, then press M for a marker at the playhead.",
+                    10.0,
+                    MUTED,
+                ))
+                .child(wrapped_label("I / O marks a source range.", 10.0, MUTED)),
         );
     }
     for marker in &p.markers {
         let at = marker.start_ms;
         let id = marker.id.clone();
+        let edit_id = marker.id.clone();
+        let unlabeled = marker.label.trim().is_empty();
         markers = markers.child(
             row()
+                .key(format!("marker-row-{id}"))
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(el().w(2.0).h(30.0).fill(c(AMBER).alpha(0.65)))
+                .child(
+                    el().w(if marker.is_point() { 6.0 } else { 2.0 })
+                        .h(if marker.is_point() { 6.0 } else { 30.0 })
+                        .radius(if marker.is_point() { 3.0 } else { 0.0 })
+                        .fill(markers::marker_color(marker).alpha(0.85)),
+                )
                 .child(
                     col()
                         .grow(1.0)
@@ -565,14 +580,18 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                         .gap(4.0)
                         .on_press(move |s: &mut State| s.seek(at))
                         .child(
-                            label(marker.label.clone(), 11.0, INK)
-                                .key(format!("marker-label-{id}"))
-                                .truncate()
-                                .w_full(),
+                            label(
+                                markers::display_label(marker),
+                                11.0,
+                                if unlabeled { MUTED } else { INK },
+                            )
+                            .key(format!("marker-label-{id}"))
+                            .truncate()
+                            .w_full(),
                         )
                         .child(
                             mono(
-                                format!("{} - {}", format_time(at), format_time(marker.end_ms)),
+                                markers::time_text(marker.start_ms, marker.end_ms),
                                 9.0,
                                 AMBER,
                             )
@@ -580,6 +599,12 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                             .w_full(),
                         ),
                 )
+                .child(button_tx(
+                    format!("edit-marker-{id}"),
+                    "Edit",
+                    false,
+                    move |s, tx| markers::open_edit(s, &edit_id, tx),
+                ))
                 .child(button(format!("delete-{id}"), "x", false, move |s| {
                     s.dispatch(json!({"command":"delete_marker","id":id}))
                 })),

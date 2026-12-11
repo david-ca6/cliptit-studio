@@ -316,6 +316,14 @@ pub(crate) fn project() -> Project {
         start_ms: 337_400,
         end_ms: 363_000,
         label: "Duck boss reveal - demo".into(),
+        color: None,
+    });
+    project.markers.push(Marker {
+        id: "demo-marker-laugh".into(),
+        start_ms: 352_000,
+        end_ms: 352_000,
+        label: "Laugh peak - demo".into(),
+        color: Some("#71DED5".into()),
     });
     project
 }

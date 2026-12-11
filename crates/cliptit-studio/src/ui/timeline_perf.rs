@@ -1740,6 +1740,7 @@ mod tests {
                 start_ms,
                 end_ms: (start_ms + 25_000).min(DURATION_MS),
                 label: format!("Candidate #{i}"),
+                color: None,
             });
         }
         for i in 0..480u64 {

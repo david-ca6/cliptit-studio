@@ -33,11 +33,13 @@ fn error_band(key: &str, error: &str) -> El {
 }
 
 pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
-    let (modal_w, modal_max_h) = modal_bounds(width, height, 650.0);
+    let preferred_w = if kind == Dialog::Marker { 460.0 } else { 650.0 };
+    let (modal_w, modal_max_h) = modal_bounds(width, height, preferred_w);
     let (body_content, footer) = match kind {
         Dialog::Import => import(s),
         Dialog::Settings => settings(s),
         Dialog::Setup => setup(s),
+        Dialog::Marker => markers::editor(s),
     };
     let header = row()
         .key("dialog-header")
@@ -54,13 +56,20 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
                     Dialog::Import => "Import and analyze",
                     Dialog::Settings => "Workspace settings",
                     Dialog::Setup => "Local setup check",
+                    Dialog::Marker => match s.marker_draft.as_ref().and_then(|d| d.id.as_ref()) {
+                        Some(_) => "Edit marker",
+                        None => "New marker",
+                    },
                 },
                 22.0,
                 INK,
             )
             .font(TextStyle::new(22.0, 550.0)),
         )
-        .child(button("close-dialog", "Close", false, |s| s.dialog = None));
+        .child(button("close-dialog", "Close", false, |s| {
+            markers::close(s);
+            s.dialog = None;
+        }));
     let body = col()
         .key("dialog-body")
         .w_full()
@@ -80,11 +89,15 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
     let mut dialog = col()
         .key("dialog")
         .role("dialog")
-        .modal(false, |s: &mut State| s.dialog = None)
+        .modal(false, |s: &mut State| {
+            markers::close(s);
+            s.dialog = None;
+        })
         .label(match kind {
             Dialog::Import => "Import and analyze source",
             Dialog::Settings => "Settings",
             Dialog::Setup => "Local setup check",
+            Dialog::Marker => "Marker editor",
         })
         .w(modal_w)
         .max_h(modal_max_h)
@@ -97,6 +110,16 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         .clip_soft(0.0)
         .child(header)
         .child(body);
+    if kind == Dialog::Marker {
+        // Enter confirms from any control in the editor, not only the text field.
+        dialog = dialog.on_key(|s: &mut State, event: &KeyEvent, tx: &mut Tx| {
+            if matches!(event.key, Key::Enter) && !tx.key_repeat() && !event.mods.shift {
+                markers::commit(s);
+                return true;
+            }
+            false
+        });
+    }
     if let Some(error) = &s.error {
         dialog = dialog.child(error_band("dialog-error", error));
     }
