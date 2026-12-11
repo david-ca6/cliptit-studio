@@ -674,7 +674,8 @@ impl Engine {
         if media
             && let Some(completion) = &completion
             && let Some(guard) = state.media_guards.get(completion.id)
-            && ((guard.revision != state.project_revision && state.dirty())
+            && ((guard.revision != state.project_revision
+                && (guard.strict_revision || state.dirty()))
                 || state
                     .controls
                     .keys()
@@ -1016,10 +1017,12 @@ impl Engine {
                     Some(JobFence::Replace(authorization)) => MediaGuard {
                         revision: authorization.project_revision,
                         approved_jobs: authorization.approved_jobs.clone(),
+                        strict_revision: true,
                     },
                     _ => MediaGuard {
                         revision: state.project_revision,
                         approved_jobs: state.controls.keys().cloned().collect(),
+                        strict_revision: false,
                     },
                 };
                 state.media_guards.insert(id.clone(), guard);

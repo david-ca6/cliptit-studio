@@ -579,6 +579,41 @@ fn consent_binds_to_the_project_at_start_even_during_a_held_preflight() {
     assert_eq!(rig.engine.snapshot().project.title, "i lived");
 }
 
+/// Saving a later edit does not authorize replacing that active revision.
+#[test]
+fn saving_an_edit_during_download_does_not_extend_preparation_consent() {
+    let rig = Rig::new();
+    rig.install_models();
+    rig.local_media();
+    fs::write(rig.root.join("gate-download-vod"), b"").unwrap();
+    let id = rig.prepare(json!({"discard_unsaved":true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.calls().iter().any(|call| call == "download-vod") {
+        assert!(Instant::now() < deadline, "download did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rig.engine
+        .execute_json(
+            json!({"command":"add_marker","start_ms":10,"end_ms":20,"label":"saved after consent"}),
+        )
+        .unwrap();
+    let path = rig.root.join("edited.cliptit.json");
+    rig.engine
+        .execute_json(json!({"command":"save_project","path":path}))
+        .unwrap();
+    assert!(!rig.engine.status().dirty);
+    let edited = rig.engine.snapshot().project;
+    fs::remove_file(rig.root.join("gate-download-vod")).unwrap();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Failed,
+        "{preparation:#?}"
+    );
+    assert_eq!(rig.engine.snapshot().project, edited);
+    assert_eq!(Project::load(path.to_str().unwrap()).unwrap(), edited);
+}
+
 /// A job that starts after consent is not covered. A job running at the
 /// start is, and an ordinary preparation still replaces the project.
 #[test]

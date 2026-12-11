@@ -2001,7 +2001,23 @@ mod tests {
         crashed.flush_recovery().unwrap();
         drop(crashed);
 
-        let mut rt = runtime_with(recovering_demo(&dir), 1480.0, 940.0);
+        // Dropping an in-process fixture is not an OS crash. Its background
+        // writer can still own the old session briefly; wait for that owner.
+        let next = recovering_demo(&dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while next
+            .recovery_entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.owner_active)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "old session still active"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut rt = runtime_with(next, 1480.0, 940.0);
         assert!(matches!(&rt.state.confirm, Some(Confirm::Recover(entries)) if entries.len() == 1));
         assert!(rt.find("recover-0").is_some());
         click(&mut rt, "recover-0");

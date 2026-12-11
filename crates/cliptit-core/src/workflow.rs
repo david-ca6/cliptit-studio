@@ -1783,7 +1783,7 @@ fn model_modified(path: &Path) -> Option<SystemTime> {
             let kind = entry.file_type().ok()?;
             // Follow no links: a link could point anywhere.
             if kind.is_symlink() {
-                continue;
+                return None;
             }
             newest = newest.max(entry.metadata().ok()?.modified().ok()?);
             if kind.is_dir() {
@@ -1796,8 +1796,8 @@ fn model_modified(path: &Path) -> Option<SystemTime> {
 
 /// Completed artifacts in the job directory that match `want`, newest first.
 /// Matching uses the saved request: source link, media path and clock
-/// (duration), and model file. A media or model file changed after the
-/// result was written does not match.
+/// (duration), and model file. Analysis inputs must be unchanged since the
+/// request was written, including while the helper was still running.
 fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(work_dir) else {
         return Vec::new();
@@ -1809,7 +1809,14 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
         let Some(written) = modified(&artifact) else {
             continue;
         };
-        let Ok(request) = read_json(&dir.join("request.json"), 1_024 * 1_024) else {
+        let request_path = dir.join("request.json");
+        let Some(started) = modified(&request_path) else {
+            continue;
+        };
+        if started > written {
+            continue;
+        }
+        let Ok(request) = read_json(&request_path, 1_024 * 1_024) else {
             continue;
         };
         let text = |key: &str| request[key].as_str().map(String::from);
@@ -1832,7 +1839,7 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
                             .input_path
                             .as_deref()
                             .and_then(|path| modified(Path::new(path)))
-                            .is_some_and(|time| time <= written)
+                            .is_some_and(|time| time <= started)
                         && media_unchanged_since(&artifact, written)
                 }
             }
@@ -1848,7 +1855,7 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
                     .input_path
                     .as_deref()
                     .and_then(|path| modified(Path::new(path)))
-                    .is_some_and(|time| time <= written);
+                    .is_some_and(|time| time <= started);
                 let model_matches = match stage {
                     PrepareStage::Waveform => true,
                     _ => {
@@ -1858,7 +1865,7 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
                                 .model_path
                                 .as_deref()
                                 .and_then(|path| model_modified(Path::new(path)))
-                                .is_some_and(|time| time <= written)
+                                .is_some_and(|time| time <= started)
                     }
                 };
                 let options_match = match stage {
@@ -2085,7 +2092,9 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let written = SystemTime::now() + Duration::from_secs(60);
+        let started = SystemTime::now() + Duration::from_secs(30);
+        let written = started + Duration::from_secs(30);
+        set_mtime(&dir.join("request.json"), started);
         set_mtime(&artifact, written);
         let guard = SourceGuard {
             source_id: "s".into(),
@@ -2104,21 +2113,35 @@ mod tests {
         fs::write(model.join("saved_model.pb"), b"other graph").unwrap();
         set_mtime(
             &model.join("saved_model.pb"),
-            written + Duration::from_secs(60),
+            started + Duration::from_secs(10),
         );
         assert!(modified(&model).unwrap() <= written);
         assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
         // The same holds for a variables file.
-        set_mtime(&model.join("saved_model.pb"), written);
+        set_mtime(&model.join("saved_model.pb"), started);
         assert_eq!(
             find_reusable(&root, PrepareStage::AudioClasses, &want),
-            vec![artifact]
+            vec![artifact.clone()]
         );
         set_mtime(
             &model.join("variables/variables.index"),
-            written + Duration::from_secs(60),
+            started + Duration::from_secs(10),
         );
         assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
+        set_mtime(&model.join("variables/variables.index"), started);
+        // A media change during inference also precedes artifact completion.
+        set_mtime(&media, started + Duration::from_secs(10));
+        assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
+        set_mtime(&media, started);
+        #[cfg(unix)]
+        {
+            let external = root.join("linked-graph.pb");
+            fs::write(&external, b"linked graph").unwrap();
+            fs::remove_file(model.join("saved_model.pb")).unwrap();
+            std::os::unix::fs::symlink(&external, model.join("saved_model.pb")).unwrap();
+            assert!(model_modified(&model).is_none());
+            assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
+        }
         let _ = fs::remove_dir_all(root);
     }
 

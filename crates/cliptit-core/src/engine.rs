@@ -325,6 +325,8 @@ pub struct Engine {
 pub(crate) struct MediaGuard {
     pub revision: u64,
     pub approved_jobs: HashSet<String>,
+    /// A preparation may replace only the revision approved at its start.
+    pub strict_revision: bool,
 }
 
 pub(crate) struct State {
