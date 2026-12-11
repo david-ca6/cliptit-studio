@@ -1065,10 +1065,33 @@ mod tests {
             })
             .with_model_config(cliptit_core::ModelConfig {
                 app_dir: Some(dir.0.join("app")),
-                extra_roots: Vec::new(),
+                extra_roots: vec![dir.0.join("models")],
                 skip_shared_roots: true,
             });
         let mut rt = runtime_with(engine, 1280.0, 900.0);
+        let settled = |rt: &mut Runtime<State>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                rt.frame(0.016);
+                let preparation = rt.state.snapshot.preparations.last().cloned().unwrap();
+                if preparation.status.finished() {
+                    return preparation;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "preparation did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let listed = |preparation: &cliptit_core::Preparation| -> Vec<String> {
+            preparation.setup.as_ref().unwrap()["model_downloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|model| model["id"].as_str().unwrap().to_string())
+                .collect()
+        };
         click(&mut rt, "import");
         assert_eq!(rt.state.import_action, "Prepare stream");
         rt.update(|s, _| s.input = TextEdit::new("https://www.twitch.tv/videos/2955073909"));
@@ -1097,13 +1120,74 @@ mod tests {
         click(&mut rt, "prepare-consent");
         assert!(rt.state.prepare_consent);
         assert!(!element_disabled(&rt, "prepare-download"));
-        // Choosing another model withdraws the consent.
+        // Choosing another model withdraws the consent and plans again, so
+        // the visible list is the list for the visible model.
         click(&mut rt, "prepare-model-parakeet-tdt-0.6b-v3");
         assert!(!rt.state.prepare_consent);
+        let replanned = settled(&mut rt);
+        assert_eq!(
+            replanned.options.asr_model.as_deref(),
+            Some("parakeet-tdt-0.6b-v3")
+        );
+        let visible = listed(&replanned);
+        assert_eq!(visible, ["parakeet-tdt-0.6b-v3", "yamnet-1"]);
+        assert!(element_text(&rt, "prepare-plan-model").contains("parakeet-tdt-0.6b-v3"));
         assert!(element_disabled(&rt, "prepare-download"));
         assert!(rt.find("prepare-stage-Transcript").is_some());
         assert!(!dir.0.join("helper.py.ran").exists());
         assert!(rt.state.snapshot.jobs.is_empty());
+        // Make the listed models local so the retry needs no network, then
+        // agree and continue. The run must use the visible family, and the
+        // consent must cover exactly the visible list.
+        local_models(&dir.0.join("models"));
+        click(&mut rt, "prepare-consent");
+        assert!(!element_disabled(&rt, "prepare-download"));
+        click(&mut rt, "prepare-download");
+        assert!(!rt.state.prepare_consent);
+        let retried = settled(&mut rt);
+        assert_eq!(
+            retried.options.asr_model.as_deref(),
+            Some("parakeet-tdt-0.6b-v3")
+        );
+        assert_eq!(retried.approved_downloads.as_ref(), Some(&visible));
+        assert_eq!(retried.models["asr"]["family"], "parakeet");
+        assert_eq!(retried.models["asr"]["model_id"], "parakeet-tdt-0.6b-v3");
+        assert!(retried.download.is_none());
+    }
+
+    /// Sparse local copies of the Parakeet GGUF and a YAMNet directory.
+    fn local_models(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("yamnet/variables")).unwrap();
+        std::fs::create_dir_all(root.join("yamnet/assets")).unwrap();
+        std::fs::write(root.join("yamnet/saved_model.pb"), b"graph").unwrap();
+        std::fs::write(root.join("yamnet/variables/variables.index"), b"index").unwrap();
+        let mut classes = String::from("index,mid,display_name\n");
+        for index in 0..521 {
+            classes.push_str(&format!("{index},/m/{index},Class {index}\n"));
+        }
+        std::fs::write(root.join("yamnet/assets/yamnet_class_map.csv"), classes).unwrap();
+        let path = root.join("parakeet-tdt-0.6b-v3-Q8_0.gguf");
+        let mut data = b"GGUF".to_vec();
+        data.extend(3_u32.to_le_bytes());
+        data.extend(0_u64.to_le_bytes());
+        data.extend(2_u64.to_le_bytes());
+        for (key, value) in [
+            ("general.architecture", "parakeet"),
+            ("stt.variant", "tdt-0.6b-v3"),
+        ] {
+            data.extend((key.len() as u64).to_le_bytes());
+            data.extend(key.as_bytes());
+            data.extend(8_u32.to_le_bytes());
+            data.extend((value.len() as u64).to_le_bytes());
+            data.extend(value.as_bytes());
+        }
+        std::fs::write(&path, &data).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(739_508_576)
+            .unwrap();
     }
 
     #[test]

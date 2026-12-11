@@ -414,6 +414,16 @@ fn prepare_panel(s: &State, mut content: El) -> El {
             move |s| {
                 s.prepare_asr = model;
                 s.prepare_consent = false;
+                // A setup list for another model must not take consent.
+                // Check setup again for this choice before any agreement.
+                if let Some(preparation) = latest_preparation(s)
+                    && preparation.status == PreparationStatus::NeedsSetup
+                    && planned_model(preparation) != model
+                {
+                    let id = preparation.id.clone();
+                    s.dispatch(json!({"command":"retry_preparation","id":id,
+                        "asr_model":model,"plan_only":true}));
+                }
             },
         ));
     }
@@ -489,7 +499,7 @@ fn prepare_panel(s: &State, mut content: El) -> El {
     if preparation.status == PreparationStatus::NeedsSetup
         && let Some(setup) = &preparation.setup
     {
-        content = content.child(setup_needs(s, &preparation.id, setup));
+        content = content.child(setup_needs(s, preparation, setup));
     }
     let id = preparation.id.clone();
     let mut actions = row().w_full().gap(8.0).justify_end();
@@ -510,7 +520,8 @@ fn prepare_panel(s: &State, mut content: El) -> El {
                 "Retry unfinished stages",
                 false,
                 move |s| {
-                    s.dispatch(json!({"command":"retry_preparation","id":id}));
+                    s.dispatch(json!({"command":"retry_preparation","id":id,
+                        "asr_model":s.prepare_asr}));
                 },
             ));
         }
@@ -519,14 +530,41 @@ fn prepare_panel(s: &State, mut content: El) -> El {
     content.child(actions)
 }
 
+/// The ASR choice the preparation's setup list was planned for.
+fn planned_model(preparation: &cliptit_core::Preparation) -> &str {
+    preparation.options.asr_model.as_deref().unwrap_or("auto")
+}
+
 /// Missing items with sizes and licenses, and the explicit consent control.
-fn setup_needs(s: &State, id: &str, setup: &Value) -> El {
+fn setup_needs(s: &State, preparation: &cliptit_core::Preparation, setup: &Value) -> El {
+    let id = preparation.id.as_str();
+    // The list is for the visible model only. Otherwise it must be planned again.
+    let current = planned_model(preparation) == s.prepare_asr;
     let mut list = col()
         .key("prepare-setup")
         .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .child(wrapped_label("ONE-TIME SETUP", 10.0, AMBER));
+        .child(wrapped_label("ONE-TIME SETUP", 10.0, AMBER))
+        .child(
+            wrapped_label(
+                if current {
+                    format!(
+                        "Planned for transcription model: {}",
+                        planned_model(preparation)
+                    )
+                } else {
+                    format!(
+                        "This list is for {}. Select a model again to check setup for {}.",
+                        planned_model(preparation),
+                        s.prepare_asr
+                    )
+                },
+                11.0,
+                if current { MUTED } else { ERROR_COLOR },
+            )
+            .key("prepare-plan-model"),
+        );
     let groups: Vec<&str> = setup["dependency_groups"]
         .as_array()
         .map(|groups| groups.iter().filter_map(Value::as_str).collect())
@@ -576,6 +614,9 @@ fn setup_needs(s: &State, id: &str, setup: &Value) -> El {
     }
     let total = setup["download_bytes"].as_u64().unwrap_or(0);
     let installable = !groups.is_empty() || !downloads.is_empty();
+    let blocked = setup["blockers"]
+        .as_array()
+        .is_some_and(|blockers| !blockers.is_empty());
     if installable {
         list = list.child(
             row()
@@ -599,7 +640,7 @@ fn setup_needs(s: &State, id: &str, setup: &Value) -> El {
                     "prepare-consent",
                     if s.prepare_consent { "Agreed" } else { "Off" },
                     s.prepare_consent,
-                    |s| s.prepare_consent = !s.prepare_consent,
+                    move |s| s.prepare_consent = current && !s.prepare_consent,
                 )),
         );
     }
@@ -615,20 +656,33 @@ fn setup_needs(s: &State, id: &str, setup: &Value) -> El {
                 "Continue without missing items",
                 false,
                 move |s| {
-                    s.dispatch(
-                        json!({"command":"retry_preparation","id":partial_id,"allow_partial":true}),
-                    );
+                    s.prepare_consent = false;
+                    s.dispatch(json!({"command":"retry_preparation","id":partial_id,
+                        "asr_model":s.prepare_asr,"allow_partial":true}));
                 },
             ))
             .child(action_button(
                 "prepare-download",
-                "Install and continue",
+                if installable {
+                    "Install and continue"
+                } else {
+                    "Continue"
+                },
                 true,
-                installable && s.prepare_consent,
+                current
+                    && if installable {
+                        s.prepare_consent
+                    } else {
+                        !blocked
+                    },
                 move |s| {
+                    // Consent covers the listed plan; the core downloads only
+                    // the models this list named, for this model choice.
+                    let consent = installable && s.prepare_consent;
                     s.prepare_consent = false;
                     s.dispatch(json!({"command":"retry_preparation","id":consent_id,
-                        "allow_model_download":true,"install_dependencies":true}));
+                        "asr_model":s.prepare_asr,
+                        "allow_model_download":consent,"install_dependencies":consent}));
                 },
             )),
     )
