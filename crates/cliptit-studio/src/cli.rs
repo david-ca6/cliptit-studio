@@ -22,6 +22,8 @@ Prepare one stream link (media, chat, waveform, transcript, classes, graphs):
   Missing models stop with needs_setup and their sizes and licenses. Add
   \"allow_model_download\":true and \"install_dependencies\":true to consent.
   CLIPTIT_MODEL_DIRS adds local model folders to the search roots.
+  Preparations live only in the process that started them. To continue in a
+  new batch run, run prepare_source again; completed results are reused.
 
 With --scripting-api, stdout receives one JSON record with URL, port, and token.
 Logs go to stderr. API access requires Authorization: Bearer <token>.

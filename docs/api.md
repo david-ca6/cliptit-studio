@@ -97,7 +97,7 @@ Each bucket contains `start_ms`, `end_ms`, `message_count`, and `unique_authors`
 {"command":"start_job","request":{"operation":"probe_media","input_path":"/absolute/source.mp4"}}
 ```
 
-Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs, so it requires `discard_unsaved` while jobs run. It also changes the source generation, so a late result cannot apply to the replacement.
+Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, and `classify`. Downloads require a supported YouTube or Twitch URL and never receive the active media path. Local operations use `input_path`, or the active media path when the field is absent. Complete media import or acquisition before starting chat or analysis jobs. These jobs require a positive active source duration. The engine passes that duration to the helper so chat after the source end can be filtered. Replacing the project or media cancels existing jobs, so it requires `discard_unsaved` while jobs run. It also changes the source generation, so a late result cannot apply to the replacement.
 
 ```json
 {"command":"start_job","request":{"operation":"waveform","bucket_ms":100}}
@@ -107,7 +107,7 @@ Other operations are `download_vod`, `download_chat`, `waveform`, `transcribe`, 
 {"command":"start_job","request":{"operation":"transcribe","model":"parakeet-v3","model_path":"/absolute/model.gguf","language":"auto","chunk_ms":30000}}
 ```
 
-GGUF transcription uses the native `cliptit-asr` binary beside the application. It does not silently fall back if that binary is missing. Other model formats use the Python helper. Model downloads require an explicit `allow_model_download: true` request. All helper programs receive argument arrays. No command text is passed through a shell.
+GGUF transcription uses the native `cliptit-asr` binary beside the application. A model path counts as GGUF by its `.gguf` extension or by the `GGUF` file header, so an extensionless Hugging Face blob behind a snapshot link also runs natively. It does not silently fall back if that binary is missing. Other model formats use the Python helper. Model downloads require an explicit `allow_model_download: true` request. All helper programs receive argument arrays. No command text is passed through a shell.
 
 Inference requests can also set `threshold` (YAMNet confidence from 0 to 1), `revision`, `device`, and `transcript_mode` (`verbatim` or `clean` for the Python Cohere adapter). Native GGUF accepts `device` as `auto`, `cpu`, or `gpu`; it rejects `transcript_mode` because that control is not exposed by this adapter. Relative local paths become absolute before the helper starts. Existing paths resolve symbolic links. Failed files are reported by the selected adapter.
 

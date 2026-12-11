@@ -129,12 +129,16 @@ fn run() -> Result<()> {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let background = matches!(
-            name.as_str(),
-            "start_job" | "prepare_source" | "retry_preparation"
-        );
+        // Preparations live in the process that started them. A new batch
+        // process has none to retry, and it never restores an old source.
+        if name == "retry_preparation" {
+            bail!(
+                "retry_preparation works only in the process that started the preparation (the API server or the app). In batch mode, run prepare_source again with the same link; completed results are reused."
+            );
+        }
+        let background = matches!(name.as_str(), "start_job" | "prepare_source");
         if options.wait && !background {
-            bail!("--wait requires a start_job, prepare_source, or retry_preparation command");
+            bail!("--wait requires a start_job or prepare_source command");
         }
         if background && !options.wait && !options.scripting_api {
             bail!(
