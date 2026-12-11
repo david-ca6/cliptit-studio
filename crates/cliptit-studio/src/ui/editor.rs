@@ -117,7 +117,7 @@ pub(super) fn reconcile(s: &mut State) {
     if s.dialog == Some(Dialog::Subtitle)
         && s.snapshot.editor.as_ref().map(|e| e.marker_id.as_str()) != s.edit.clip.as_deref()
     {
-        s.dialog = None;
+        captions::close(s);
     }
     let (Some(status), Some(seq)) = (&s.snapshot.editor, &s.snapshot.sequence) else {
         s.program.clear();

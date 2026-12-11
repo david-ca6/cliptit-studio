@@ -40,7 +40,7 @@ The source clock and sequence clock are independent. Source playback stops when 
 
 Select Subtitles or click the amber CC lane to switch from video tools to subtitle tools. The left panel groups transcript words from one dialogue track. Click a cue to seek. The toolbar merges neighboring cues. The inspector splits the selection after a word and sets the style for all cues. The program monitor draws the subtitle inside the picture after video zoom. Playback updates the overlay at cue boundaries.
 
-The CC lane uses independent sequence time. Moving an A/V segment leaves captions in place. Regenerate after rearranging dialogue, then make manual corrections. Regeneration requires confirmation in the UI and supports Undo.
+The CC lane uses independent sequence time. Moving an A/V segment leaves captions in place. If the move shortens the sequence, the editor removes captions beyond the new end and trims those that cross it. Check the last subtitle after the move. Undo restores the video and the captions. Regenerate after rearranging dialogue, then make manual corrections. Regeneration requires confirmation in the UI and supports Undo.
 
 ## Top bar
 

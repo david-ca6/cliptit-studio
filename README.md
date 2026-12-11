@@ -81,12 +81,12 @@ The editor uses three linked audio/video tracks from the same VOD. Zoom ranges f
 
 ![Subtitle editor with Comic gold on a synthetic test video](assets/subtitle-editor.png)
 
-1. Open **Subtitles**. Choose the track with the dialogue and select **Generate from transcript**. The editor follows the cuts on that track and groups words by punctuation, pauses and length. Click the word or gap limit to change it. Choose **One word** to start with separate words and merge them by hand.
-2. Select a subtitle in the list or the CC lane. **Merge previous** and **Merge next** join phrases. Click a word in the inspector to split after it. **S** splits at the word boundary nearest the playhead. Use **Edit text** for corrections or **+ Add** in a gap.
+1. Open **Subtitles**. Choose the track with the dialogue and select **Generate from transcript**. The editor follows the cuts on that track and groups words by punctuation, pauses and length. Click the word or gap limit to change it. Choose **One word** to start with separate words and merge them by hand. If several words overlap, increase the limit to keep their timings.
+2. Select a subtitle in the list or the CC lane. **Merge previous** and **Merge next** join phrases. Click a word in the inspector to split after it. With the playhead inside a selected subtitle of at least two words, **S** splits at the nearest word boundary. Use **Edit text** for corrections or **+ Add** in a gap.
 3. Drag a subtitle to move it. Drag its left or right edge to change its duration. In subtitle mode, **Delete** removes the selected subtitle. **Undo** restores it.
 4. Choose **Comic gold** or **Blue pop**, then adjust the font, size, uppercase, fill, two outlines, shadow and bottom margin. Click a color swatch to enter a hex color. The style applies to the whole clip.
 
-The preview and saved project include subtitles. The CC lane keeps its own timing when you rearrange video. Generate after the main cuts. Regenerating replaces manual text and timing edits after confirmation. It keeps the style. Saving an In/Out range as a Moment copies its subtitles.
+The preview and saved project include subtitles. The CC lane keeps its own timing when you rearrange video. Shortening the sequence trims or removes subtitles past the new end. Undo restores them. Generate after the main cuts. Regenerating replaces manual text and timing edits after confirmation. It keeps the style. Saving an In/Out range as a Moment copies its subtitles.
 
 ## Scripting and headless mode
 

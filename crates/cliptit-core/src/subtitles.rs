@@ -121,19 +121,36 @@ impl SubtitleTrack {
             let mut part = cue.clone();
             part.start_ms = cue.start_ms.max(start) - start;
             part.end_ms = cue.end_ms.min(end) - start;
+            let mut retained = Vec::new();
+            let mut index = 0;
             part.words.retain_mut(|word| {
+                let i = index;
+                index += 1;
                 if word.start_ms >= end
                     || word.end_ms < start
                     || (word.end_ms == start && word.start_ms < start)
                 {
                     return false;
                 }
+                retained.push(i);
                 word.start_ms = word.start_ms.max(start) - start;
                 word.end_ms = word.end_ms.min(end) - start;
                 true
             });
             if !part.words.is_empty() && part.words.len() != cue.words.len() {
-                part.text = join(&part.words);
+                // Reuse original separators, including no space between
+                // chunks of a long token. Overlapping words need not form
+                // one contiguous slice when clipping at the left edge.
+                part.text = if let Some(offsets) = locate(&cue.text, &cue.words) {
+                    let mut text = String::new();
+                    for i in retained {
+                        let from = if i == 0 { 0 } else { offsets[i - 1] };
+                        text.push_str(&cue.text[from..offsets[i]]);
+                    }
+                    text.trim().to_owned()
+                } else {
+                    join(&part.words)
+                };
             }
             cues.push(part);
         }
@@ -546,38 +563,50 @@ fn generate(
         let mut current: Vec<Mapped> = Vec::new();
         let mut chars = 0;
         let mut last_end = 0;
-        for &word in &mapped {
-            let word_chars = word.text.chars().count();
-            if let (Some(first), Some(previous)) =
-                (current.first().copied(), current.last().copied())
-            {
+        // A subtitle boundary must not truncate speech. Pack overlapping
+        // words and tied starts together, moving the whole group to the next
+        // cue when the current one has too little room.
+        let mut remaining = mapped.as_slice();
+        while let Some(word) = remaining.first() {
+            let mut end = word.end;
+            let mut n = 1;
+            while let Some(next) = remaining.get(n) {
+                if next.start > word.start && next.start >= end {
+                    break;
+                }
+                end = end.max(next.end);
+                n += 1;
+            }
+            if n > max_words {
+                return Err(CoreError::validation(format!(
+                    "{n} words share or overlap timestamps at {}. Increase the word limit to keep them together.",
+                    crate::format_time(word.start)
+                )));
+            }
+            let (group, rest) = remaining.split_at(n);
+            remaining = rest;
+            let word_chars = group.iter().map(|w| w.text.chars().count()).sum::<usize>() + n - 1;
+            if let (Some(first), Some(previous)) = (current.first(), current.last()) {
                 let count = current.len();
-                let split = count >= max_words
+                let split = count + n > max_words
                     || (pause_ms > 0 && word.start.saturating_sub(last_end) >= pause_ms)
                     || ends_sentence(previous.text)
                     || (ends_clause(previous.text) && count * 2 >= max_words)
                     || chars + 1 + word_chars > GENERATED_MAX_CHARS
-                    || word.end.saturating_sub(first.start) > GENERATED_MAX_CUE_MS;
-                if split && word.start > first.start {
+                    || end.saturating_sub(first.start) > GENERATED_MAX_CUE_MS;
+                if split {
                     groups.push(std::mem::take(&mut current));
                     chars = 0;
-                } else if count >= MAX_SUBTITLE_CUE_WORDS {
-                    return Err(CoreError::validation(
-                        "Too many words share one subtitle timestamp.",
-                    ));
                 }
             }
-            if current.is_empty() {
-                if groups.len() >= MAX_SUBTITLE_CUES {
-                    return Err(CoreError::validation(format!(
-                        "Generation would create more than {MAX_SUBTITLE_CUES} subtitle cues. Use more words per subtitle."
-                    )));
-                }
-                last_end = word.end;
+            if current.is_empty() && groups.len() >= MAX_SUBTITLE_CUES {
+                return Err(CoreError::validation(format!(
+                    "Generation would create more than {MAX_SUBTITLE_CUES} subtitle cues. Use more words per subtitle."
+                )));
             }
             chars += word_chars + usize::from(!current.is_empty());
-            last_end = last_end.max(word.end);
-            current.push(word);
+            last_end = end;
+            current.extend_from_slice(group);
         }
         groups.push(current);
     }
@@ -595,7 +624,7 @@ fn generate(
         let (at, source_in, source_out) = runs[last.segment];
         let segment_end = at + (source_out - source_in);
         let spoken_end = group.iter().map(|word| word.end).max().unwrap_or(start);
-        let mut end = spoken_end.max(
+        let end = spoken_end.max(
             start
                 .saturating_add(GENERATED_MIN_CUE_MS)
                 .min(segment_end)
@@ -603,16 +632,14 @@ fn generate(
         );
         // `start < segment_end` and `start < next_start` hold, so this keeps
         // the cue non-empty and inside the sequence.
-        end = end.min(next_start).max(start + 1);
+        let end = end.max(start + 1);
+        debug_assert!(end <= next_start);
         let words: Vec<CaptionWord> = group
             .iter()
-            .map(|word| {
-                let end_ms = word.end.min(end);
-                CaptionWord {
-                    text: word.text.to_owned(),
-                    start_ms: word.start.min(end_ms),
-                    end_ms,
-                }
+            .map(|word| CaptionWord {
+                text: word.text.to_owned(),
+                start_ms: word.start,
+                end_ms: word.end,
             })
             .collect();
         cues.push(SubtitleCue {
@@ -1141,6 +1168,56 @@ mod tests {
     }
 
     #[test]
+    fn clipped_text_preserves_unbroken_tokens_and_original_spacing() {
+        let seq = Sequence::new(0, 1000).unwrap();
+        let add = |text: String| {
+            SubtitleTrack::default()
+                .edited(
+                    SubtitleAction::Add {
+                        start_ms: 0,
+                        end_ms: 1000,
+                        text,
+                    },
+                    &seq,
+                    &[],
+                )
+                .unwrap()
+        };
+        let clipped = add("a".repeat(1000)).window(0, 984);
+        clipped.validate(984).unwrap();
+        assert_eq!(clipped.cues[0].text, "a".repeat(984));
+        assert_eq!(
+            add("a  b\nc  d".into()).window(250, 750).cues[0].text,
+            "b\nc"
+        );
+    }
+
+    #[test]
+    fn overlapping_words_move_together_or_reject_an_impossible_limit() {
+        let seq = Sequence::new(0, 2000).unwrap();
+        let track = generated(&seq, &sample(), 7);
+        let original = track.clone();
+        for pair in [
+            [word("a", 100, 500), word("b", 300, 400)],
+            [word("a", 100, 100), word("b", 100, 100)],
+        ] {
+            let spans = [span(vec![
+                word("intro", 0, 90),
+                pair[0].clone(),
+                pair[1].clone(),
+            ])];
+            let error = track
+                .edited(generate_action(1, 0), &seq, &spans)
+                .unwrap_err();
+            assert!(error.message.contains("word limit"));
+            assert_eq!(track, original);
+            let ok = generated(&seq, &spans, 2);
+            assert_eq!(texts(&ok), ["intro", "a b"]);
+            assert_eq!(ok.cues[1].words[0].end_ms, pair[0].end_ms);
+        }
+    }
+
+    #[test]
     fn generate_handles_zero_width_and_overlapping_words() {
         let sequence = Sequence::new(0, 5_000).unwrap();
         let transcript = vec![span(vec![
@@ -1151,7 +1228,7 @@ mod tests {
             word("e", 1_150, 1_150),
             word("f", 4_999, 4_999),
         ])];
-        let track = generated(&sequence, &transcript, 1);
+        let track = generated(&sequence, &transcript, 6);
         track.validate(5_000).unwrap();
         // Cue starts strictly increase.
         for pair in track.cues.windows(2) {

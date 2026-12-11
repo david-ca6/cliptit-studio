@@ -10,6 +10,7 @@ pub(super) use style::inspector;
 pub(super) struct Panel {
     pub(super) open: bool,
     pub(super) selected: Option<usize>,
+    selected_id: Option<String>,
     pub(super) drag: Option<lanes::CueDrag>,
     track: usize,
     length: usize,
@@ -26,10 +27,36 @@ impl Panel {
         self.drag = None;
         self.replace = false;
         let cues = &seq.subtitles.cues;
-        if self.selected.is_none_or(|i| i >= cues.len()) {
-            self.selected = nearest(cues, at);
-        }
+        self.followed = None;
+        let index = self
+            .selected_id
+            .as_ref()
+            .and_then(|id| cues.iter().position(|c| &c.id == id))
+            .or_else(|| nearest(cues, at));
+        self.choose(cues, index);
     }
+
+    fn choose(&mut self, cues: &[SubtitleCue], index: Option<usize>) {
+        self.selected = index;
+        self.selected_id = index.map(|i| cues[i].id.clone());
+    }
+}
+
+pub(super) fn choose(s: &mut State, index: Option<usize>) {
+    s.edit
+        .captions
+        .choose(&s.snapshot.sequence.as_ref().unwrap().subtitles.cues, index);
+}
+
+fn sample(s: &State) -> u64 {
+    let e = status(s);
+    edit_player::sample_ms(e.position_ms, e.duration_ms, e.playing, e.rate)
+}
+
+pub(in crate::ui) fn close(s: &mut State) {
+    s.edit.captions.draft = None;
+    s.dialog = None;
+    s.error = None;
 }
 fn nearest(cues: &[SubtitleCue], at: u64) -> Option<usize> {
     let last = cues.len().checked_sub(1)?;
@@ -53,7 +80,7 @@ pub(in crate::ui) fn follow(s: &mut State, tx: &mut Tx) -> bool {
     if panel.drag.is_some() || s.dialog.is_some() {
         return false;
     }
-    let at = status(s).position_ms;
+    let at = sample(s);
     let list = cues(s);
     let current = nearest(list, at).filter(|&i| (list[i].start_ms..list[i].end_ms).contains(&at));
     if panel.followed == current {
@@ -62,13 +89,15 @@ pub(in crate::ui) fn follow(s: &mut State, tx: &mut Tx) -> bool {
     s.edit.captions.followed = current;
     let Some(i) = current else { return false };
     tx.scroll_center_unless_visible_in_instant("cc-list", format!("cc-row-{}", cues(s)[i].id));
-    s.edit.captions.selected.replace(i) != Some(i)
+    let changed = s.edit.captions.selected != Some(i);
+    choose(s, Some(i));
+    changed
 }
 
 pub(super) fn show(s: &mut State) {
     if !s.edit.captions.open {
         s.edit.captions.track = s.edit.track;
-        s.edit.captions.selected = nearest(cues(s), status(s).position_ms);
+        choose(s, nearest(cues(s), sample(s)));
     }
     s.edit.captions.open = true;
 }
@@ -77,7 +106,7 @@ pub(super) fn select(s: &mut State, i: usize) {
     let Some(cue) = cues(s).get(i) else { return };
     let at = cue.start_ms;
     s.edit.captions.open = true;
-    s.edit.captions.selected = Some(i);
+    choose(s, Some(i));
     seek(s, at);
 }
 fn edit(s: &mut State, action: Action) -> bool {
@@ -169,7 +198,7 @@ pub(super) fn program(s: &State, width: f32, height: f32) -> El {
     };
     let next = idx.and_then(|i| track.cues.get(i)).map(|c| c.text.as_str());
     caption_preview::prepare(next, &track.style, w, h);
-    let Some(cue) = track.active(e.position_ms) else {
+    let Some(cue) = track.active(sample(s)) else {
         return picture;
     };
     let overlay = caption_preview::view(&cue.text, &track.style, w, h)
@@ -519,10 +548,7 @@ pub(in crate::ui) fn dialog(s: &State) -> (El, El) {
             .w_full()
             .justify_end()
             .gap(8.)
-            .child(button("cc-cancel", "Cancel", false, |s| {
-                s.dialog = None;
-                s.error = None;
-            }))
+            .child(button("cc-cancel", "Cancel", false, close))
             .child(button("cc-apply", "Apply", true, commit)),
     )
 }

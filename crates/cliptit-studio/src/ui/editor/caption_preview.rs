@@ -133,6 +133,7 @@ struct FallbackPlan {
     outer_pt: f32,
     shadow_pt: f32,
     safe_w: f32,
+    estimated_h: f32,
 }
 
 #[derive(Clone)]
@@ -279,6 +280,13 @@ pub(super) fn prepare(next: Option<&str>, style: &SubtitleStyle, width: f32, hei
         let mut state = preload.borrow_mut();
         let Some(worker) = state.as_mut() else { return };
         while let Ok(((text, key), render)) = worker.ready.try_recv() {
+            if worker
+                .last
+                .as_ref()
+                .is_some_and(|(t, k)| *t == text && *k == key)
+            {
+                worker.last = None;
+            }
             CACHE.with(|cache| cache.borrow_mut().get_or_insert(&text, key, || render));
         }
         let Some(text) = next else { return };
@@ -328,13 +336,17 @@ pub(super) fn view(text_value: &str, style: &SubtitleStyle, width: f32, height: 
     match rendered {
         CachedRender::Empty => empty_overlay(w, h),
         CachedRender::Bitmap(bitmap) => {
-            let left = (w * 0.5) - bitmap.origin_x;
-            let top = (h - bottom_margin - bitmap.bottom_anchor_y).max(0.);
+            // Downscale the cached bitmap only when the requested margin
+            // would push the first line beyond the top of the picture.
+            let available = h - bottom_margin;
+            let scale = (available / bitmap.bottom_anchor_y).min(1.);
+            let left = (w * 0.5) - bitmap.origin_x * scale;
+            let top = (available - bitmap.bottom_anchor_y * scale).max(0.);
             el().key(OVERLAY_KEY).w(w).h(h).clip_soft(0.0).child(
                 el().key(BITMAP_KEY)
                     .absolute(left, top)
                     .frame_motion(rune::Anim::INSTANT)
-                    .size(bitmap.logical_w, bitmap.logical_h)
+                    .size(bitmap.logical_w * scale, bitmap.logical_h * scale)
                     .pixels(&bitmap.pixels)
                     .image_filter(ImageFilter::Linear),
             )
@@ -380,6 +392,7 @@ fn build_fallback_plan(display_text: String, key: RasterKey) -> FallbackPlan {
     // boundaries in Rune, including when there are no word separators.
     let mut fit_scale = 1.0_f32;
     let mut display_text = display_text;
+    let mut estimated_h = 0.;
     for _ in 0..10 {
         let font_pt = base_font_pt * fit_scale;
         let stroke_pt = ((key.inner_px as f32) + (key.outer_px as f32)) * ref_scale * fit_scale;
@@ -394,6 +407,7 @@ fn build_fallback_plan(display_text: String, key: RasterKey) -> FallbackPlan {
             })
             .sum();
         let est_h = est_lines * (font_pt * 1.22) + 2.0 * stroke_pt;
+        estimated_h = est_h;
         if est_h <= max_safe_h {
             break;
         }
@@ -411,6 +425,7 @@ fn build_fallback_plan(display_text: String, key: RasterKey) -> FallbackPlan {
         outer_pt: (key.outer_px as f32) * ref_scale * fit_scale,
         shadow_pt: (key.shadow_px as f32) * ref_scale * fit_scale,
         safe_w,
+        estimated_h,
     }
 }
 
@@ -421,7 +436,9 @@ fn build_fallback_overlay(
     key: RasterKey,
     plan: &FallbackPlan,
 ) -> El {
-    let mut ts = TextStyle::new(plan.font_pt, key.font.fallback_weight()).lh(plan.font_pt * 1.18);
+    let scale = ((h - bottom_margin) / plan.estimated_h.max(1.)).min(1.);
+    let font_pt = plan.font_pt * scale;
+    let mut ts = TextStyle::new(font_pt, key.font.fallback_weight()).lh(font_pt * 1.18);
     if key.font.fallback_italic() {
         ts = ts.italic();
     }
@@ -441,10 +458,10 @@ fn build_fallback_overlay(
 
     let apply_shadow = |layer: El| {
         if plan.shadow_pt > 0.0 {
-            let blur = (plan.shadow_pt * SHADOW_BLUR_FACTOR * 2.0).clamp(1.0, 32.0);
+            let blur = (plan.shadow_pt * scale * SHADOW_BLUR_FACTOR * 2.0).clamp(1.0, 32.0);
             layer.text_shadow(
-                plan.shadow_pt * SHADOW_DIR_X,
-                plan.shadow_pt * SHADOW_DIR_Y,
+                plan.shadow_pt * scale * SHADOW_DIR_X,
+                plan.shadow_pt * scale * SHADOW_DIR_Y,
                 blur,
                 shadow_col,
             )
@@ -457,12 +474,12 @@ fn build_fallback_overlay(
         let base = apply_shadow(
             make_layer()
                 .color(outer_col)
-                .text_stroke(plan.inner_pt + plan.outer_pt, outer_col),
+                .text_stroke((plan.inner_pt + plan.outer_pt) * scale, outer_col),
         );
         let inner = make_layer()
             .absolute(0.0, 0.0)
             .color(inner_col)
-            .text_stroke(plan.inner_pt, inner_col);
+            .text_stroke(plan.inner_pt * scale, inner_col);
         let fill = make_layer().absolute(0.0, 0.0).color(fill_col);
         el().key(FALLBACK_KEY)
             .w(plan.safe_w)
@@ -473,14 +490,14 @@ fn build_fallback_overlay(
         let layer = apply_shadow(
             make_layer()
                 .color(fill_col)
-                .text_stroke(plan.outer_pt, outer_col),
+                .text_stroke(plan.outer_pt * scale, outer_col),
         );
         el().key(FALLBACK_KEY).w(plan.safe_w).child(layer)
     } else if plan.inner_pt > 0.0 {
         let layer = apply_shadow(
             make_layer()
                 .color(fill_col)
-                .text_stroke(plan.inner_pt, inner_col),
+                .text_stroke(plan.inner_pt * scale, inner_col),
         );
         el().key(FALLBACK_KEY).w(plan.safe_w).child(layer)
     } else {
@@ -1795,6 +1812,31 @@ mod tests {
     }
 
     #[test]
+    fn high_bottom_margins_fit_the_same_cached_bitmap() {
+        let mut style = comic_double_stroke_style();
+        style.font = "IBM Plex Sans".into();
+        style.size = 180;
+        style.bottom = 75;
+        let mut rt = rune::Runtime::new(
+            ("A\nA\nA\nA".to_string(), style, 960.0_f32, 540.0_f32),
+            |(caption, st, w, h), _| view(caption, st, *w, *h),
+            (960., 540.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        let first = rect_for(&rt, BITMAP_KEY).unwrap();
+        rt.state.1.bottom = 80;
+        rt.invalidate();
+        rt.frame(0.);
+        let second = rect_for(&rt, BITMAP_KEY).unwrap();
+        assert!(first[1] >= 0. && second[1] >= 0.);
+        assert!(
+            (second[3] / first[3] - 0.8).abs() < 0.02,
+            "{first:?} {second:?}"
+        );
+    }
+
+    #[test]
     fn bottom_percentage_and_horizontal_centering_position_overlay() {
         let mut style = comic_double_stroke_style();
         style.bottom = 10;
@@ -1922,6 +1964,30 @@ mod tests {
         assert!(rect_for(&rt, OVERLAY_KEY).is_some());
         assert!(rect_for(&rt, BITMAP_KEY).is_none());
         assert!(rect_for(&rt, FALLBACK_KEY).is_some());
+    }
+
+    #[test]
+    fn preloaded_caption_can_be_queued_again_after_eviction() {
+        // Use a controlled worker so completion cannot race the test.
+        let style = blue_rounded_style();
+        let request = ("NEXT".to_owned(), raster_key(&style, 640., 360.));
+        let (queue, rx) = std::sync::mpsc::sync_channel(1);
+        let (done, ready) = std::sync::mpsc::sync_channel(1);
+        let old = PRELOAD.with(|slot| {
+            slot.replace(Some(Preload {
+                queue,
+                ready,
+                last: Some(request.clone()),
+            }))
+        });
+        done.send((request.clone(), CachedRender::Empty)).unwrap();
+        prepare(None, &style, 640., 360.);
+        prepare(Some("NEXT"), &style, 640., 360.);
+        assert!(rx.try_recv().is_err());
+        CACHE.with(|cache| cache.replace(CaptionCache::default()));
+        prepare(Some("NEXT"), &style, 640., 360.);
+        assert_eq!(rx.try_recv().unwrap(), request);
+        PRELOAD.with(|slot| slot.replace(old));
     }
 
     #[test]

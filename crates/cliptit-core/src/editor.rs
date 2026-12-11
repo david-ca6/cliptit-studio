@@ -180,13 +180,7 @@ impl State {
         // after a sequence change, a new seek, or a return to Source.
         if matches!(
             command,
-            EditorCommand::Close
-                | EditorCommand::Seek { .. }
-                | EditorCommand::Play
-                | EditorCommand::Apply { .. }
-                | EditorCommand::Subtitles { .. }
-                | EditorCommand::Undo
-                | EditorCommand::Redo
+            EditorCommand::Close | EditorCommand::Seek { .. } | EditorCommand::Play
         ) {
             crate::frame_timing::cancel_pending(self);
         }
@@ -457,6 +451,8 @@ impl State {
         editor.status.can_redo = !editor.redo.is_empty();
         editor.status.version = self.revision.wrapping_add(1);
         editor.pause();
+        // Failed or no-op edits must leave a pending decoded frame step intact.
+        crate::frame_timing::cancel_pending(self);
         self.touch_project();
         Ok(())
     }

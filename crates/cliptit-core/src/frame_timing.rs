@@ -969,6 +969,39 @@ fn scan(
 mod tests {
     use super::*;
 
+    #[test]
+    fn subtitle_commands_only_cancel_frame_steps_on_commit() {
+        use serde_json::json;
+        let engine = crate::Engine::demo();
+        engine
+            .execute_json(json!({"command":"open_editor","marker_id":"demo-marker-duck"}))
+            .unwrap();
+        set_pending(
+            &mut engine.lock(),
+            Some(Pending {
+                anchor_ms: 0,
+                frames: 1,
+                span_ms: BASE_SPAN_MS,
+                idle_scans: 0,
+            }),
+        );
+        let set = |style: crate::SubtitleStyle| {
+            engine.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"set_style","style":style}}}))
+        };
+        set(crate::SubtitleStyle::default()).unwrap();
+        assert_eq!(engine.status().transport.frame_step_pending, 1);
+        assert!(
+            set(crate::SubtitleStyle {
+                size: 0,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert_eq!(engine.status().transport.frame_step_pending, 1);
+        set(crate::SubtitleStyle::blue()).unwrap();
+        assert_eq!(engine.status().transport.frame_step_pending, 0);
+    }
+
     const VFR: [u64; 4] = [0, 500, 534, 1_000];
 
     fn all() -> Option<Coverage> {

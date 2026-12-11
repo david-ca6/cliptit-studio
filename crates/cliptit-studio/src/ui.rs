@@ -2503,6 +2503,10 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "cc-edit");
         settle(&mut rt);
+        assert_eq!(
+            element_text(&rt, "cc-input"),
+            rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1].text
+        );
         let id = rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1]
             .id
             .clone();
@@ -2518,7 +2522,8 @@ mod tests {
                 .contains("sequence changed")
         );
         assert_eq!(api.status().editor.unwrap().version, version);
-        click(&mut rt, "cc-cancel");
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.error.is_none());
         click(&mut rt, "cc-add");
         settle(&mut rt);
         press(&mut rt, Key::Text("Another moment".into()));
@@ -2527,6 +2532,51 @@ mod tests {
         let cue = &rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1];
         assert_eq!(cue.text, "Another moment");
         assert_eq!(cue.start_ms, 3010);
+    }
+
+    #[test]
+    fn subtitle_selection_keeps_its_id_in_a_gap_and_end_holds_the_final_caption() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        let api = rt.state.engine.clone();
+        let add = |text: &str, start: u64, end: u64| {
+            api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"add","text":text,"start_ms":start,"end_ms":end}}})).unwrap()
+        };
+        add("A", 0, 1000);
+        add("B", 2000, 3000);
+        add("C", 24000, 25600);
+        let seek = |at: u64| {
+            api.execute_json(json!({"command":"editor","action":{"op":"seek","position_ms":at}}))
+                .unwrap()
+        };
+        seek(2500);
+        settle(&mut rt);
+        seek(3000);
+        settle(&mut rt);
+        assert!(rt.find("edit-caption-overlay").is_none());
+        let id = rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[0]
+            .id
+            .clone();
+        api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"delete","id":id}}})).unwrap();
+        settle(&mut rt);
+        press(&mut rt, Key::Delete);
+        settle(&mut rt);
+        let seq = rt.state.snapshot.sequence.as_ref().unwrap();
+        assert_eq!(seq.subtitles.cues.len(), 1);
+        assert_eq!(seq.subtitles.cues[0].text, "C");
+        seek(25600);
+        settle(&mut rt);
+        assert!(rt.find("edit-caption-overlay").is_some());
+        click(&mut rt, "cc-edit");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("  ".into()));
+        click(&mut rt, "cc-apply");
+        assert!(rt.state.error.is_some());
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.state.error.is_none() && rt.state.dialog.is_none());
     }
 
     #[test]

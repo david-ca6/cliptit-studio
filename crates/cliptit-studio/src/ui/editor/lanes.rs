@@ -465,7 +465,7 @@ fn cc_lane(s: &State, w: Window) -> El {
                         0
                     };
                     s.edit.captions.open = true;
-                    s.edit.captions.selected = Some(i);
+                    captions::choose(s, Some(i));
                     s.edit.captions.drag = Some(CueDrag {
                         index: i,
                         edge,

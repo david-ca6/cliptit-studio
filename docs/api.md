@@ -157,19 +157,19 @@ An open or edited clip keeps its original source bounds. Labels and colors remai
 
 ### Subtitle track
 
-Use `editor` with `op: "subtitles"`. Pass the current `editor.version` as `expected_version` on each command. Read `sequence.subtitles.cues` and `sequence.subtitles.style` with `get_state`. A missing `subtitles` property means no cues and the default Comic gold style. Version, save, undo and redo work as for segment edits.
+Use `editor` with `op: "subtitles"`. Pass the current `editor.version` as `expected_version` on each command. Read `sequence.subtitles.cues` and `sequence.subtitles.style` with `get_state`. A missing `subtitles` property means no cues and the default Comic gold style. Version, save, undo and redo work as for segment edits. Each example assumes a fresh read of version 42. Replace 42 with the current version from `get_state` and refresh it after each edit.
 
 ```json
-{"command":"editor","action":{"op":"subtitles","action":{"op":"generate","track":0,"max_words":7,"pause_ms":500}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"merge","id":"cue-id","next":true}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"split","id":"cue-id","after_word":3}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"add","text":"Hello chat!","start_ms":100,"end_ms":1200}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"update","id":"cue-id","text":"Hello!","start_ms":150,"end_ms":1050}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"delete","id":"cue-id"}}}
-{"command":"editor","action":{"op":"subtitles","action":{"op":"set_style","style":{"font":"Bangers","size":112,"fill":"#FFE100","inner_color":"#000000","inner_px":12,"outer_color":"#FFFFFF","outer_px":7,"shadow_color":"#000000","shadow_px":7,"bottom":9,"uppercase":true}}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"generate","track":0,"max_words":7,"pause_ms":500}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"merge","id":"cue-id","next":true}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"split","id":"cue-id","after_word":3}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"add","text":"Hello chat!","start_ms":100,"end_ms":1200}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"update","id":"cue-id","text":"Hello!","start_ms":150,"end_ms":1050}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"delete","id":"cue-id"}}}
+{"command":"editor","expected_version":42,"action":{"op":"subtitles","action":{"op":"set_style","style":{"font":"Bangers","size":112,"fill":"#FFE100","inner_color":"#000000","inner_px":12,"outer_color":"#FFFFFF","outer_px":7,"shadow_color":"#000000","shadow_px":7,"bottom":9,"uppercase":true}}}}
 ```
 
-Generation replaces the subtitles and keeps their style. Choose the dialogue track (0 to 2), maximum words (1 to 50) and pause in ms (0 to 60000, zero disables pause breaks). The engine maps words by midpoint through the cuts and repeated segments of that track. It estimates timing from character counts for untimed passages. It leaves the transcript intact. Silence on the selected track returns an error and keeps all existing cues.
+Generation replaces the subtitles and keeps their style. Choose the dialogue track (0 to 2), maximum words (1 to 50) and pause in ms (0 to 60000, zero disables pause breaks). If overlapping words or identical starts cannot fit within the word limit, generation returns a validation error and keeps the previous cues. Increase the word limit to keep those words together. The engine maps words by midpoint through the cuts and repeated segments of that track. It estimates timing from character counts for untimed passages. It leaves the transcript intact. Silence on the selected track returns an error and keeps all existing cues.
 
 Each cue has an ID, text, timed words and a half-open sequence range in integer ms. Cues cannot overlap. Use `next: false` to merge with the previous cue. The merged cue keeps the requested ID. Split after a count of words starting at 1. A timing or text edit can redistribute the cue's word times if the old times no longer fit. A shorter program clips the subtitle lane at the new end. Saving a Moment copies the intersecting cues into its time range.
 

@@ -387,6 +387,15 @@ impl Drop for EditPlayer {
     }
 }
 
+/// The program holds the final frame at Out when paused or starting in reverse.
+pub(super) fn sample_ms(position: u64, duration: u64, playing: bool, rate: f64) -> u64 {
+    if !playing || rate < 0. {
+        position.min(duration.saturating_sub(1))
+    } else {
+        position
+    }
+}
+
 impl EditPlayer {
     /// Set playback shuttle speed before calling [`sync`](Self::sync).
     ///
@@ -423,14 +432,8 @@ impl EditPlayer {
         let reverse = playing && rate < 0.0;
         let forward = playing && rate > 0.0;
 
-        // At the exclusive end keep the last picture visible when paused or
-        // starting reverse playback. An actual gap within the edit stays black.
         let duration_ms = sequence.duration_ms();
-        let position_ms = if !playing || (reverse && position_ms >= duration_ms) {
-            position_ms.min(duration_ms.saturating_sub(1))
-        } else {
-            position_ms
-        };
+        let position_ms = sample_ms(position_ms, duration_ms, playing, rate);
 
         let lookahead_ms = if forward {
             (PREROLL_LEAD_WALL_MS * rate).round() as u64
