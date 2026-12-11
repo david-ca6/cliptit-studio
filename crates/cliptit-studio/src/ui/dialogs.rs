@@ -110,16 +110,8 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         .clip_soft(0.0)
         .child(header)
         .child(body);
-    if kind == Dialog::Marker {
-        // Enter confirms from any control in the editor, not only the text field.
-        dialog = dialog.on_key(|s: &mut State, event: &KeyEvent, tx: &mut Tx| {
-            if matches!(event.key, Key::Enter) && !tx.key_repeat() && !event.mods.shift {
-                markers::commit(s);
-                return true;
-            }
-            false
-        });
-    }
+    // The marker input submits its own text. Leave focused controls in
+    // charge of Enter so Cancel and Delete cannot save the draft.
     if let Some(error) = &s.error {
         dialog = dialog.child(error_band("dialog-error", error));
     }
@@ -828,6 +820,22 @@ fn confirm_frame(title: &str, body: El, actions: El, s: &State, width: f32, heig
         .child(dialog)
 }
 
+fn continue_replacement(s: &mut State, discard: bool) {
+    let Some(Confirm::Replace { command, .. }) = s.confirm.take() else {
+        return;
+    };
+    let prepare = command["command"] == "prepare_source";
+    let command = if discard {
+        with_discard(command)
+    } else {
+        command
+    };
+    if s.try_dispatch(command) && prepare {
+        s.import_action = "Prepare stream";
+        s.dialog = Some(Dialog::Import);
+    }
+}
+
 pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> El {
     let path = s.snapshot.project_path.clone();
     let save_hint = match &path {
@@ -836,6 +844,30 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
     };
     let save_title = if path.is_some() { "Save" } else { "Save as..." };
     match confirm {
+        Confirm::DeleteClip { id, revision } => {
+            let id = id.clone();
+            let revision = *revision;
+            let actions=row().w_full().justify_end().gap(8.0)
+                .child(button("confirm-cancel","Cancel",false,|s|s.confirm=None))
+                .child(button("confirm-delete-clip","Delete clip and edits",false,move |s|{
+                    if s.try_dispatch(json!({"command":"delete_edited_clip","id":id,"expected_project_revision":revision})) {
+                        s.confirm=None;
+                        s.notice="Clip deleted".into();
+                    }
+                }));
+            confirm_frame(
+                "Delete this edited clip?",
+                wrapped_label(
+                    "This removes the clip and its entire sequence. The source recording and other clips will stay intact.",
+                    13.0,
+                    INK,
+                ),
+                actions,
+                s,
+                width,
+                height,
+            )
+        }
         Confirm::Replace {
             unsaved,
             active_jobs,
@@ -856,14 +888,11 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
             let mut actions = row().w_full().flex_wrap().gap(8.0).justify_end();
             if unsaved {
                 actions = actions.child(button("confirm-save", save_title, true, |s| {
-                    let Some(Confirm::Replace { command, .. }) = s.confirm.take() else {
-                        return;
-                    };
                     if s.snapshot.project_path.is_none() {
                         s.open_save_dialog();
                         s.notice = "Save the project, then repeat the action.".into();
                     } else if s.save_current() {
-                        s.dispatch(command);
+                        continue_replacement(s, false);
                     }
                 }));
             }
@@ -872,16 +901,7 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
                     "confirm-discard",
                     "Discard and continue",
                     false,
-                    |s| {
-                        if let Some(Confirm::Replace { command, .. }) = s.confirm.take() {
-                            let prepare = command["command"] == "prepare_source";
-                            if s.try_dispatch(with_discard(command)) && prepare {
-                                // Show the stage list of the preparation that just started.
-                                s.import_action = "Prepare stream";
-                                s.dialog = Some(Dialog::Import);
-                            }
-                        }
-                    },
+                    |s| continue_replacement(s, true),
                 ))
                 .child(button("confirm-cancel", "Cancel", false, |s| {
                     s.confirm = None

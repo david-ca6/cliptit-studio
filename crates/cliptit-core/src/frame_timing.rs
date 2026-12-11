@@ -137,6 +137,7 @@ pub(crate) struct FrameSteps {
     pending: Option<Pending>,
     scan: Option<u64>,
     next_scan: u64,
+    edit_step: Option<EditStep>,
 }
 
 /// A source window to scan. `end_ms` is the last trusted millisecond.
@@ -373,6 +374,7 @@ fn set_pending(state: &mut State, pending: Option<Pending>) {
 
 /// Drop a waiting step. The running scan still fills the cache.
 pub(crate) fn cancel_pending(state: &mut State) {
+    state.frame_steps.edit_step = None;
     set_pending(state, None);
 }
 
@@ -380,7 +382,7 @@ pub(crate) fn cancel_pending(state: &mut State) {
 pub(crate) fn reset(state: &mut State) {
     state.frame_steps.index = None;
     state.frame_steps.scan = None;
-    set_pending(state, None);
+    cancel_pending(state);
 }
 
 fn nominal_target(state: &State, anchor_ms: u64, frames: i64) -> u64 {
@@ -388,10 +390,76 @@ fn nominal_target(state: &State, anchor_ms: u64, frames: i64) -> u64 {
     step_frame_position(anchor_ms, frames, fps, state.project.duration_ms)
 }
 
+/// Translate a source-frame result back to its original sequence segment.
+/// A cut or a new overlay is itself a frame boundary.
+#[derive(Clone, Copy, Debug)]
+struct EditStep {
+    anchor: u64,
+    at: u64,
+    boundary: u64,
+    reverse: bool,
+}
+
+impl EditStep {
+    fn project(self, target: u64) -> u64 {
+        if self.reverse {
+            self.at
+                .saturating_sub(self.anchor.saturating_sub(target))
+                .max(self.boundary)
+        } else {
+            self.at
+                .saturating_add(target.saturating_sub(self.anchor))
+                .min(self.boundary)
+        }
+    }
+}
+
+fn edit_step(state: &State, frames: i64) -> Option<(EditStep, bool)> {
+    let at = state.editor.as_ref()?.status.position_ms;
+    let seq = state.active_sequence()?;
+    let reverse = frames < 0;
+    let source = seq.source_at(at, reverse);
+    let mut boundary = if reverse { 0 } else { seq.duration_ms() };
+    let sample = if reverse { at.saturating_sub(1) } else { at };
+    let visible = seq
+        .segments
+        .iter()
+        .filter(|x| (x.at_ms..x.at_ms + x.duration_ms()).contains(&sample))
+        .map(|x| x.track)
+        .max()
+        .unwrap_or(0);
+    for x in seq.segments.iter().filter(|x| x.track >= visible) {
+        for edge in [x.at_ms, x.at_ms + x.duration_ms()] {
+            if reverse && edge < at {
+                boundary = boundary.max(edge);
+            }
+            if !reverse && edge > at {
+                boundary = boundary.min(edge);
+            }
+        }
+    }
+    Some((
+        EditStep {
+            anchor: source.unwrap_or(at),
+            at,
+            boundary,
+            reverse,
+        },
+        source.is_some(),
+    ))
+}
+
 fn apply_target(state: &mut State, target: u64, timing: FrameStepTiming) -> Result<(), CoreError> {
     set_pending(state, None);
     state.transport.playing = false;
     state.transport.frame_step_timing = Some(timing);
+    if let Some(editor) = &mut state.editor {
+        let Some(step) = state.frame_steps.edit_step.take() else {
+            return Ok(());
+        };
+        editor.status.position_ms = step.project(target);
+        return Ok(());
+    }
     state.set_position(target, true)
 }
 
@@ -404,8 +472,24 @@ impl Engine {
         frames: i64,
     ) -> Result<(), CoreError> {
         state.transport.playing = false;
+        let step = edit_step(state, frames);
+        let anchor = step.map_or(state.transport.position_ms, |(s, _)| s.anchor);
+        if state.frame_steps.pending.is_none() {
+            state.frame_steps.edit_step = step.map(|(s, _)| s);
+        }
+        if let Some((mapping, false)) = step {
+            let fps = state.transport.frame_rate.unwrap_or(DEFAULT_FRAME_RATE);
+            let target = step_frame_position(
+                anchor,
+                frames,
+                fps,
+                state.editor.as_ref().unwrap().status.duration_ms,
+            );
+            state.frame_steps.edit_step = Some(mapping);
+            return apply_target(state, target, FrameStepTiming::Nominal);
+        }
         let Some(key) = media_key(state) else {
-            let target = nominal_target(state, state.transport.position_ms, frames);
+            let target = nominal_target(state, anchor, frames);
             return apply_target(state, target, FrameStepTiming::Nominal);
         };
         // A step is a user action, so one metadata read per step is cheap. It
@@ -442,8 +526,9 @@ impl Engine {
             set_pending(state, Some(Pending { frames, ..pending }));
             return Ok(());
         }
+        state.frame_steps.edit_step = step.map(|(s, _)| s);
         let pending = Pending {
-            anchor_ms: state.transport.position_ms,
+            anchor_ms: anchor,
             frames,
             span_ms: span_for(frames),
             idle_scans: 0,

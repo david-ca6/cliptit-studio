@@ -9,7 +9,12 @@ pub(super) const SEARCH_PAGE: usize = 200;
 /// The page of the shared `search` command that the panel shows.
 #[derive(Default)]
 pub(super) struct SearchPager {
-    scope: String,
+    filter: &'static str,
+    project_id: String,
+    query: String,
+    source_revision: u64,
+    delay_ms: i64,
+    error: Option<String>,
     /// The requested first hit. The page controls set it and `sync_search` clamps it.
     pub(super) offset: usize,
     /// The first hit of the page in `State::results`.
@@ -38,42 +43,38 @@ impl SearchPager {
     }
 }
 
-/// Fetch the visible page again when the query, filter, project, project revision, chat
+/// Fetch the visible page again when the query, filter, project, source revision, chat
 /// offset, or requested page changes. A new query, filter, or project starts at the first
 /// page. Other changes keep the page and clamp it to the last page that still has hits.
 pub(super) fn sync_search(s: &mut State, tx: &mut Tx) -> bool {
-    let scope = format!(
-        "{}:{}:{}",
-        s.source_filter, s.snapshot.project.id, s.search.text
-    );
-    let new_scope = s.search_page.scope != scope;
-    if new_scope {
-        s.search_page.scope = scope;
-        s.search_page.offset = 0;
-    }
-    let key = |s: &State| {
-        format!(
-            "{}:{}:{}:{}",
-            s.search_page.scope,
-            s.snapshot.project_revision,
-            s.snapshot.settings.chat_delay_ms,
-            s.search_page.offset
-        )
-    };
-    if s.searched == key(s) {
+    let pager = &mut s.search_page;
+    let new_scope = pager.filter != s.source_filter
+        || pager.project_id != s.snapshot.project.id
+        || pager.query != s.search.text;
+    let moved = new_scope || pager.offset != pager.shown_offset;
+    if !moved
+        && pager.source_revision == s.snapshot.source_revision
+        && pager.delay_ms == s.snapshot.settings.chat_delay_ms
+    {
         return false;
     }
-    let moved = new_scope || s.search_page.offset != s.search_page.shown_offset;
+    if new_scope {
+        s.last_follow_key.clear();
+        pager.filter = s.source_filter;
+        pager.project_id.clone_from(&s.snapshot.project.id);
+        pager.query.clone_from(&s.search.text);
+        pager.offset = 0;
+    }
+    pager.source_revision = s.snapshot.source_revision;
+    pager.delay_ms = s.snapshot.settings.chat_delay_ms;
+    pager.error = None;
     if s.search.text.trim().is_empty() {
         s.results.clear();
-        s.search_page = SearchPager {
-            scope: std::mem::take(&mut s.search_page.scope),
-            ..SearchPager::default()
-        };
+        pager.shown_offset = 0;
+        pager.total = 0;
     } else {
         fetch_search_page(s);
     }
-    s.searched = key(s);
     if moved {
         tx.scroll_to_y("search-results", 0.0);
     }
@@ -88,7 +89,11 @@ fn fetch_search_page(s: &mut State) {
         let page = match s.engine.execute_json(request) {
             Ok(page) => page,
             Err(error) => {
-                s.error = Some(error.to_string());
+                s.results.clear();
+                s.search_page.offset = 0;
+                s.search_page.total = 0;
+                s.search_page.shown_offset = 0;
+                s.search_page.error = Some(error.to_string());
                 return;
             }
         };
@@ -179,8 +184,8 @@ fn search_pager(s: &State) -> El {
         ))
 }
 
-fn table_header() -> El {
-    row()
+fn table_header(filter: &str) -> El {
+    let mut header = row()
         .key("source-table-header")
         .w_full()
         .h(32.0)
@@ -194,8 +199,9 @@ fn table_header() -> El {
                 .px(8.0)
                 .center_y()
                 .child(mono("TIME", 9.0, MUTED)),
-        )
-        .child(
+        );
+    if filter != "chat" {
+        header = header.child(
             row()
                 .key("source-transcript-header")
                 .w(0.0)
@@ -205,8 +211,10 @@ fn table_header() -> El {
                 .px(10.0)
                 .center_y()
                 .child(label("TRANSCRIPT", 9.0, MUTED)),
-        )
-        .child(
+        );
+    }
+    if filter != "transcript" {
+        header = header.child(
             row()
                 .key("source-chat-header")
                 .w(0.0)
@@ -217,7 +225,9 @@ fn table_header() -> El {
                 .center_y()
                 .border_sides([0.0, 0.0, 0.0, 1.0], c(LINE))
                 .child(label("CHAT", 9.0, MUTED)),
-        )
+        );
+    }
+    header
 }
 
 fn transcript_column(s: &State, source_row: &SourceRow) -> El {
@@ -250,7 +260,7 @@ fn transcript_column(s: &State, source_row: &SourceRow) -> El {
                         .key(format!("span-text-{}", span.id))
                         .wrap_anywhere()
                         .w_full()
-                        .on_press(move |s: &mut State| s.seek(at)),
+                        .on_press(State::seek_from_list(at)),
                 ),
             );
             continue;
@@ -282,7 +292,7 @@ fn transcript_column(s: &State, source_row: &SourceRow) -> El {
                     rune::TextHighlight::new(0..word.text.len(), Color::TRANSPARENT)
                         .key(format!("word-highlight-{}-{word_index}", span.id)),
                 )
-                .on_press(move |s: &mut State| s.seek(start)),
+                .on_press(State::seek_from_list(start)),
             );
         }
     }
@@ -311,6 +321,7 @@ fn transcript_column(s: &State, source_row: &SourceRow) -> El {
 }
 
 fn chat_column(s: &State, source_row: &SourceRow) -> El {
+    use std::hash::{DefaultHasher, Hash, Hasher};
     let time = s.snapshot.transport.position_ms;
     let mut column = col()
         .key(format!("source-chat-{}", source_row.bucket_ms))
@@ -318,33 +329,36 @@ fn chat_column(s: &State, source_row: &SourceRow) -> El {
         .grow(1.0)
         .min_w(0.0)
         .px(10.0)
-        .py(8.0)
-        .gap(8.0)
+        .py(6.0)
+        .gap(4.0)
         .border_sides([0.0, 0.0, 0.0, 1.0], c(LINE));
     for entry in &source_row.chat {
         let message = &s.snapshot.project.chat[entry.message_index];
         let at = entry.time_ms;
-        let active = time.abs_diff(at) < 1_800;
+        let author = message.author_name.as_deref().unwrap_or(&message.author);
+        let mut hash = DefaultHasher::new();
+        message
+            .author_id
+            .as_deref()
+            .unwrap_or(&message.author)
+            .hash(&mut hash);
+        let color = CHAT_COLORS[hash.finish() as usize % CHAT_COLORS.len()];
+        let author_span = rune::Span::new(0, author.len()).bold().color(c(color));
+        let ink = if time.abs_diff(at) < 1_800 {
+            INK
+        } else {
+            "#aab5c3"
+        };
         column = column.child(
             col()
                 .key(format!("chat-{}", message.id))
                 .w_full()
-                .gap(3.0)
-                .on_press(move |s: &mut State| s.seek(at))
+                .hover(c(INK).alpha(0.04))
+                .on_press(State::seek_from_list(at))
                 .child(
-                    label(
-                        message.author_name.as_deref().unwrap_or(&message.author),
-                        10.0,
-                        CHAT_COLORS[entry.message_index % CHAT_COLORS.len()],
-                    )
-                    .key(format!("chat-author-{}", message.id))
-                    .font(TextStyle::new(10.0, 600.0))
-                    .wrap_anywhere()
-                    .w_full(),
-                )
-                .child(
-                    label(message.text.clone(), 12.0, if active { INK } else { MUTED })
+                    label(format!("{author}  {}", message.text), 11.0, ink)
                         .key(format!("chat-text-{}", message.id))
+                        .spans([author_span])
                         .wrap_anywhere()
                         .w_full(),
                 ),
@@ -354,14 +368,19 @@ fn chat_column(s: &State, source_row: &SourceRow) -> El {
 }
 
 fn source_row(s: &State, index: usize) -> El {
+    let index = s.source_table.row_index(s.source_filter, index);
     let source_row = &s.source_table.rows[index];
     let time = s.snapshot.transport.position_ms;
-    let active = s.source_table.follow_row_index(time) == Some(index);
-    let at = source_row.time_ms;
-    row()
+    let active = s.source_table.follow_row_index(time, s.source_filter) == Some(index);
+    let at = match s.source_filter {
+        "chat" => source_row.chat[0].time_ms,
+        "transcript" => source_row.transcript[0].time_ms,
+        _ => source_row.time_ms,
+    };
+    let mut line = row()
         .key(format!("source-row-{}", source_row.bucket_ms))
         .w_full()
-        .min_h(42.0)
+        .min_h(34.0)
         .fill(c(if active { "#1b282c" } else { PANEL }))
         .border_sides(
             [0.0, 0.0, 1.0, if active { 2.0 } else { 0.0 }],
@@ -374,18 +393,19 @@ fn source_row(s: &State, index: usize) -> El {
                 .px(8.0)
                 .py(8.0)
                 .child(
-                    mono(
-                        format_time(source_row.time_ms),
-                        9.0,
-                        if active { CYAN } else { MUTED },
-                    )
-                    .nowrap()
-                    .w_full()
-                    .on_press(move |s: &mut State| s.seek(at)),
+                    mono(format_time(at), 9.0, if active { CYAN } else { MUTED })
+                        .nowrap()
+                        .w_full()
+                        .on_press(State::seek_from_list(at)),
                 ),
-        )
-        .child(transcript_column(s, source_row))
-        .child(chat_column(s, source_row))
+        );
+    if s.source_filter != "chat" {
+        line = line.child(transcript_column(s, source_row));
+    }
+    if s.source_filter != "transcript" {
+        line = line.child(chat_column(s, source_row));
+    }
+    line
 }
 
 fn source_table(s: &State) -> El {
@@ -394,14 +414,21 @@ fn source_table(s: &State) -> El {
         .growth(rune::GrowthSpec::default())
         .w_full()
         .virtual_rows(
-            s.source_table.rows.len(),
+            s.source_table.count(s.source_filter),
             72.0,
             |s: &State, index| {
-                format!("source-row-{}", s.source_table.rows[index].bucket_ms).into()
+                let i = s.source_table.row_index(s.source_filter, index);
+                format!("source-row-{}", s.source_table.rows[i].bucket_ms).into()
             },
             source_row,
         )
-        .virtual_rows_version(s.source_table.generation)
+        .virtual_rows_version(s.source_table.generation.wrapping_mul(3).wrapping_add(
+            match s.source_filter {
+                "chat" => 1,
+                "transcript" => 2,
+                _ => 0,
+            },
+        ))
         .virtual_overscan(1.0, 0.5);
     col()
         .key("source-table")
@@ -429,7 +456,15 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
         .key("source-search")
         .role("searchbox")
         .label("Search chat and transcript")
-        .placeholder("Search chat and transcript...", c(MUTED))
+        .placeholder(
+            match s.source_filter {
+                "transcript" => "Search transcript...",
+                "chat" => "Search chat...",
+                _ => "Search chat and transcript...",
+            },
+            c(MUTED),
+        )
+        .py(7.0)
         .single_line()
         .h(32.0)
         .w_full()
@@ -466,7 +501,16 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                         "Chat",
                         s.source_filter == "chat",
                         |s| s.source_filter = "chat",
-                    )),
+                    ))
+                    .child(el().grow(1.0))
+                    .child(if searching {
+                        button_tx("clear-search", "Clear", false, |s, tx| {
+                            s.search = TextEdit::new("");
+                            tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+                        })
+                    } else {
+                        el()
+                    }),
             ),
         )
         .child(divider());
@@ -489,7 +533,7 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                     .py(12.0)
                     .gap(8.0)
                     .hover(c(INK).alpha(0.04))
-                    .on_press(move |s: &mut State| s.seek(at))
+                    .on_press(State::seek_from_list(at))
                     .child(
                         row()
                             .w_full()
@@ -519,7 +563,11 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
             );
         }
         if s.results.is_empty() {
-            results = results.child(wrapped_label("No matching text.", 12.0, MUTED).padding(16.0));
+            let empty = match &s.search_page.error {
+                Some(error) => wrapped_label(error, 12.0, "#f09b95").key("search-error"),
+                None => wrapped_label("No matching text.", 12.0, MUTED),
+            };
+            results = results.child(empty.padding(16.0));
         }
         body = body
             .child(section(
@@ -531,11 +579,15 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
             body = body.child(search_pager(s));
         }
     } else {
-        body = body.child(table_header());
-        if s.source_table.rows.is_empty() {
+        body = body.child(table_header(s.source_filter));
+        if s.source_table.count(s.source_filter) == 0 {
             body = body.child(
                 wrapped_label(
-                    "Run transcription or import replay chat to see source text.",
+                    match s.source_filter {
+                        "chat" => "Import replay chat to see messages.",
+                        "transcript" => "Transcribe the source to see speech.",
+                        _ => "Run transcription or import replay chat to see source text.",
+                    },
                     12.0,
                     MUTED,
                 )

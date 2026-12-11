@@ -145,6 +145,60 @@ impl<W: Write> Write for LimitedWriter<W> {
     }
 }
 
+// Count the exact pretty JSON bytes, including the final newline, without
+// allocating a second project. Source arrays only change on a source revision.
+// Measuring the two editable fields at the same nesting depth keeps the count
+// exact when the first sequence is added or the last one is removed.
+#[derive(Default)]
+pub(crate) struct SaveBudget {
+    source: Option<(u64, u64)>,
+}
+
+#[derive(Serialize)]
+struct Edits<'a> {
+    markers: &'a [crate::Marker],
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    sequences: &'a std::collections::HashMap<String, crate::Sequence>,
+}
+
+fn pretty_size(value: &impl Serialize) -> Result<u64, CoreError> {
+    let mut writer = LimitedWriter {
+        inner: std::io::sink(),
+        written: 0,
+        limit: u64::MAX,
+        exceeded: false,
+    };
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    Ok(writer.written + 1)
+}
+
+impl SaveBudget {
+    fn size(&mut self, project: &Project, revision: u64) -> Result<u64, CoreError> {
+        let edits = pretty_size(&Edits {
+            markers: &project.markers,
+            sequences: &project.sequences,
+        })?;
+        let source = match self.source {
+            Some((cached, bytes)) if cached == revision => bytes,
+            _ => {
+                let bytes = pretty_size(project)? - edits;
+                self.source = Some((revision, bytes));
+                bytes
+            }
+        };
+        Ok(source + edits)
+    }
+    pub(crate) fn check(&mut self, project: &Project, revision: u64) -> Result<(), CoreError> {
+        if self.size(project, revision)? > MAX_PROJECT_BYTES {
+            return Err(CoreError::new(
+                ErrorCode::RequestTooLarge,
+                "This edit would exceed the project save limit. Remove unused clips first.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -309,6 +363,52 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn edit_save_budget_matches_disk_size_and_rejects_without_history_changes() {
+        let engine = crate::Engine::demo();
+        let mut project = engine.snapshot().project;
+        let mut budget = SaveBudget::default();
+        assert_eq!(
+            budget.size(&project, 1).unwrap(),
+            pretty_size(&project).unwrap()
+        );
+        project.sequences.insert(
+            "demo-marker-duck".into(),
+            crate::Sequence::new(10, 500).unwrap(),
+        );
+        project.markers[0].label = "escaped\ntext".into();
+        assert_eq!(
+            budget.size(&project, 1).unwrap(),
+            pretty_size(&project).unwrap()
+        );
+        project.chat.clear();
+        assert_eq!(
+            budget.size(&project, 2).unwrap(),
+            pretty_size(&project).unwrap()
+        );
+        engine
+            .execute_json(
+                serde_json::json!({"command":"open_editor","marker_id":"demo-marker-duck"}),
+            )
+            .unwrap();
+        let before = engine.snapshot();
+        // Simulate a source with exactly enough space for the existing markers.
+        let mut state = engine.lock();
+        let remaining = pretty_size(&Edits {
+            markers: &state.project.markers,
+            sequences: &state.project.sequences,
+        })
+        .unwrap();
+        state.save_budget.source = Some((state.source_revision, MAX_PROJECT_BYTES - remaining));
+        drop(state);
+        let error=engine.execute_json(serde_json::json!({"command":"editor","action":{"op":"apply","action":{"op":"set_track","track":1,"volume":0.5}}})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RequestTooLarge);
+        let after = engine.snapshot();
+        assert_eq!(after.project, before.project);
+        assert_eq!(after.project_revision, before.project_revision);
+        assert!(!after.editor.unwrap().can_undo);
     }
 
     #[test]

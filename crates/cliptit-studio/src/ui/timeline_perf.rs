@@ -1,6 +1,6 @@
 use cliptit_core::{
     ChatAnalyticsIndex, ChatBucket, ClassificationBand, CoreError, Project, SearchSource, Snapshot,
-    TranscriptSpan, WaveformPeak, adjusted_chat_time,
+    WaveformPeak, adjusted_chat_time, matching_word,
 };
 use std::collections::HashMap;
 
@@ -513,25 +513,6 @@ pub(crate) fn parse_search_source(filter: &str) -> SearchSource {
     }
 }
 
-/// Mirror `cliptit_core::engine::matching_word` so timeline search hits land on the exact
-/// same word start timestamp as the core `Command::Search` results.
-fn matching_word_index(span: &TranscriptSpan, indexed: &str, match_offset: usize) -> Option<usize> {
-    let mut cursor = 0;
-    for (index, word) in span.words.iter().enumerate() {
-        let text = word.text.to_lowercase();
-        if text.is_empty() {
-            continue;
-        }
-        let start = cursor + indexed[cursor..].find(&text)?;
-        let end = start + text.len();
-        if match_offset < end {
-            return Some(index);
-        }
-        cursor = end;
-    }
-    None
-}
-
 /// Collect all search hits across the entire project (not truncated to a source-list page),
 /// matching core `Command::Search` chat delay and transcript word timestamp semantics.
 pub(crate) fn collect_search_hits(
@@ -543,7 +524,7 @@ pub(crate) fn collect_search_hits(
     transcript_lower: Option<&[String]>,
 ) -> Vec<TimelineSearchHit> {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() || needle.len() > 4_096 {
+    if needle.is_empty() || query.trim().len() > 4_096 {
         return Vec::new();
     }
     let source = parse_search_source(source_filter);
@@ -601,7 +582,7 @@ pub(crate) fn collect_search_hits(
         {
             for (span, indexed) in project.transcript.iter().zip(indexed_transcript) {
                 if let Some(match_offset) = indexed.find(&needle) {
-                    let word_index = matching_word_index(span, indexed, match_offset);
+                    let word_index = matching_word(span, indexed, match_offset);
                     let time_ms =
                         word_index.map_or(span.start_ms, |index| span.words[index].start_ms);
                     hits.push(TimelineSearchHit {
@@ -617,7 +598,7 @@ pub(crate) fn collect_search_hits(
             for span in &project.transcript {
                 let indexed = span.text.to_lowercase();
                 if let Some(match_offset) = indexed.find(&needle) {
-                    let word_index = matching_word_index(span, &indexed, match_offset);
+                    let word_index = matching_word(span, &indexed, match_offset);
                     let time_ms =
                         word_index.map_or(span.start_ms, |index| span.words[index].start_ms);
                     hits.push(TimelineSearchHit {
@@ -1103,7 +1084,7 @@ impl SearchCache {
 #[derive(Debug)]
 pub(crate) struct TimelineIndex {
     project_id: String,
-    project_revision: u64,
+    source_revision: u64,
     duration_ms: u64,
     chat_len: usize,
     transcript_len: usize,
@@ -1119,7 +1100,7 @@ impl TimelineIndex {
     pub(crate) fn new(snapshot: &Snapshot) -> Self {
         let mut index = Self {
             project_id: String::new(),
-            project_revision: u64::MAX,
+            source_revision: u64::MAX,
             duration_ms: u64::MAX,
             chat_len: usize::MAX,
             transcript_len: usize::MAX,
@@ -1136,7 +1117,7 @@ impl TimelineIndex {
 
     pub(crate) fn matches(&self, snapshot: &Snapshot) -> bool {
         self.project_id == snapshot.project.id
-            && self.project_revision == snapshot.project_revision
+            && self.source_revision == snapshot.source_revision
             && self.duration_ms == snapshot.project.duration_ms
             && self.chat_len == snapshot.project.chat.len()
             && self.transcript_len == snapshot.project.transcript.len()
@@ -1150,7 +1131,7 @@ impl TimelineIndex {
             return false;
         }
         self.project_id = snapshot.project.id.clone();
-        self.project_revision = snapshot.project_revision;
+        self.source_revision = snapshot.source_revision;
         self.duration_ms = snapshot.project.duration_ms;
         self.chat_len = snapshot.project.chat.len();
         self.transcript_len = snapshot.project.transcript.len();
@@ -1716,7 +1697,7 @@ mod tests {
         assert_ne!(shifted, unshifted);
         assert_matches_fresh_timeline(&mut rt, 1480.0, "chat_delay");
 
-        // 2. Data change (add marker bumps project_revision) invalidates all lanes.
+        // 2. Only the marker overlay changes when saving a clip.
         rt.state.dispatch(json!({
             "command": "add_marker",
             "start_ms": 50_000,
@@ -1730,7 +1711,7 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (2, 2, 2, 2, 3, 3));
+        assert_eq!(build_counters(), (1, 1, 1, 1, 2, 2));
         assert_matches_fresh_timeline(&mut rt, 1480.0, "add_marker");
 
         // 3. Viewport zoom change invalidates all lanes.
@@ -1743,13 +1724,13 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (3, 3, 3, 3, 4, 4));
+        assert_eq!(build_counters(), (2, 2, 2, 2, 3, 3));
         assert_matches_fresh_timeline(&mut rt, 1480.0, "set_zoom");
 
         // 4. Width resize invalidates all lanes.
         rt.set_viewport((1120.0, TIMELINE_HEIGHT), 1.0);
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (4, 4, 4, 4, 5, 5));
+        assert_eq!(build_counters(), (3, 3, 3, 3, 4, 4));
         assert_matches_fresh_timeline(&mut rt, 1120.0, "resize");
 
         // 5. Importing a second distinct project invalidates all lanes and updates class legend.
@@ -1772,7 +1753,7 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (5, 5, 5, 5, 6, 6));
+        assert_eq!(build_counters(), (4, 4, 4, 4, 5, 5));
         assert_matches_fresh_timeline(&mut rt, 1120.0, "import_project");
         let legend = rt
             .elements()
@@ -2017,14 +1998,14 @@ mod tests {
         assert_eq!(rt.state.timeline_index.generation, initial_gen);
         assert_matches_fresh_timeline(&mut rt, 1200.0, "post_pan_and_delay");
 
-        // Source mutation (add marker -> bumps project_revision) rebuilds TimelineIndex.
+        // A marker edit does not rebuild source analytics.
         rt.state.dispatch(json!({
             "command": "add_marker",
             "start_ms": 50_000,
             "end_ms": 60_000,
             "label": "Moment"
         }));
-        assert_eq!(rt.state.timeline_index.generation, initial_gen + 1);
+        assert_eq!(rt.state.timeline_index.generation, initial_gen);
         assert_matches_fresh_timeline(&mut rt, 1200.0, "post_marker");
 
         // Replacing the project rebuilds TimelineIndex for this window only.
@@ -2037,7 +2018,7 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(rt.state.timeline_index.generation, initial_gen + 2);
+        assert_eq!(rt.state.timeline_index.generation, initial_gen + 1);
         assert_eq!(rt_other.state.timeline_index.generation, other_gen);
         assert_matches_fresh_timeline(&mut rt, 1200.0, "post_replace_a");
         assert_matches_fresh_timeline(&mut rt_other, 1480.0, "post_replace_other");

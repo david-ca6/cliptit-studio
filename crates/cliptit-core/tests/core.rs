@@ -785,6 +785,7 @@ fn selection_markers_and_zoom_share_validation() {
     let engine = Engine::new(small_project());
     let marker = engine
         .execute(Command::AddMarker {
+            consume_in_revision: None,
             expected_generation: None,
             start_ms: 2_000,
             end_ms: Some(4_000),
@@ -1200,6 +1201,7 @@ fn lightweight_status_distinguishes_project_changes_from_transport_changes() {
     assert_eq!(after.project_revision, before.project_revision);
     engine
         .execute(Command::AddMarker {
+            consume_in_revision: None,
             expected_generation: None,
             start_ms: 100,
             end_ms: Some(200),
@@ -1422,4 +1424,169 @@ fn frame_step_math_handles_drop_frame_rates() {
     }
     // 1000 frames at 29.97 fps last 33366.67 ms.
     assert_eq!(position, 33_367);
+}
+
+#[test]
+fn pending_in_survives_empty_out_and_saves_once_without_changing_source_data() {
+    let engine = Engine::new(small_project());
+    let before = engine.snapshot();
+    let run = |command| engine.execute_json(command);
+    assert!(run(json!({"command":"set_out"})).is_err());
+    run(json!({"command":"seek","position_ms":8500})).unwrap();
+    run(json!({"command":"set_in"})).unwrap();
+    assert!(run(json!({"command":"set_out"})).is_err());
+    assert_eq!(engine.status().pending_in_ms, Some(8500));
+    run(json!({"command":"seek","position_ms":1234})).unwrap();
+    run(json!({"command":"set_out"})).unwrap();
+    let range = TimeRange {
+        start_ms: 1234,
+        end_ms: 8500,
+    };
+    assert_eq!(engine.status().selection, Some(range));
+    assert_eq!(engine.status().pending_in_ms, None);
+    assert!(!engine.status().dirty);
+    for command in [
+        json!({"command":"save_selection","expected_selection":{"start_ms":1000,"end_ms":8500}}),
+        json!({"command":"save_selection","expected_generation":before.project_generation+1}),
+    ] {
+        assert_eq!(run(command).unwrap_err().code, ErrorCode::Conflict);
+    }
+    let marker = run(json!({"command":"save_selection","expected_selection":range})).unwrap();
+    assert_eq!(marker["start_ms"], 1234);
+    assert_eq!(marker["end_ms"], 8500);
+    assert!(run(json!({"command":"save_selection"})).is_err());
+    let after = engine.snapshot();
+    assert!(after.dirty);
+    assert_eq!(after.source_revision, before.source_revision);
+    assert_eq!(
+        after.project.markers.len(),
+        before.project.markers.len() + 1
+    );
+    assert_eq!(after.project.transcript, before.project.transcript);
+    assert_eq!(after.selection, None);
+    let dir = TestDir::new();
+    let path = dir.path("clips.json");
+    run(json!({"command":"save_project","path":path})).unwrap();
+    run(json!({"command":"set_in"})).unwrap();
+    run(json!({"command":"load_project","path":path})).unwrap();
+    let reloaded = engine.snapshot();
+    assert!(reloaded.source_revision > after.source_revision);
+    assert_eq!(reloaded.pending_in_ms, None);
+    assert_eq!(reloaded.project.markers, after.project.markers);
+}
+
+#[test]
+fn range_preview_stops_at_out_and_fences_late_decoder_samples() {
+    let engine = Engine::new(small_project());
+    let run = |command| engine.execute_json(command);
+    run(json!({"command":"set_transport_clock","external":true})).unwrap();
+    run(json!({"command":"set_rate","rate":-2.0})).unwrap();
+    run(json!({"command":"set_in"})).unwrap();
+    let preview = json!({"command":"play_range","start_ms":250,"end_ms":1250});
+    run(preview.clone()).unwrap();
+    let t = engine.status().transport;
+    assert_eq!(t.position_ms, 250);
+    assert_eq!(t.rate, 1.0);
+    assert!(t.playing);
+    assert_eq!(t.preview_end_ms, Some(1250));
+    assert!(run(json!({"command":"play_range","start_ms":1,"end_ms":1})).is_err());
+    assert_eq!(engine.status().transport, t);
+    let sample =
+        json!({"command":"sync_position","position_ms":1501,"seek_revision":t.seek_revision});
+    run(sample.clone()).unwrap();
+    let t = engine.status().transport;
+    assert_eq!(t.position_ms, 1250);
+    assert_eq!(t.preview_end_ms, None);
+    assert!(!t.playing);
+    assert_eq!(run(sample).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(engine.status().pending_in_ms, Some(0));
+    for cancel in [
+        json!({"command":"seek","position_ms":500}),
+        json!({"command":"pause"}),
+        json!({"command":"step_frames","frames":1}),
+        json!({"command":"set_rate","rate":-1.0}),
+    ] {
+        run(preview.clone()).unwrap();
+        run(cancel).unwrap();
+        assert_eq!(engine.status().transport.preview_end_ms, None);
+    }
+    run(json!({"command":"set_transport_clock","external":false})).unwrap();
+    run(json!({"command":"play_range","start_ms":1200,"end_ms":1201})).unwrap();
+    thread::sleep(Duration::from_millis(10));
+    let t = engine.status().transport;
+    assert!(!t.playing);
+    assert_eq!(t.position_ms, 1201);
+    assert!(!engine.status().dirty);
+}
+
+#[test]
+fn reverse_seek_only_stops_at_the_start() {
+    let engine = Engine::new(small_project());
+    engine
+        .execute(Command::SetTransportClock { external: true })
+        .unwrap();
+    engine
+        .execute(Command::Seek { position_ms: 2_000 })
+        .unwrap();
+    engine.execute(Command::SetRate { rate: -1.0 }).unwrap();
+    engine.execute(Command::Play).unwrap();
+    engine
+        .execute(Command::Seek {
+            position_ms: 10_000,
+        })
+        .unwrap();
+    assert!(engine.status().transport.playing);
+    engine.execute(Command::Seek { position_ms: 0 }).unwrap();
+    assert!(!engine.status().transport.playing);
+}
+
+#[test]
+fn search_keeps_later_word_times_after_a_normalized_token() {
+    let mut project = small_project();
+    let span = &mut project.transcript[0];
+    span.words[0].text = "unmatched".into();
+    let expected = span.words[1].start_ms;
+    let engine = Engine::new(project);
+    let hit = &engine
+        .search("trusted", SearchSource::Transcript, 10, 0)
+        .unwrap()
+        .hits[0];
+    assert_eq!(hit.word_index, Some(1));
+    assert_eq!(hit.time_ms, expected);
+    let earlier = &engine
+        .search("I trusted", SearchSource::Transcript, 10, 0)
+        .unwrap()
+        .hits[0];
+    assert_eq!(earlier.word_index, None);
+}
+
+#[test]
+fn matching_after_a_missing_token_requires_a_word_boundary_and_limited_scan() {
+    let mut span = TranscriptSpan {
+        id: "a".into(),
+        start_ms: 0,
+        end_ms: 5000,
+        text: "go cat".into(),
+        words: ["go", "missing", "a", "cat"]
+            .into_iter()
+            .map(|text| Word {
+                text: text.into(),
+                start_ms: 0,
+                end_ms: 1,
+            })
+            .collect(),
+    };
+    assert_eq!(matching_word(&span, &span.text, 4), Some(3));
+    span.words.pop();
+    assert_eq!(matching_word(&span, &span.text, 4), None);
+    span.text = "x".repeat(50_000) + "target";
+    span.words = vec![
+        Word {
+            text: "zz".into(),
+            start_ms: 0,
+            end_ms: 1
+        };
+        50_000
+    ];
+    assert_eq!(matching_word(&span, &span.text, 50_000), None);
 }

@@ -17,7 +17,7 @@ Files modified or added:
 - `crates/cliptit-studio/src/ui/timeline_perf.rs`
 
 Summary of optimizations:
-- **Per-window `rune::memo` lane caching (no global static cache):** Stable lanes (`timeline-header-and-markers`, `timeline-waveform-lane`, `timeline-navigator`, `timeline-grid`) memoize on `(project_id, project_revision, duration_ms, is_demo, start_ms, end_ms, width_bits)`. The combined chat lane (`timeline-chat-lanes`) adds `chat_delay_ms` and invokes canonical `cliptit_core::chat_buckets` once per cache miss for both activity and engagement lanes. Each Rune window owns its own `MemoCache`, so multiple projects and scenes invalidate cleanly without cross-talk.
+- **Per-window `rune::memo` lane caching (no global static cache):** Stable source lanes memoize on `(project_id, source_revision, duration_ms, is_demo, start_ms, end_ms, width_bits)`. The marker overlay also uses `project_revision`. The combined chat lane (`timeline-chat-lanes`) adds `chat_delay_ms` and invokes canonical `cliptit_core::chat_buckets` once per cache miss for both activity and engagement lanes. Each Rune window owns its own `MemoCache`, so multiple projects and scenes invalidate cleanly without cross-talk.
 - **Lightweight per-frame playhead and accessibility layer:** The three seek sliders (`waveform`, `activity`, `engagement`) rebuild outside `memo` each frame with zero shape ops so AccessKit `range_value` stays current on every tick. The playhead overlay draws only an optional selection range tint plus the 2-op playhead line and triangle.
 - **Order-independent mip selection and binary search:** `select_waveform_peaks` chooses the maximum `bucket_ms <= span_ms / graph_w` independent of `waveform_levels` input order, falling back to the finest available resolution when zoomed in past all levels. `visible_waveform_slice` and `visible_chat_buckets` use `partition_point` with strict half-open bounds (`end_ms > start && start_ms < end`).
 - **Bounded visible classification paint and accessible legend:** `summarize_visible_classes` filters bands strictly to `[start_ms, end_ms)`, coalesces competing bands per pixel column, and run-length merges adjacent columns into at most `ceil(graph_w)` rects. `Unknown` spans remain visible where no higher-confidence class covers a column and appear in the accessible gutter legend (`waveform-class-legend`) and hover tooltip (`.help`) with peak confidence percentages.
@@ -89,7 +89,7 @@ Files modified:
 Summary of optimizations:
 - **Canonical windowed chat analytics in `cliptit-core`:** Added `chat_buckets_in_range(project, bucket_ms, delay_ms, start_ms, end_ms)` and upgraded `chat_buckets` to stream ordered chat through one reusable `HashSet<&str>` (with automatic fallback for unvalidated unsorted chat). `chat_buckets_in_range` allocates only the canonical buckets overlapping half-open `[start_ms, end_ms)` and binary-searches ordered `project.chat` to the exact canonical edge-bucket bounds, preserving full-VOD counts, lane normalization scale, integer source time, signed `chat_delay_ms` clamping, and stable `author_id` deduplication. `Command::ChatAnalytics` and `Engine::chat_analytics` API semantics stay unchanged.
 - **Canonical source-revision `ChatAnalyticsIndex` in `cliptit-core`:** Interns stable `author_key()` values into dense `u32` IDs alongside sorted raw `time_ms` timestamps (zero cloned strings). Queries map source bucket bounds directly to raw `time_ms` via integer arithmetic and count distinct authors using either a generation-stamped `Vec<u32>` (when `unique_authors <= visible_messages`) or a compact per-bucket sort buffer (when `visible_messages < unique_authors`), bounding scratch memory to `O(visible_buckets + min(unique_authors, visible_messages))`.
-- **Per-window `TimelineIndex` in `cliptit-studio` (no global UI cache):** Owned inside `State` alongside `SourceTable`, synced only when source identity or `project_revision` changes (not on pan, zoom, seek, resize, or `chat_delay_ms` shifts). Pairs `ChatAnalyticsIndex` with a 64-band block max-end segment tree (`ClassificationIndex`) over interned class metadata that preserves exact confidence and original-index tie-breaking, and removes heap allocations from `is_unknown_class`. `timeline-grid` memoizes strictly on `width.to_bits()`.
+- **Per-window `TimelineIndex` in `cliptit-studio` (no global UI cache):** Owned inside `State` alongside `SourceTable`, synced only when source identity or `source_revision` changes (not on pan, zoom, seek, resize, or `chat_delay_ms` shifts). Pairs `ChatAnalyticsIndex` with a 64-band block max-end segment tree (`ClassificationIndex`) over interned class metadata that preserves exact confidence and original-index tie-breaking, and removes heap allocations from `is_unknown_class`. `timeline-grid` memoizes strictly on `width.to_bits()`.
 
 ### Measured Cold Pan and Zoom Results
 
@@ -163,6 +163,42 @@ cargo build -p cliptit-studio
 
 ## Residual Risks and Follow-Ups
 
-- **Source-revision rebuild granularity:** `TimelineIndex` currently rebuilds whenever `project_revision` increments (about `1.95 ms` in release for a 4h VOD), including marker-only edits that do not change chat or classification arrays. Splitting fine-grained data revisions later would avoid that rebuild on marker edits if needed.
+- Marker edits reuse the source table, search results, and timeline analysis. The UI refreshes the marker list without copying the source arrays. The benchmark figures above predate this change.
 - **Sorted peak and chat invariants:** `visible_waveform_slice` and unindexed `chat_buckets_in_range` use `partition_point`, assuming validated projects enforce ordered waveform peaks and chat timestamps (`Project::validate` enforces both in `cliptit-core`). `ChatAnalyticsIndex::new` and full-VOD `chat_buckets` handle unsorted chat safely even on unvalidated projects.
 - **Color-to-label compression on dense views:** Pixel-column coalescing keeps the dominant (highest-confidence non-`Unknown`) class per column when zoomed out to 4 hours. Zooming in reveals fine-grained overlapping bands, and the gutter legend tooltip summarizes all visible classes and `Unknown` band counts.
+
+## Native clip editor playback
+
+On 2026-12-11, the macOS native debug build showed about 30 distinct pictures per second on a 30 fps test video with 150 Moments and three overlapping tracks. The same test at commit `02cb558` showed about 4. The result applies to this local synthetic fixture. Decoder startup, media format, hardware and cuts affect real VOD playback.
+
+The old sequence clock advanced while the player was starting. Once the player fell behind, a new seek repeatedly interrupted decoding. The native editor now starts the clock when the visible decoder advances, with a 1.2 second timeout. It measures that delay to start muted players ahead of cuts. A standby player can take over a discontinuous cut on the same track. The preview uses up to four players. Concurrent cuts, cuts from source time zero and short segments can still require a cold seek.
+
+### Native measurement
+
+The test used a 20 second local H.264 video at 1280 x 720, 30 fps, with AAC audio and keyframes four seconds apart. Three 12 second segments started together at source offsets 0, 3 and 6 seconds. All three tracks had nonzero gain. The top track supplied the picture.
+
+For both builds a temporary probe sampled the visible Rune player's `presented_time()` at each program sync. It counted changes in picture timestamp over sequence time 500 through 5500 ms. The interval excludes startup. Repeated samples of one frame count once. The signed lag is sequence time plus the visible track's source offset minus the timestamp of the picture. The UI redraw count alone cannot measure video playback.
+
+| 150 Moments | Before | After |
+| --- | ---: | ---: |
+| Distinct pictures in 5 seconds, including boundary samples | 20 | 151 |
+| Median picture lag | 231 ms | 10 ms |
+| 95th percentile interval between new pictures | 300 ms | 48 ms |
+| Longest observed interval | 300 ms | 50 ms |
+
+A second test placed four 1500 ms segments on one track at source offsets 1000, 13333, 5433 and 17400 ms. Median picture lag in the three segments after the cuts was 64, 29 and 9 ms. The test measures the picture only. It does not measure audio phase or guarantee frame-accurate cut playback.
+
+### UI CPU benchmark
+
+The editor now builds only visible rows in the clip list. Rune updates time and playhead position without rebuilding the workspace on each clock sample. The view updates when the displayed player, active controls, effect values or timeline window change.
+
+Run the following test to measure the UI thread without decoding media. Each sample covers a Rune frame in a 1480 x 940 window. The test collects 90 timed frames with three overlapping tracks.
+
+```sh
+cargo test --release -p cliptit-studio benchmark_editor_playback -- --ignored --nocapture
+```
+
+| Moments | Median CPU time before | Median after | P95 before | P95 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 1.492 ms | 0.468 ms | 2.890 ms | 2.272 ms |
+| 150 | 5.243 ms | 0.467 ms | 6.559 ms | 2.380 ms |

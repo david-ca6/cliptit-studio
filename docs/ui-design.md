@@ -8,27 +8,33 @@ The visual hierarchy uses small uppercase metadata, compact body text, and a sma
 
 ## Source text
 
-The source panel uses one virtualized table: time, transcript, then chat. A fixed timestamp gutter keeps times readable. Transcript and chat columns share sparse one-second rows. Their content wraps and sets the row height. Original word and message times remain the seek targets.
+The source panel uses one virtualized table: time, transcript, then chat. A fixed timestamp gutter keeps times readable. Transcript and chat columns share sparse one-second rows. Chat names and messages wrap together. Each author keeps one color. The Transcript and Chat filters expand one column and skip rows without that type of data. Original word and message times remain the seek targets.
 
-Follow mode finds the active word, mounts its row, and reveals its text bounds. A wheel scroll pauses follow so the user can inspect another part of the source. The resume control returns to the playhead. The source panel takes more width on a wide window, while the narrow layout retains space for the monitor.
+Follow mode finds the active word, mounts its row, and reveals its text bounds. A wheel scroll pauses follow so the user can inspect another part of the source. The resume control returns to the playhead. The source panel takes 35% of the width, bounded to 376 through 760 px. The Moments panel uses 240 through 304 px. The rest goes to the monitor.
 
 ## Source monitor
 
-The monitor has three vertical regions: a 36 px status header, a flexible picture area, and a 56 px transport bar. The empty picture area uses native Rune vector crop marks and a restrained play and marker glyph. No image assets or external artwork are required.
+The monitor has a 36 px status header, a flexible picture area, a 50 px transport bar, and a 42 px strip for In, Out, Clear, Preview, and Add clip. The empty picture area uses native Rune vector crop marks and a restrained play and marker glyph. No image assets or external artwork are required.
 
 The default state asks for a local recording or a YouTube or Twitch link. The demo state labels its analysis as synthetic and states that video is offline. Neither state invents source media or analysis data. The monitor metadata uses source-relative timecode language to match the rest of the workspace.
 
 The transport bar gives the current playhead the strongest text treatment. Duration remains secondary. Seek, play, and rate controls retain their existing keys and core command behavior.
 
-## Inspector
+## Moments
 
-The inspector uses three explicit sections:
+Clips and bookmarks appear in separate lists in source order. Each clip shows its source range, duration, and a Preview action. Click a label or time to seek. Label opens the clip label dialog. Edit changes a bookmark. Source details start collapsed. Jobs show progress, errors, and cancellation controls for active work.
 
-1. Source: media state, duration, transcript passages, chat messages, and audio event intervals.
-2. Markers: the add action, I/O range hints, and existing point and range markers with edit and delete actions. The marker editor is a small modal with optional text and a color row; Enter saves.
-3. Jobs: active job count, operation status, diagnostics, and errors.
+The source timeline shades the span from a pending In to the playhead. O sets the other endpoint. Enter saves the range as a clip. Esc clears the draft. M opens a bookmark dialog, or labels the range from a pending In to the playhead. Canceling the dialog leaves In in place.
 
-Job errors take priority over diagnostic output. Cancel actions appear only for queued or running jobs. Long inspector content remains scrollable.
+## Clip editor
+
+Double-click a clip or use Open to switch to a sequence. The project stores edited sequences by marker ID. The source clip list stays on the left. The program monitor shows the highest active track. The inspector on the right edits track volume, segment volume, and zoom. A keyframe changes one parameter at a segment-local offset. Values interpolate linearly between keys.
+
+The bottom timeline has three linked audio/video tracks. Track 3 is on top. A segment shows its source In time, length, and audio waveform when available. Amber points indicate zoom keys. Cyan points indicate volume keys. Stacked audio plays together. A track gap reveals lower tracks. A gap on every track gives black and silence. At the exclusive end the paused monitor holds the last picture.
+
+Both timelines use the same shortcut handler. In the editor, the ruler shows In and Out in sequence time. Enter saves the selection as another Moment. The M key opens the label dialog. A point bookmark maps to the original time on the visible track. Each occurrence of that source frame has the same colored mark.
+
+The source clock and sequence clock are independent. Source playback stops when the editor opens. Returning to Source restores the review workspace. No action changes transcript word times.
 
 ## Top bar
 

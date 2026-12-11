@@ -22,6 +22,8 @@ pub(super) const MARKER_COLORS: [(Option<&str>, &str); 7] = [
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarkerDraft {
     pub(super) project_generation: u64,
+    pub(super) editor_version: Option<u64>,
+    pub(super) selection_revision: Option<u64>,
     pub(super) id: Option<String>,
     pub(super) start_ms: u64,
     pub(super) end_ms: u64,
@@ -42,9 +44,9 @@ pub(super) fn display_label(marker: &cliptit_core::Marker) -> String {
     if !marker.label.trim().is_empty() {
         marker.label.clone()
     } else if marker.is_point() {
-        "Marker".into()
+        "Bookmark".into()
     } else {
-        "Range marker".into()
+        format!("Clip at {}", format_time(marker.start_ms))
     }
 }
 
@@ -64,12 +66,18 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         s.notice = "Load a source before adding markers".into();
         return;
     }
-    let now = s
-        .snapshot
-        .transport
-        .position_ms
-        .min(s.snapshot.project.duration_ms);
-    let (start_ms, end_ms) = match s.marker_in.take() {
+    let (now, pending, editor_version) = match &s.snapshot.editor {
+        Some(e) => (e.position_ms, e.pending_in_ms, Some(e.version)),
+        None => (
+            s.snapshot
+                .transport
+                .position_ms
+                .min(s.snapshot.project.duration_ms),
+            s.snapshot.pending_in_ms,
+            None,
+        ),
+    };
+    let (start_ms, end_ms) = match pending {
         Some(start) => (start.min(now), start.max(now)),
         None => (now, now),
     };
@@ -77,6 +85,13 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         s,
         MarkerDraft {
             project_generation: s.snapshot.project_generation,
+            editor_version,
+            selection_revision: s
+                .snapshot
+                .editor
+                .as_ref()
+                .map(|e| e.selection_revision)
+                .or_else(|| pending.map(|_| s.snapshot.in_revision)),
             id: None,
             start_ms,
             end_ms,
@@ -94,6 +109,8 @@ pub(super) fn open_edit(s: &mut State, id: &str, tx: &mut Tx) {
     };
     let draft = MarkerDraft {
         project_generation: s.snapshot.project_generation,
+        editor_version: None,
+        selection_revision: None,
         id: Some(marker.id.clone()),
         start_ms: marker.start_ms,
         end_ms: marker.end_ms,
@@ -123,6 +140,20 @@ pub(super) fn commit(s: &mut State) {
     let Some(draft) = s.marker_draft.clone() else {
         return;
     };
+    if let Some(version) = draft.editor_version {
+        if s.try_dispatch(json!({"command":"editor","expected_version":version,
+            "action":{"op":"save_moment","selection_revision":draft.selection_revision,"start_ms":draft.start_ms,"end_ms":draft.end_ms,
+            "label":s.marker_text.text.trim(),"color":draft.color}}))
+        {
+            s.edit.notice = Some(if draft.start_ms == draft.end_ms {
+                "Added a source bookmark"
+            } else {
+                "Added selection to Moments"
+            });
+            close(s);
+        }
+        return;
+    }
     let unchanged_label = draft.id.as_ref().is_some_and(|id| {
         s.snapshot
             .project
@@ -134,6 +165,7 @@ pub(super) fn commit(s: &mut State) {
     let mut command = match &draft.id {
         None => json!({
             "command": "add_marker",
+            "consume_in_revision":draft.selection_revision,
             "expected_generation": draft.project_generation,
             "start_ms": draft.start_ms,
             "end_ms": draft.end_ms,
@@ -172,9 +204,20 @@ fn delete(s: &mut State) {
     let Some(id) = draft.id.clone() else {
         return;
     };
-    if s.try_dispatch(
-        json!({"command":"delete_marker","id":id,"expected_generation":draft.project_generation}),
-    ) {
+    request_delete(s, &id, draft.project_generation);
+}
+
+pub(super) fn request_delete(s: &mut State, id: &str, generation: u64) {
+    if s.snapshot.project_generation == generation && s.snapshot.project.sequences.contains_key(id)
+    {
+        close(s);
+        s.confirm = Some(Confirm::DeleteClip {
+            id: id.to_owned(),
+            revision: s.snapshot.project_revision,
+        });
+        return;
+    }
+    if s.try_dispatch(json!({"command":"delete_marker","id":id,"expected_generation":generation})) {
         s.notice = "Marker deleted".into();
         close(s);
     }

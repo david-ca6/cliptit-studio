@@ -190,3 +190,84 @@ fn incomplete_request_body_has_a_deadline_and_does_not_block_shutdown() {
     server.shutdown();
     assert!(start.elapsed() < Duration::from_secs(4));
 }
+
+#[test]
+fn api_selects_saves_and_previews_a_clip_on_the_shared_source_clock() {
+    let engine = Engine::demo();
+    let server = ApiServer::start(engine.clone(), 0).unwrap();
+    let discovery = server.discovery();
+    let post = |body: Value| {
+        let (status, body, _) = request(
+            discovery.port,
+            "POST",
+            "/command",
+            Some(&discovery.token),
+            "Content-Type: application/json\r\n",
+            &body.to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    post(json!({"command":"seek","position_ms":42000}));
+    assert_eq!(post(json!({"command":"set_in"}))["pending_in_ms"], 42000);
+    post(json!({"command":"seek","position_ms":45250}));
+    let range = post(json!({"command":"set_out"}))["selection"].clone();
+    assert_eq!(range, json!({"start_ms":42000,"end_ms":45250}));
+    let marker = post(json!({"command":"save_selection","expected_selection":range}));
+    assert_eq!(
+        marker["id"],
+        engine.snapshot().project.markers.last().unwrap().id
+    );
+    post(json!({"command":"set_transport_clock","external":true}));
+    post(json!({"command":"play_range","start_ms":marker["start_ms"],"end_ms":marker["end_ms"]}));
+    let result = post(json!({"command":"sync_position","position_ms":45300}));
+    assert_eq!(result["transport"]["position_ms"], 45250);
+    assert_eq!(result["transport"]["playing"], false);
+}
+
+#[test]
+fn api_edits_a_multitrack_sequence_and_returns_its_clock() {
+    let engine = Engine::demo();
+    let server = ApiServer::start(engine.clone(), 0).unwrap();
+    let d = server.discovery();
+    let post = |command: Value| {
+        let (status, body, _) = request(
+            d.port,
+            "POST",
+            "/command",
+            Some(&d.token),
+            "Content-Type: application/json\r\n",
+            &command.to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    let result = post(json!({"command":"open_editor","marker_id":"demo-marker-duck"}));
+    let version = &result["editor"]["version"];
+    post(
+        json!({"command":"editor","expected_version":version,"action":{"op":"apply","action":{"op":"insert","track":2,"at_ms":1000,"start_ms":500,"end_ms":2000}}}),
+    );
+    post(json!({"command":"editor","action":{"op":"seek","position_ms":1100}}));
+    let state = post(json!({"command":"get_state"}));
+    assert_eq!(state["editor"]["position_ms"], 1100);
+    assert_eq!(state["sequence"]["segments"][1]["track"], 2);
+    assert_eq!(
+        state["sequence"],
+        state["project"]["sequences"]["demo-marker-duck"]
+    );
+    assert_eq!(state["sequence"], json!(engine.snapshot().sequence));
+    post(json!({"command":"editor","action":{"op":"set_in"}}));
+    post(json!({"command":"editor","action":{"op":"step_frame","direction":1}}));
+    post(json!({"command":"editor","action":{"op":"set_out"}}));
+    post(json!({"command":"editor","action":{"op":"set_rate","rate":-2.0}}));
+    let result = post(json!({"command":"get_state"}));
+    assert_eq!(result["editor"]["rate"], -2.);
+    assert_eq!(
+        result["editor"]["selection"],
+        json!({"start_ms":1100,"end_ms":1134})
+    );
+    post(json!({"command":"editor","action":{"op":"save_moment","start_ms":1100,"end_ms":1134}}));
+    let result = post(json!({"command":"get_state"}));
+    assert!(result["editor"]["selection"].is_null());
+    assert_eq!(result["project"]["sequences"].as_object().unwrap().len(), 2);
+}

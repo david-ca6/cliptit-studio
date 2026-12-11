@@ -1,5 +1,5 @@
 #[path = "timeline_perf.rs"]
-mod perf;
+pub(super) mod perf;
 #[path = "thumbnails.rs"]
 mod thumbnails;
 
@@ -33,7 +33,7 @@ const _: () = assert!(TIMELINE_HEIGHT == 320.0);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct LaneKey<'a> {
     project_id: &'a str,
-    project_revision: u64,
+    source_revision: u64,
     duration_ms: u64,
     is_demo: bool,
     start_ms: u64,
@@ -176,6 +176,7 @@ fn build_topbar_and_ruler_visual(s: &State, start: u64, end: u64, span: f64, gra
     #[cfg(test)]
     HEADER_BUILDS.with(|count| count.set(count.get() + 1));
 
+    let loaded = s.snapshot.project.duration_ms > 0;
     let topbar = row()
         .w_full()
         .h(TOPBAR_H)
@@ -202,14 +203,22 @@ fn build_topbar_and_ruler_visual(s: &State, start: u64, end: u64, span: f64, gra
             .min_w(0.0),
         )
         .child(el().grow(1.0))
-        .child(button("zoom-out", "-", false, |s| zoom(s, 2.0)))
+        .child(action_button("zoom-out", "-", false, loaded, |s| {
+            zoom(s, 2.0)
+        }))
         .child(mono(
-            format!("{} visible", format_time(end - start)),
+            if loaded {
+                format!("{} visible", format_time(end - start))
+            } else {
+                "No source".into()
+            },
             10.0,
             MUTED,
         ))
-        .child(button("zoom-in", "+", false, |s| zoom(s, 0.5)))
-        .child(button("zoom-fit", "Fit", false, |s| {
+        .child(action_button("zoom-in", "+", false, loaded, |s| {
+            zoom(s, 0.5)
+        }))
+        .child(action_button("zoom-fit", "Fit", false, loaded, |s| {
             let duration = s.snapshot.project.duration_ms;
             if duration > 0 {
                 s.dispatch(json!({"command":"set_zoom","start_ms":0,"end_ms":duration}));
@@ -217,7 +226,7 @@ fn build_topbar_and_ruler_visual(s: &State, start: u64, end: u64, span: f64, gra
         }));
 
     let mut ruler = el().w(graph_w).h(RULER_H).fill(c("#14171b")).clip_soft(0.0);
-    for i in 0..8 {
+    for i in 0..if loaded { 8 } else { 0 } {
         let at = start + ((span * i as f64 / 8.0) as u64);
         let at_x = graph_w * i as f32 / 8.0;
         ruler = ruler.child(mono(format_time(at), 9.0, MUTED).absolute(at_x + 6.0, 7.0));
@@ -256,16 +265,28 @@ fn build_markers_overlay(
     let x = |time: u64| ((time as f64 - start as f64) / span * graph_w as f64) as f32;
     let mut overlay = el().w(graph_w).h(MARKERS_H).clip_soft(0.0);
 
-    for marker in &s.snapshot.project.markers {
-        let is_point = marker.start_ms == marker.end_ms;
-        let visible = if is_point {
-            marker.start_ms >= start && (marker.start_ms < end || marker.start_ms == duration)
-        } else {
-            marker.end_ms > start && marker.start_ms < end
-        };
-        if !visible {
-            continue;
-        }
+    // Limit each label to the space before the next marker. Paint the full
+    // range even if a bookmark falls inside it. Keep the tooltip and hit area.
+    let mut visible = s
+        .snapshot
+        .project
+        .markers
+        .iter()
+        .filter(|marker| {
+            if marker.is_point() {
+                marker.start_ms >= start
+                    && (marker.start_ms < end || (end == duration && marker.start_ms == end))
+            } else {
+                marker.end_ms > start && marker.start_ms < end
+            }
+        })
+        .collect::<Vec<_>>();
+    visible.sort_by_key(|m| (m.start_ms, m.is_point()));
+    for (index, &marker) in visible.iter().enumerate() {
+        let is_point = marker.is_point();
+        let next_left = visible.get(index + 1).map_or(graph_w, |next| {
+            x(next.start_ms) - if next.is_point() { 8.0 } else { 2.0 }
+        });
 
         let accent = resolve_marker_color(marker_color_hex(marker));
         let key = format!("timeline-marker-{}", marker.id);
@@ -308,8 +329,8 @@ fn build_markers_overlay(
                 )
                 .stroke(vec![[6.0, 12.0], [6.0, 19.0]], 1.5, accent.alpha(0.85));
 
-            let has_text = !trimmed_label.is_empty();
-            let chip_max_w = (graph_w - pin_left).max(pin_w);
+            let chip_max_w = (next_left - pin_left).max(pin_w);
+            let has_text = !trimmed_label.is_empty() && chip_max_w >= 34.0;
             let item_w = if has_text {
                 ((trimmed_label.len() as f32 * 5.6) + 22.0).clamp(pin_w, chip_max_w.min(136.0))
             } else {
@@ -382,13 +403,14 @@ fn build_markers_overlay(
                     .on_double_press(move |s: &mut State, tx: &mut Tx| {
                         s.edit_marker(&edit_id, tx);
                     });
-                if !trimmed_label.is_empty() && width >= 18.0 {
+                let label_width = width.min(next_left - left);
+                if !trimmed_label.is_empty() && label_width >= 34.0 {
                     item = item.child(
                         text(trimmed_label)
                             .font(TextStyle::new(9.0, 500.0))
                             .color(accent)
                             .truncate()
-                            .w_full()
+                            .w(label_width)
                             .px(5.0)
                             .align_y(rune::Align::Center),
                     );
@@ -1029,17 +1051,29 @@ fn build_grid(graph_w: f32) -> El {
 fn playhead_overlay(s: &State, start: u64, end: u64, span: f64, graph_w: f32) -> El {
     let x = |time: u64| ((time as f64 - start as f64) / span * graph_w as f64) as f32;
     let mut overlay = Shape::new();
-    if let Some(selection) = s.snapshot.selection
+    let pending = s.snapshot.pending_in_ms.map(|anchor| {
+        let now = s.snapshot.transport.position_ms;
+        cliptit_core::TimeRange {
+            start_ms: anchor.min(now),
+            end_ms: anchor.max(now),
+        }
+    });
+    if let Some(selection) = s.snapshot.selection.or(pending)
         && selection.end_ms > start
         && selection.start_ms < end
     {
         let left = x(selection.start_ms).max(0.0);
         let right = x(selection.end_ms).min(graph_w);
         if right > left {
-            overlay = overlay.rect([left, 0.0, right - left, TRACKS_H], c(AMBER).alpha(0.08));
+            overlay = overlay.rect([left, 0.0, right - left, TRACKS_H], c(AMBER).alpha(0.13));
         }
     }
-    if let Some(in_ms) = s.marker_in {
+    for in_ms in s.snapshot.pending_in_ms.into_iter().chain(
+        s.snapshot
+            .selection
+            .into_iter()
+            .flat_map(|r| [r.start_ms, r.end_ms]),
+    ) {
         let in_x = x(in_ms);
         if (0.0..=graph_w).contains(&in_x) {
             overlay = overlay.stroke(
@@ -1076,7 +1110,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
 
     let lane_key = LaneKey {
         project_id: &s.snapshot.project.id,
-        project_revision: s.snapshot.project_revision,
+        source_revision: s.snapshot.source_revision,
         duration_ms: duration,
         is_demo: s.snapshot.project.is_demo,
         start_ms: start,
@@ -1119,9 +1153,11 @@ pub(super) fn view(s: &State, width: f32) -> El {
     let markers_base = memo("memo-timeline-markers-base", width.to_bits(), || {
         build_markers_lane_base(graph_w)
     });
-    let markers_overlay = memo("memo-timeline-markers-items", lane_key, || {
-        build_markers_overlay(s, duration, start, end, span, graph_w)
-    });
+    let markers_overlay = memo(
+        "memo-timeline-markers-items",
+        (lane_key, s.snapshot.project_revision),
+        || build_markers_overlay(s, duration, start, end, span, graph_w),
+    );
     let markers_lane = col()
         .w_full()
         .h(MARKERS_H)

@@ -23,14 +23,17 @@ The app does not install Python packages or model weights at startup. The core, 
 
 ## Workspace
 
-- Left: a shared timestamp column, transcript column, and chat column. Click a word or message to seek. Follow mode tracks the playhead; manual scrolling pauses it.
-- Center: native video preview and transport. Audio is enabled for attached media.
-- Right: source details, markers (edit text and color, or delete), and job progress/errors. This area reserves space for future editing controls.
-- Bottom: markers, source video thumbnails, an audio waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one source-time viewport.
+Use **All** to read speech and chat side by side. **Transcript** and **Chat** work with or without a search. Click a word, message, or search result to seek to its source time and return keyboard control to the timeline. Scrolling pauses follow mode. **Resume** returns to the playhead.
+
+To collect a clip, press **I** at one end and **O** at the other. The amber band shows the selection. The earlier time becomes In, even if you marked it second. Press **O** again to adjust the range from that earlier time. **Preview** starts at 1x and stops at the later endpoint. Press **Enter** or click **Add clip** to keep it in **Moments**. This replaces the previous shortcut where O saved a range immediately.
+
+**Moments** lists clips and point bookmarks separately in source order. Click a name or time to seek, or use **Label** on a clip and **Edit** on a bookmark to change the text and color. Save the project to keep these markers. Clips refer to the original VOD. They do not create new video files.
+
+The source timeline shows markers, video thumbnails, a waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one viewport.
 
 Activity means messages per bucket. Search hits cover the full query and follow the chat offset and transcript word times. Audio events show class labels, confidence, and data provenance. Demo events are labeled as synthetic data. Video thumbnails use local FFmpeg extraction and show an unavailable state when no video can be read.
 
-Transport and marker keys work while the timeline is selected. The timeline is selected at startup; click it to select it again. Text fields and dialogs keep their own keys.
+Both timelines use the same transport and marker keys. The source timeline has focus at startup. Click it to select it again. Text fields and dialogs keep their own keys.
 
 | Key (timeline selected) | Action |
 | --- | --- |
@@ -40,9 +43,11 @@ Transport and marker keys work while the timeline is selected. The timeline is s
 | Left / Right (tap) | Step one media frame back or forward |
 | Left / Right (hold) | Play in reverse or forward at 0.5x until release |
 | Shift + Left / Right | Seek 5 seconds |
-| Home / End | Go to the source start or end |
+| Home / End | Go to the start or end of the active timeline |
 | M | Add a marker at the playhead. Type optional text, pick an optional color, press Enter |
-| I, then O | Add a range marker from the in point to the playhead |
+| I, then O | Select a range in either direction |
+| Enter | Add the selected clip to Moments |
+| Escape | Clear a pending In or a selection |
 | I, then M | Open the marker editor for that range |
 | + / - | Zoom the timeline |
 
@@ -50,10 +55,27 @@ Frame steps use nearby video packet timestamps from local ffprobe, including var
 
 | Key (anywhere) | Action |
 | --- | --- |
-| Escape | Close a dialog |
+| Escape | Close a dialog or clear a focused search |
 | Cmd/Ctrl + F | Search chat and transcript |
 | Cmd/Ctrl + O | Import or analyze a source |
 | Cmd/Ctrl + S | Save a project |
+
+## Edit a Moment
+
+Double-click a clip in **Moments**, or select **Open**. The clip editor starts at sequence time zero. Use **Source** or **Esc** to return to the VOD. **Open** keeps the current VOD position. A double-click first seeks to the clip start. Returning to Source keeps that position. **Resume** reopens an edited sequence. **Preview** in Moments always plays the original range.
+
+![Native clip editor with a synthetic test pattern and demo waveform](assets/clip-editor.png)
+
+1. Click a segment, then scrub the ruler. Press **S** to split. Split at both ends of an unwanted part, then select it.
+2. Press **Delete** to leave a gap. **Shift+Delete** closes the gap on that track only. Drag a segment to move it or use **Earlier** and **Later** to exchange neighbors.
+3. Select **T1**, **T2**, or **T3**. **Append** adds a source clip to the end of that track. **At playhead** places it at the current sequence time. Segments on the same track cannot overlap. Each segment keeps its video and audio together. The highest active track supplies the picture. All active tracks contribute sound.
+4. Use **Inspector** to set track volume, segment volume, and center zoom. For a fade or zoom, set a starting value and click **+ Keyframe**. Move the playhead within the segment and adjust the slider. Each adjustment creates or updates a key at that time. Use **<** and **>** to visit keys. **Reset** removes all keys for that control.
+5. Use the timeline keys above. **Space/K** toggles playback. **J/L** shuttles up to 8x. Reverse playback is silent. Tap an arrow to step one frame, hold to play at half speed, or use **Shift+Left/Right** to jump 5 seconds. Use **Cmd/Ctrl+Z** to undo and **Cmd/Ctrl+Shift+Z** to redo while the clip is open.
+6. **Save project** stores all sequences and original source ranges. Closing the editor clears its undo history. The recording and transcript times stay unchanged.
+
+In the editor, **M** bookmarks the original VOD time of the visible picture. **I**, **O**, then **Enter** saves a new Moment with the selected tracks, cuts and keyframes. Use **I**, then **M** to name a range before saving it. **Resume** opens the saved edit. Its source range spans the earliest and latest source times used in the selection. **Esc** clears In/Out first, then returns to the VOD. **Cmd/Ctrl+F** returns to source search. **Cmd/Ctrl+O** returns to source import.
+
+The editor uses three linked audio/video tracks from the same VOD. Zoom ranges from 1x to 4x. Track and segment volumes range from 0% to 100% and multiply together. Preview uses independent native decoders. Slow media seeks can delay a cut or the start of a layer.
 
 ## Scripting and headless mode
 
@@ -163,7 +185,7 @@ Tests cover timing, source offsets and gaps, project rollback, word seeking, ana
 
 [Validation results](docs/validation.md) record the checks, review corrections, and remaining test limits. [Timeline measurements](docs/performance.md) cover a synthetic four-hour source.
 
-This release is a source-review and clip-discovery workspace. Full multitrack editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
+Subtitle editing, final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
 
 The native UI was built and checked on Apple silicon. Other platform runtimes need their own validation. See [third-party notices](THIRD_PARTY_NOTICES.md) before distributing the application or model weights.
 
