@@ -28,6 +28,7 @@ impl Engine {
             return Err(cancelled());
         }
         let mut command = Command::new(&config.python_program);
+        config.configure_search_path(&mut command)?;
         command
             .arg(&config.script_path)
             .arg("doctor")
@@ -44,7 +45,7 @@ impl Engine {
         let mut child = command.spawn().map_err(|error| {
             CoreError::new(
                 ErrorCode::Io,
-                format!("Cannot start the setup check with {}: {error}. Select a Python 3.12 environment with CLIPTIT_PYTHON.", config.python_program.display()),
+                format!("Cannot start the setup check with {}: {error}. Install the \"python\" dependency group to create a managed Python 3.12 environment, or select one with CLIPTIT_PYTHON.", config.python_program.display()),
             )
         })?;
         let stdout = child.stdout.take().expect("Setup stdout pipe");
@@ -105,12 +106,13 @@ impl Engine {
         if output.len() > 64 * 1024 {
             return Err(CoreError::validation("The setup report exceeds 64 KiB"));
         }
-        let report: Value = serde_json::from_slice(&output)?;
+        let mut report: Value = serde_json::from_slice(&output)?;
         if report["format_version"] != 1 || !report["features"].is_object() {
             return Err(CoreError::validation(
                 "The helper returned an invalid setup report",
             ));
         }
+        report["installer"] = crate::install::installer_status(&config, &report);
         Ok(report)
     }
 }

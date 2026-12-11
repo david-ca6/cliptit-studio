@@ -91,6 +91,8 @@ cargo run -p cliptit-studio -- --doctor
 
 `--doctor`, the Settings **Check local setup** button, and API command `check_setup` inspect the same selected helper environment. They report missing tools and packages without loading or downloading models. [Complete setup, pinned downloads, and checksum checks](docs/setup.md).
 
+The setup dialog also installs dependency groups on request. It can create and remember a managed Python 3.12 environment, install download or optional ML packages, and use an installed package manager for missing system tools.
+
 VOD acquisition uses yt-dlp. YouTube replay chat uses the yt-dlp `live_chat` downloader. Twitch replay chat uses chat-downloader with the query hash that yt-dlp maintains. The adapter prefers H.264/AAC MP4 and makes a compatible proxy when needed. Original fallback media stays beside its proxy. Media downloads use durable application storage. Run VOD import first, then import chat and other analysis for the active source.
 
 Waveform generation streams audio and writes min/max/RMS peaks with multiple resolutions. YAMNet runs locally through the optional TensorFlow adapter. Classification requires its packages and an explicit model-download action or a local SavedModel.

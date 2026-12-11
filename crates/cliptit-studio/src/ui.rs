@@ -40,10 +40,26 @@ fn label(value: impl Into<String>, size: f32, color: &str) -> El {
         .font(TextStyle::new(size, 450.0))
         .color(c(color))
 }
+fn wrapped_label(value: impl Into<String>, size: f32, color: &str) -> El {
+    label(value, size, color)
+        .wrap_anywhere()
+        .w_full()
+        .min_w(0.0)
+}
+fn row_label(value: impl Into<String>, size: f32, color: &str) -> El {
+    label(value, size, color)
+        .wrap_anywhere()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+}
 fn mono(value: impl Into<String>, size: f32, color: &str) -> El {
     text(value)
         .font(TextStyle::new(size, 450.0).mono())
         .color(c(color))
+}
+fn wrapped_mono(value: impl Into<String>, size: f32, color: &str) -> El {
+    mono(value, size, color).wrap_anywhere().w_full().min_w(0.0)
 }
 fn button(
     key: impl Into<String>,
@@ -56,6 +72,7 @@ fn button(
         .label(title)
         .focusable(true)
         .h(28.0)
+        .min_w(0.0)
         .px(10.0)
         .center_y()
         .radius(4.0)
@@ -64,7 +81,54 @@ fn button(
         .hover(c(INK).alpha(0.06))
         .press_scale(0.97)
         .on_press(action)
-        .child(label(title, 11.0, if active { CYAN } else { INK }))
+        .child(label(title, 11.0, if active { CYAN } else { INK }).truncate())
+}
+/// A button that can be visually and interactively disabled without losing its label.
+fn action_button(
+    key: impl Into<String>,
+    title: &str,
+    active: bool,
+    enabled: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut control = el()
+        .key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .h(28.0)
+        .min_w(0.0)
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .fill(c(if active && enabled {
+            "#24413f"
+        } else {
+            SURFACE
+        }))
+        .border(1.0, c(if active && enabled { "#3f706c" } else { LINE }))
+        .child(
+            label(
+                title,
+                11.0,
+                if !enabled {
+                    MUTED
+                } else if active {
+                    CYAN
+                } else {
+                    INK
+                },
+            )
+            .truncate(),
+        );
+    if enabled {
+        control = control
+            .hover(c(INK).alpha(0.06))
+            .press_scale(0.97)
+            .on_press(action);
+    }
+    control
 }
 /// A button whose action can also issue window requests, such as quitting.
 fn button_tx(
@@ -78,6 +142,7 @@ fn button_tx(
         .label(title)
         .focusable(true)
         .h(28.0)
+        .min_w(0.0)
         .px(10.0)
         .center_y()
         .radius(4.0)
@@ -86,7 +151,7 @@ fn button_tx(
         .hover(c(INK).alpha(0.06))
         .press_scale(0.97)
         .on_press(action)
-        .child(label(title, 11.0, if active { CYAN } else { INK }))
+        .child(label(title, 11.0, if active { CYAN } else { INK }).truncate())
 }
 fn divider() -> El {
     el().w_full().h(1.0).fill(c(LINE))
@@ -96,10 +161,16 @@ fn section(title: &str, detail: &str) -> El {
         .w_full()
         .h(34.0)
         .px(14.0)
+        .gap(8.0)
         .center_y()
         .justify_between()
-        .child(label(title, 10.0, MUTED).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
-        .child(mono(detail, 10.0, MUTED))
+        .child(
+            label(title, 10.0, MUTED)
+                .font(TextStyle::new(10.0, 600.0).tracking(1.2))
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(mono(detail, 10.0, MUTED).truncate())
 }
 
 struct Boot {
@@ -207,6 +278,80 @@ impl Drop for SetupCheck {
     }
 }
 
+/// One dependency installation running the shared core installer off the UI thread.
+/// Dropping it cancels the install and joins the worker, so child processes
+/// cannot outlive the window.
+struct DependencyInstall {
+    feature: &'static str,
+    title: &'static str,
+    cancel: Arc<AtomicBool>,
+    cancelling: bool,
+    result: mpsc::Receiver<Result<Value, CoreError>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl DependencyInstall {
+    fn start(
+        engine: Engine,
+        feature: &'static str,
+        title: &'static str,
+        waker: Option<Waker>,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, result) = mpsc::channel();
+        let flag = cancel.clone();
+        // A failed spawn drops the sender. try_result then reports the failure.
+        let worker = thread::Builder::new()
+            .name(format!("cliptit-install-{feature}"))
+            .spawn(move || {
+                let _ = sender.send(engine.install_dependencies_cancellable(feature, &flag));
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })
+            .ok();
+        Self {
+            feature,
+            title,
+            cancel,
+            cancelling: false,
+            result,
+            worker,
+        }
+    }
+    fn request_cancel(&mut self) {
+        self.cancelling = true;
+        self.cancel.store(true, Ordering::Release);
+    }
+    fn try_result(&self) -> Option<Result<Value, CoreError>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(CoreError::new(
+                ErrorCode::Io,
+                "The dependency installation stopped before it returned a report",
+            ))),
+        }
+    }
+}
+
+impl Drop for DependencyInstall {
+    fn drop(&mut self) {
+        // The core installer polls this flag and kills its active process group.
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum SetupNotice {
+    Complete(String),
+    Incomplete(String),
+    Cancelled(String),
+}
+
 struct State {
     engine: Engine,
     snapshot: Snapshot,
@@ -231,6 +376,9 @@ struct State {
     allow_model_download: bool,
     setup_report: Option<Value>,
     setup_check: Option<SetupCheck>,
+    dependency_install: Option<DependencyInstall>,
+    setup_notice: Option<SetupNotice>,
+    install_details: Option<Value>,
     import_action: &'static str,
     asr_model: &'static str,
     error: Option<String>,
@@ -284,6 +432,9 @@ impl State {
             allow_model_download: false,
             setup_report: None,
             setup_check: None,
+            dependency_install: None,
+            setup_notice: None,
+            install_details: None,
             import_action: "Local media",
             asr_model: "cohere-transcribe-2.0-nano",
             error,
@@ -350,15 +501,42 @@ impl State {
         self.input = TextEdit::new(self.snapshot.project_path.as_deref().unwrap_or(""));
         self.dialog = Some(Dialog::Import);
     }
-    /// Start the shared core setup check on a worker. A running check is reused.
+    fn setup_busy(&self) -> bool {
+        self.setup_check.is_some() || self.dependency_install.is_some()
+    }
+    /// Start the shared core setup check on a worker. A running check or install is reused.
     fn check_setup(&mut self) {
         self.dialog = Some(Dialog::Setup);
-        if self.setup_check.is_some() {
+        if self.setup_busy() {
             return;
         }
         self.setup_report = None;
+        self.setup_notice = None;
+        self.install_details = None;
         self.error = None;
         self.setup_check = Some(SetupCheck::start(self.engine.clone(), self.waker.clone()));
+    }
+    /// Start an explicit dependency installation off the UI thread. Prevents duplicate jobs.
+    fn install_dependencies(&mut self, feature: &'static str, title: &'static str) {
+        self.dialog = Some(Dialog::Setup);
+        if self.setup_busy() {
+            return;
+        }
+        self.setup_notice = None;
+        self.install_details = None;
+        self.error = None;
+        self.dependency_install = Some(DependencyInstall::start(
+            self.engine.clone(),
+            feature,
+            title,
+            self.waker.clone(),
+        ));
+    }
+    /// Request cancellation of a running dependency install without blocking the UI thread.
+    fn cancel_dependency_install(&mut self) {
+        if let Some(install) = &mut self.dependency_install {
+            install.request_cancel();
+        }
     }
     /// Apply a finished setup check. It never opens or closes a dialog.
     fn poll_setup_check(&mut self) -> bool {
@@ -372,6 +550,58 @@ impl State {
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
+        }
+        true
+    }
+    /// Apply a finished dependency installation and refresh the setup report.
+    /// It never opens or closes a dialog.
+    fn poll_dependency_install(&mut self) -> bool {
+        let Some(result) = self
+            .dependency_install
+            .as_ref()
+            .and_then(DependencyInstall::try_result)
+        else {
+            return false;
+        };
+        let install = self
+            .dependency_install
+            .take()
+            .expect("active dependency install");
+        match result {
+            Ok(report) => {
+                let details = report.get("install").cloned();
+                let status = report["install"]["status"].as_str().unwrap_or("complete");
+                let has_manual = report["install"]["manual_steps"]
+                    .as_array()
+                    .is_some_and(|steps| !steps.is_empty());
+                let (notice, status_line) = if status == "incomplete" || has_manual {
+                    let message = format!(
+                        "{} installation is incomplete. Follow the manual steps below, then re-check setup.",
+                        install.title
+                    );
+                    (SetupNotice::Incomplete(message.clone()), message)
+                } else {
+                    let message = format!("Installed {}. Setup report refreshed.", install.title);
+                    (SetupNotice::Complete(message.clone()), message)
+                };
+                self.setup_report = Some(report);
+                self.install_details = details;
+                self.setup_notice = Some(notice);
+                self.notice = status_line;
+                self.error = None;
+            }
+            Err(error) => {
+                self.install_details = error.details.clone();
+                if install.cancelling {
+                    let message = format!("Cancelled {} installation.", install.title);
+                    self.setup_notice = Some(SetupNotice::Cancelled(message.clone()));
+                    self.notice = message;
+                    self.error = None;
+                } else {
+                    self.setup_notice = None;
+                    self.error = Some(error.to_string());
+                }
+            }
         }
         true
     }
@@ -465,6 +695,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = previous_revision != s.snapshot.revision
         || previous_time != s.snapshot.transport.position_ms;
     changed |= s.poll_setup_check();
+    changed |= s.poll_dependency_install();
     if s.last_project != s.snapshot.project.id {
         s.last_project = s.snapshot.project.id.clone();
         s.marker_in = None;
@@ -674,21 +905,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(workspace::inspector(s, right, main_h)),
         )
         .child(timeline::view(s, width))
-        .child(
+        .child({
+            let status_text = s
+                .error
+                .as_ref()
+                .or(s.snapshot.recovery.error.as_ref())
+                .unwrap_or(&s.notice);
             row()
+                .key("status-bar")
                 .w_full()
                 .h(26.0)
                 .px(14.0)
+                .gap(12.0)
                 .center_y()
                 .justify_between()
                 .fill(c(PANEL))
                 .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
                 .child(
                     label(
-                        s.error
-                            .as_ref()
-                            .or(s.snapshot.recovery.error.as_ref())
-                            .unwrap_or(&s.notice),
+                        status_text,
                         10.0,
                         if s.error.is_some() || s.snapshot.recovery.error.is_some() {
                             "#f09b95"
@@ -696,15 +931,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             MUTED
                         },
                     )
+                    .key("status-bar-text")
+                    .help_when_truncated(status_text.clone())
                     .truncate()
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
-                .child(mono(
-                    "SPACE play   I / O range   M mark   +/- zoom",
-                    9.0,
-                    MUTED,
-                )),
-        );
+                .child(mono("SPACE play   I / O range   M mark   +/- zoom", 9.0, MUTED).truncate())
+        });
     if let Some(dialog) = s.dialog {
         root = root.child(dialogs::view(s, dialog, width, height));
     }
@@ -753,8 +987,9 @@ fn on_quit_request(s: &mut State, reason: QuitReason, _: &mut Tx) -> QuitRespons
 
 /// Runs for every quit path, including ones that bypass the request hooks.
 fn on_quit(s: &mut State, _: &mut Tx) {
-    // Cancel and join a running setup check so its helper group stops with the app.
+    // Cancel and join running setup workers so their helper groups stop with the app.
     s.setup_check = None;
+    s.dependency_install = None;
     let result = if s.discard_on_quit {
         s.engine.discard_session_recovery()
     } else {
@@ -1871,5 +2106,565 @@ mod tests {
         drop(rt);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_processes_stop(&dir);
+    }
+
+    fn assert_inside_x(name: &str, child: [f32; 4], container: [f32; 4]) {
+        assert!(
+            child[0] >= container[0] - 0.5
+                && child[0] + child[2] <= container[0] + container[2] + 0.5,
+            "{name} {child:?} overflows container horizontally {container:?}"
+        );
+    }
+
+    fn assert_inside_window(name: &str, box_rect: [f32; 4], width: f32, height: f32) {
+        assert!(
+            box_rect[0] >= -0.5
+                && box_rect[1] >= -0.5
+                && box_rect[0] + box_rect[2] <= width + 0.5
+                && box_rect[1] + box_rect[3] <= height + 0.5,
+            "{name} {box_rect:?} overflows window ({width}x{height})"
+        );
+    }
+
+    fn sample_python_315_report() -> Value {
+        json!({
+            "format_version": 1,
+            "python": {
+                "executable": "/Users/streamer/very/long/path/without/spaces/to/python3.15/bin/python3",
+                "version": "3.15.0"
+            },
+            "programs": {"ffmpeg": "/opt/homebrew/bin/ffmpeg", "ffprobe": "/opt/homebrew/bin/ffprobe"},
+            "packages": {},
+            "features": {
+                "local_media": {"ready": true, "missing": []},
+                "waveform": {"ready": true, "missing": []},
+                "vod_download": {"ready": false, "missing": ["yt_dlp"]},
+                "replay_chat": {"ready": false, "missing": ["yt_dlp", "chat_downloader"]},
+                "native_transcription": {"ready": true, "missing": []},
+                "parakeet_python": {"ready": false, "missing": ["nemo", "torch", "torchaudio"]},
+                "cohere_python": {"ready": false, "missing": ["transformers", "torch"]},
+                "yamnet": {"ready": false, "missing": ["tensorflow", "tensorflow_hub", "numpy", "pkg_resources"]}
+            },
+            "installer": {
+                "groups": ["tools", "python", "downloads", "yamnet", "parakeet", "cohere"],
+                "selected_python": "/Users/streamer/very/long/path/without/spaces/to/python3.15/bin/python3",
+                "python_supported": false,
+                "environment": {"path": "/tmp/env/venv", "python": "/tmp/env/venv/bin/python", "exists": false, "active": false},
+                "python312": null,
+                "package_managers": {"uv": "/opt/homebrew/bin/uv", "brew": "/opt/homebrew/bin/brew", "winget": null},
+                "recommendation": "Python 3.15.0 is not the tested version. Install the \"python\" group (or a package group) to create and select a managed Python 3.12 environment."
+            }
+        })
+    }
+
+    #[test]
+    fn setup_dialog_wraps_long_text_fits_window_and_scrolls_on_short_windows() {
+        let mut rt = runtime(1120.0, 760.0);
+        rt.update(|s, _| {
+            s.dialog = Some(Dialog::Setup);
+            s.setup_report = Some(sample_python_315_report());
+            s.error = Some(
+                "Install failed with a very long diagnostic path /Users/streamer/Library/ApplicationSupport/cliptit-studio/managed-env/venv/lib/python3.12/site-packages/tensorflow_hub/error.log and extra explanation text."
+                    .into(),
+            );
+        });
+        rt.frame(0.016);
+
+        let dialog = rect(&rt, "dialog");
+        assert_inside_window("setup dialog", dialog, 1120.0, 760.0);
+        for key in [
+            "setup-status",
+            "setup-python-path",
+            "setup-recommendation",
+            "setup-feature-yamnet",
+            "setup-instructions",
+            "install-scope-downloads",
+            "dialog-error",
+        ] {
+            assert_inside_x(key, rect(&rt, key), dialog);
+        }
+        let instructions = rect(&rt, "setup-instructions");
+        assert!(
+            instructions[3] > 28.0,
+            "long setup instruction should wrap onto multiple lines: {instructions:?}"
+        );
+        // Recovery controls appear before optional ML extras when Python is unsupported.
+        let tools_y = rect(&rt, "install-row-tools")[1];
+        let python_y = rect(&rt, "install-row-python")[1];
+        let downloads_y = rect(&rt, "install-row-downloads")[1];
+        assert!(tools_y < python_y && python_y < downloads_y);
+
+        // Short and narrow window keeps the dialog inside bounds, scrolls its body,
+        // and leaves Close and footer buttons reachable.
+        let mut short_rt = runtime(680.0, 440.0);
+        short_rt.update(|s, _| {
+            s.dialog = Some(Dialog::Setup);
+            s.setup_report = Some(sample_python_315_report());
+        });
+        short_rt.frame(0.016);
+        let short_dialog = rect(&short_rt, "dialog");
+        assert_inside_window("short setup dialog", short_dialog, 680.0, 440.0);
+        assert_inside_window(
+            "short close button",
+            rect(&short_rt, "close-dialog"),
+            680.0,
+            440.0,
+        );
+        assert_inside_window(
+            "short back button",
+            rect(&short_rt, "setup-back"),
+            680.0,
+            440.0,
+        );
+        assert_inside_window(
+            "short recheck button",
+            rect(&short_rt, "setup-recheck"),
+            680.0,
+            440.0,
+        );
+
+        let body = rect(&short_rt, "dialog-body");
+        let (x, y) = (body[0] + body[2] * 0.5, body[1] + body[3] * 0.5);
+        short_rt.pointer_move(x, y);
+        short_rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(x, y));
+        settle(&mut short_rt);
+        assert!(
+            short_rt.scroll_offset_f64("dialog-body").unwrap().1 > 0.0,
+            "short setup dialog body must scroll"
+        );
+        click(&mut short_rt, "setup-back");
+        assert!(short_rt.state.dialog == Some(Dialog::Settings));
+    }
+
+    #[test]
+    fn settings_import_and_confirm_dialogs_wrap_long_text_on_small_windows() {
+        // Settings dialog on a compact window with a long unbroken settings path.
+        let mut rt = runtime(680.0, 420.0);
+        rt.update(|s, _| {
+            s.settings_path = PathBuf::from(
+                "/Users/streamer/Documents/Archive/Projects/very_long_directory_without_spaces/cliptit-studio/settings.json",
+            );
+            s.dialog = Some(Dialog::Settings);
+        });
+        rt.frame(0.016);
+        let dialog = rect(&rt, "dialog");
+        assert_inside_window("settings dialog", dialog, 680.0, 420.0);
+        assert_inside_x(
+            "settings api description",
+            rect(&rt, "settings-api-description"),
+            dialog,
+        );
+        assert!(
+            rect(&rt, "settings-api-description")[3] > 28.0,
+            "settings description should wrap"
+        );
+        assert_inside_x("settings path", rect(&rt, "settings-path"), dialog);
+        assert_inside_window("settings close", rect(&rt, "close-dialog"), 680.0, 420.0);
+        assert_inside_window(
+            "settings check-setup",
+            rect(&rt, "check-setup"),
+            680.0,
+            420.0,
+        );
+
+        // Import dialog (Transcribe) on a compact window keeps help text wrapped and Run action reachable.
+        rt.update(|s, _| {
+            s.dialog = Some(Dialog::Import);
+            s.import_action = "Transcribe";
+        });
+        rt.frame(0.016);
+        let import_dialog = rect(&rt, "dialog");
+        assert_inside_window("import dialog", import_dialog, 680.0, 420.0);
+        let import_help = rect(&rt, "import-help-text");
+        assert_inside_x("import help text", import_help, import_dialog);
+        assert!(
+            import_help[3] > 22.0,
+            "import help text should wrap: {import_help:?}"
+        );
+        assert_inside_window("import run button", rect(&rt, "run-import"), 680.0, 420.0);
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.dialog.is_none());
+
+        // Confirm Replace modal wraps a long unbroken project path and keeps Cancel clickable.
+        let save_dir = TempDir::new("confirm-wrap");
+        let long_dir = save_dir
+            .0
+            .join("LongDirectoryNameWithoutAnySpacesAtAll_ExtraSegmentForWrapVerification");
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let long_project_path = long_dir
+            .join("very_long_unbroken_filename_for_replacement_dialog_wrap_check.cliptit.json");
+        rt.update(|s, _| {
+            assert!(
+                s.try_dispatch(json!({"command":"save_project","path":long_project_path})),
+                "{:?}",
+                s.error
+            );
+            s.confirm = Some(Confirm::Replace {
+                command: json!({"command":"new_project"}),
+                unsaved: true,
+                active_jobs: 1,
+            });
+        });
+        rt.frame(0.016);
+        let confirm_box = rect(&rt, "confirm-dialog");
+        assert_inside_window("confirm replace dialog", confirm_box, 680.0, 420.0);
+        let save_hint = rect(&rt, "confirm-save-hint");
+        assert_inside_x("confirm save hint", save_hint, confirm_box);
+        assert!(
+            save_hint[3] > 22.0,
+            "long save hint should wrap: {save_hint:?}"
+        );
+        assert_inside_window("confirm cancel", rect(&rt, "confirm-cancel"), 680.0, 420.0);
+        click(&mut rt, "confirm-cancel");
+        assert!(rt.state.confirm.is_none());
+
+        // Confirm Recover modal wraps long recovery paths/errors and keeps Later reachable.
+        rt.update(|s, _| {
+            s.confirm = Some(Confirm::Recover(vec![RecoveryEntry {
+                session_id: "s1".into(),
+                path: "/tmp/recovery/s1.json".into(),
+                owner_active: false,
+                written_at_ms: 0,
+                project_revision: 1,
+                project_path: Some(
+                    "/Users/streamer/Recordings/2026/super_long_path_without_spaces/session.cliptit.json"
+                        .into(),
+                ),
+                title: "VeryLongStreamTitleWithoutSpacesForRecoveryWrapRegressionCheck".into(),
+                source_id: "p1".into(),
+                is_demo: false,
+                artifacts: Vec::new(),
+                error: Some(
+                    "Unreadable snapshot because /Users/streamer/Library/Caches/cliptit/recovery/very_long_snapshot_name.json was truncated"
+                        .into(),
+                ),
+            }]));
+        });
+        rt.frame(0.016);
+        let recover_box = rect(&rt, "confirm-dialog");
+        assert_inside_window("confirm recover dialog", recover_box, 680.0, 420.0);
+        assert_inside_x(
+            "recovery detail",
+            rect(&rt, "recovery-detail-0"),
+            recover_box,
+        );
+        assert!(rect(&rt, "recovery-detail-0")[3] > 24.0);
+        click(&mut rt, "recover-later");
+        assert!(rt.state.confirm.is_none());
+    }
+
+    #[test]
+    fn constrained_workspace_panels_keep_long_text_inside_bounds() {
+        let mut rt = runtime(1120.0, 760.0);
+        let mut project = test_project("narrow-panels", 60_000);
+        project.title = "Very Long Stream Title That Must Truncate Cleanly In The Top Bar Without Pushing Controls Off Screen".into();
+        project.chat = vec![chat("long-hit", 1_000, "needle ".repeat(35).trim())];
+        rt.update(|s, _| {
+            s.dispatch(json!({"command":"import_project","project":project}));
+            s.dispatch(json!({
+                "command": "add_marker",
+                "start_ms": 1_000,
+                "end_ms": 5_000,
+                "label": "Very long clip candidate label that must stay inside the narrow inspector"
+            }));
+            s.error = Some(
+                "A very long error status message in the footer bar that must truncate cleanly before the keyboard shortcuts"
+                    .into(),
+            );
+            s.search = TextEdit::new("needle");
+        });
+        settle(&mut rt);
+
+        assert_inside_window(
+            "topbar settings button",
+            rect(&rt, "settings"),
+            1120.0,
+            760.0,
+        );
+        assert_inside_window(
+            "status bar text",
+            rect(&rt, "status-bar-text"),
+            1120.0,
+            760.0,
+        );
+
+        let inspector_rect = rect(&rt, "inspector");
+        let marker_id = rt.state.snapshot.project.markers[0].id.clone();
+        assert_inside_x(
+            "inspector marker label",
+            rect(&rt, &format!("marker-label-{marker_id}")),
+            inspector_rect,
+        );
+        assert_inside_x(
+            "inspector marker delete button",
+            rect(&rt, &format!("delete-{marker_id}")),
+            inspector_rect,
+        );
+
+        let source_rect = rect(&rt, "source-panel");
+        let result_text = rect(&rt, "result-text-0");
+        assert_inside_x("search result text", result_text, source_rect);
+        assert!(
+            result_text[3] > 28.0,
+            "long search result text should wrap: {result_text:?}"
+        );
+
+        // Verify narrow 208px inspector wraps long job errors and diagnostic lines.
+        let mut state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: PathBuf::from("unused-narrow-inspector-test.json"),
+            startup_error: None,
+        });
+        state.snapshot.jobs = serde_json::from_value(json!([
+            {
+                "id": "job1",
+                "source_id": "narrow-panels",
+                "operation": "download_vod",
+                "status": "failed",
+                "started_at_ms": 0,
+                "finished_at_ms": 100,
+                "diagnostics": "yt-dlp failed while probing https://www.youtube.com/watch?v=very_long_unbroken_url_segment_1234567890",
+                "error": {
+                    "code": "job_failed",
+                    "message": "Failed to download VOD because yt_dlp is missing in the selected Python environment and cannot parse the stream manifest."
+                },
+                "artifact_path": null
+            }
+        ]))
+        .unwrap();
+        let mut insp_rt = Runtime::new(
+            state,
+            |s, _| workspace::inspector(s, 208.0, 600.0),
+            (208.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        insp_rt.frame(0.0);
+        let narrow_inspector = rect(&insp_rt, "inspector");
+        let job_msg = rect(&insp_rt, "job-message-job1");
+        let job_detail = rect(&insp_rt, "job-detail-job1");
+        assert_inside_x("inspector job message", job_msg, narrow_inspector);
+        assert_inside_x("inspector job detail", job_detail, narrow_inspector);
+        assert!(
+            job_msg[3] > 28.0,
+            "inspector job message should wrap: {job_msg:?}"
+        );
+        assert!(
+            job_detail[3] > 24.0,
+            "inspector job detail should wrap: {job_detail:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    struct InstallFixture {
+        dir: TempDir,
+    }
+
+    #[cfg(unix)]
+    impl InstallFixture {
+        fn new(name: &str, with_base_python: bool, with_brew: bool) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new(name);
+            let root = &dir.0;
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::create_dir_all(root.join("helpers")).unwrap();
+            std::fs::write(root.join("helpers/pyproject.toml"), "[project]\n").unwrap();
+            std::fs::write(root.join("helpers/cliptit_helper.py"), "").unwrap();
+
+            let write_script = |rel: &str, body: &str| {
+                let path = root.join(rel);
+                let body = body.replace("ROOT", root.to_str().unwrap());
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+
+            let report_315 = r#"{"format_version":1,"python":{"executable":"ROOT/bin/python3","version":"3.15.0"},"programs":{"ffmpeg":null,"ffprobe":null},"packages":{},"features":{"local_media":{"ready":false,"missing":["ffmpeg"]},"waveform":{"ready":false,"missing":["ffmpeg"]},"vod_download":{"ready":false,"missing":["yt_dlp"]},"replay_chat":{"ready":false,"missing":["yt_dlp","chat_downloader"]},"native_transcription":{"ready":true,"missing":[]},"parakeet_python":{"ready":false,"missing":["nemo"]},"cohere_python":{"ready":false,"missing":["transformers"]},"yamnet":{"ready":false,"missing":["tensorflow"]}}}"#;
+            let report_312 = r#"{"format_version":1,"python":{"executable":"ROOT/env/venv/bin/python","version":"3.12.11"},"programs":{"ffmpeg":"ROOT/bin/ffmpeg","ffprobe":"ROOT/bin/ffprobe"},"packages":{"yt_dlp":true,"chat_downloader":true},"features":{"local_media":{"ready":true,"missing":[]},"waveform":{"ready":true,"missing":[]},"vod_download":{"ready":true,"missing":[]},"replay_chat":{"ready":true,"missing":[]},"native_transcription":{"ready":true,"missing":[]},"parakeet_python":{"ready":false,"missing":["nemo"]},"cohere_python":{"ready":false,"missing":["transformers"]},"yamnet":{"ready":false,"missing":["tensorflow"]}}}"#;
+
+            write_script(
+                "bin/python3",
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  -I) echo 3.15.0 ;;\n  *) printf '%s\\n' '{report_315}' ;;\nesac\n"
+                ),
+            );
+            write_script(
+                "venv-python",
+                &format!(
+                    "#!/bin/sh\necho \"venv $*\" >> \"ROOT/log\"\ncase \"$1\" in\n  -I) echo 3.12.11 ;;\n  -m)\n    if [ -f \"ROOT/pip-slow\" ]; then sleep 0.6; fi\n    if [ -f \"ROOT/pip-fails\" ]; then echo \"ERROR: No matching distribution found for fake-pkg\" >&2; exit 1; fi\n    if [ -f \"ROOT/pip-hangs\" ]; then\n      sleep 30 &\n      echo $! > \"ROOT/child.pid\"\n      echo $$ > \"ROOT/helper.pid\"\n      : > \"ROOT/ready\"\n      sleep 30\n    fi\n    echo \"Installed fake extra\" ;;\n  *) printf '%s\\n' '{report_312}' ;;\nesac\n"
+                ),
+            );
+            if with_base_python {
+                write_script(
+                    "bin/python3.12",
+                    "#!/bin/sh\necho \"base $*\" >> \"ROOT/log\"\ncase \"$1\" in\n  -I) echo 3.12.11 ;;\n  -m) mkdir -p \"$3/bin\" && cp \"ROOT/venv-python\" \"$3/bin/python\" && chmod 755 \"$3/bin/python\" ;;\n  *) exit 2 ;;\nesac\n",
+                );
+            }
+            if with_brew {
+                write_script("bin/brew", "#!/bin/sh\necho \"brew $*\" >> \"ROOT/log\"\n");
+            }
+            Self { dir }
+        }
+
+        fn engine(&self) -> Engine {
+            Engine::demo().with_helper_config(cliptit_core::HelperConfig {
+                python_program: self.dir.0.join("bin/python3"),
+                script_path: self.dir.0.join("helpers/cliptit_helper.py"),
+                native_asr_program: self.dir.0.join("missing-native-asr"),
+                work_dir: self.dir.0.join("jobs"),
+                managed_env_dir: self.dir.0.join("env"),
+                search_dirs: vec![self.dir.0.join("bin")],
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_dependency_install(rt: &mut Runtime<State>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while rt.state.dependency_install.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dependency install did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(0.016);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_dependency_install_runs_async_prevents_duplicates_and_refreshes_report() {
+        let fixture = InstallFixture::new("ui-install-ok", true, false);
+        std::fs::write(fixture.dir.0.join("pip-slow"), "").unwrap();
+        let mut rt = runtime_with(fixture.engine(), 1480.0, 940.0);
+
+        // Nothing runs on startup.
+        assert!(rt.state.setup_check.is_none());
+        assert!(rt.state.dependency_install.is_none());
+        assert!(!fixture.dir.0.join("log").exists());
+
+        click(&mut rt, "settings");
+        click(&mut rt, "check-setup");
+        wait_for_setup_check(&mut rt);
+        rt.frame(0.016);
+        assert_eq!(element_text(&rt, "setup-status"), "Python 3.15.0");
+        assert!(rt.find("setup-recommendation").is_some());
+        assert!(rt.find("install-tools").is_some());
+        assert!(rt.find("install-python").is_some());
+
+        let started = std::time::Instant::now();
+        click(&mut rt, "install-downloads");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "install button must not block the UI thread"
+        );
+        assert!(rt.state.dependency_install.is_some());
+        assert!(element_text(&rt, "install-status").starts_with("Installing Download tools"));
+        assert!(element_disabled(&rt, "install-downloads"));
+        assert!(element_disabled(&rt, "install-yamnet"));
+        assert!(element_disabled(&rt, "setup-recheck"));
+
+        // Duplicate clicks while running do not start a second install.
+        click(&mut rt, "install-yamnet");
+        assert_eq!(
+            rt.state.dependency_install.as_ref().unwrap().feature,
+            "downloads"
+        );
+
+        // Closing the dialog keeps the editor responsive and does not reopen on completion.
+        click(&mut rt, "close-dialog");
+        assert!(rt.state.dialog.is_none());
+        click(&mut rt, "waveform");
+        wait_for_dependency_install(&mut rt);
+        assert!(rt.state.dialog.is_none());
+        assert!(rt.state.error.is_none());
+
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        assert_eq!(element_text(&rt, "setup-status"), "Python 3.12.11");
+        assert!(has_text(
+            &rt,
+            "YouTube / Twitch VOD: Dependencies installed"
+        ));
+        assert!(has_text(&rt, "Replay chat: Dependencies installed"));
+        assert!(element_text(&rt, "install-status").contains("Installed Download tools"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_and_failed_dependency_installs_show_manual_steps_and_errors() {
+        // No base Python 3.12 and no package manager -> tools install returns status=incomplete.
+        let incomplete_fixture = InstallFixture::new("ui-install-incomplete", false, false);
+        let mut rt = runtime_with(incomplete_fixture.engine(), 1480.0, 940.0);
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        click(&mut rt, "install-tools");
+        wait_for_dependency_install(&mut rt);
+        rt.frame(0.016);
+        let status = element_text(&rt, "install-status");
+        assert!(status.contains("incomplete"), "unexpected status: {status}");
+        assert!(
+            !status.starts_with("Installed"),
+            "incomplete install must not claim success: {status}"
+        );
+        assert!(rt.find("install-manual-step-0").is_some());
+
+        // Pip failure reports error and stays wrapped inside the dialog.
+        let fail_fixture = InstallFixture::new("ui-install-fail", true, false);
+        std::fs::write(fail_fixture.dir.0.join("pip-fails"), "").unwrap();
+        let mut rt = runtime_with(fail_fixture.engine(), 1120.0, 760.0);
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        click(&mut rt, "install-yamnet");
+        wait_for_dependency_install(&mut rt);
+        rt.frame(0.016);
+        assert!(rt.state.error.is_some());
+        assert!(has_text(&rt, "No matching distribution found"));
+        assert_inside_x(
+            "failed install error",
+            rect(&rt, "dialog-error"),
+            rect(&rt, "dialog"),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_quitting_or_dropping_stops_a_hanging_dependency_install() {
+        let fixture = InstallFixture::new("ui-install-cancel", true, false);
+        std::fs::write(fixture.dir.0.join("pip-hangs"), "").unwrap();
+        let mut rt = runtime_with(fixture.engine(), 1480.0, 940.0);
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        click(&mut rt, "install-downloads");
+        wait_for_file(&fixture.dir.0.join("ready"));
+        click(&mut rt, "cancel-install");
+        wait_for_dependency_install(&mut rt);
+        rt.frame(0.016);
+        assert_processes_stop(&fixture.dir);
+        assert!(rt.state.error.is_none());
+        assert!(element_text(&rt, "install-status").contains("Cancelled"));
+
+        for name in ["ready", "helper.pid", "child.pid"] {
+            std::fs::remove_file(fixture.dir.0.join(name)).unwrap();
+        }
+        click(&mut rt, "install-downloads");
+        wait_for_file(&fixture.dir.0.join("ready"));
+        let started = std::time::Instant::now();
+        rt.update(on_quit);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(rt.state.dependency_install.is_none());
+        assert_processes_stop(&fixture.dir);
+
+        for name in ["ready", "helper.pid", "child.pid"] {
+            std::fs::remove_file(fixture.dir.0.join(name)).unwrap();
+        }
+        let mut rt = runtime_with(fixture.engine(), 1480.0, 940.0);
+        rt.update(|s, _| s.dialog = Some(Dialog::Setup));
+        rt.frame(0.016);
+        click(&mut rt, "install-downloads");
+        wait_for_file(&fixture.dir.0.join("ready"));
+        let started = std::time::Instant::now();
+        drop(rt);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_processes_stop(&fixture.dir);
     }
 }

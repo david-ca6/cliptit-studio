@@ -1,62 +1,127 @@
 use super::*;
-use rune::text_input;
+use rune::{Anim, ScrollSpec, text_input};
+
+const MODAL_MARGIN: f32 = 48.0;
+const ERROR_COLOR: &str = "#f09b95";
+
+fn modal_bounds(width: f32, height: f32, preferred_w: f32) -> (f32, f32) {
+    let modal_w = (width - MODAL_MARGIN)
+        .clamp(320.0, preferred_w)
+        .min(width.max(1.0));
+    let modal_max_h = (height - MODAL_MARGIN).max(200.0).min(height.max(1.0));
+    (modal_w, modal_max_h)
+}
+
+fn error_band(key: &str, error: &str) -> El {
+    col()
+        .key(format!("{key}-box"))
+        .w_full()
+        .min_w(0.0)
+        .max_h(110.0)
+        .frame_motion(Anim::INSTANT)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(24.0)
+                .py(10.0)
+                .child(wrapped_label(error, 11.0, ERROR_COLOR).key(key)),
+        )
+}
 
 pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
-    let content = match kind {
+    let (modal_w, modal_max_h) = modal_bounds(width, height, 650.0);
+    let (body_content, footer) = match kind {
         Dialog::Import => import(s),
         Dialog::Settings => settings(s),
         Dialog::Setup => setup(s),
     };
-    el().key("dialog-overlay")
-        .absolute(0.0, 0.0)
-        .size(width, height)
-        .fill(c("#000000").alpha(0.65))
-        .center()
+    let header = row()
+        .key("dialog-header")
+        .w_full()
+        .px(24.0)
+        .pt(24.0)
+        .pb(14.0)
+        .gap(12.0)
+        .justify_between()
+        .items_start()
+        .child(
+            row_label(
+                match kind {
+                    Dialog::Import => "Import and analyze",
+                    Dialog::Settings => "Workspace settings",
+                    Dialog::Setup => "Local setup check",
+                },
+                22.0,
+                INK,
+            )
+            .font(TextStyle::new(22.0, 550.0)),
+        )
+        .child(button("close-dialog", "Close", false, |s| s.dialog = None));
+    let body = col()
+        .key("dialog-body")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .frame_motion(Anim::INSTANT)
+        .scroll(ScrollSpec::default())
         .child(
             col()
-                .key("dialog")
-                .role("dialog")
-                .modal(false, |s: &mut State| s.dialog = None)
-                .label(match kind {
-                    Dialog::Import => "Import and analyze source",
-                    Dialog::Settings => "Settings",
-                    Dialog::Setup => "Local setup check",
-                })
-                .w(650.0)
-                .padding(24.0)
-                .gap(18.0)
-                .radius(8.0)
-                .fill(c(PANEL))
-                .border(1.0, c(LINE))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            label(
-                                match kind {
-                                    Dialog::Import => "Import and analyze",
-                                    Dialog::Settings => "Workspace settings",
-                                    Dialog::Setup => "Local setup check",
-                                },
-                                22.0,
-                                INK,
-                            )
-                            .font(TextStyle::new(22.0, 550.0)),
-                        )
-                        .child(button("close-dialog", "Close", false, |s| s.dialog = None)),
-                )
-                .child(content)
-                .child(if let Some(error) = &s.error {
-                    label(error, 11.0, "#f09b95")
-                } else {
-                    el()
-                }),
-        )
+                .w_full()
+                .min_w(0.0)
+                .px(24.0)
+                .pb(18.0)
+                .child(body_content),
+        );
+    let mut dialog = col()
+        .key("dialog")
+        .role("dialog")
+        .modal(false, |s: &mut State| s.dialog = None)
+        .label(match kind {
+            Dialog::Import => "Import and analyze source",
+            Dialog::Settings => "Settings",
+            Dialog::Setup => "Local setup check",
+        })
+        .w(modal_w)
+        .max_h(modal_max_h)
+        .shrink()
+        .min_h(0.0)
+        .frame_motion(Anim::INSTANT)
+        .radius(8.0)
+        .fill(c(PANEL))
+        .border(1.0, c(LINE))
+        .clip_soft(0.0)
+        .child(header)
+        .child(body);
+    if let Some(error) = &s.error {
+        dialog = dialog.child(error_band("dialog-error", error));
+    }
+    dialog = dialog.child(
+        row()
+            .key("dialog-footer")
+            .w_full()
+            .px(24.0)
+            .py(16.0)
+            .gap(12.0)
+            .center_y()
+            .justify_between()
+            .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
+            .child(footer),
+    );
+    col()
+        .key("dialog-overlay")
+        .absolute(0.0, 0.0)
+        .size(width, height)
+        .padding(MODAL_MARGIN * 0.5)
+        .fill(c("#000000").alpha(0.65))
+        .center()
+        .child(dialog)
 }
 
-fn import(s: &State) -> El {
+fn import(s: &State) -> (El, El) {
     let mut actions = row().w_full().flex_wrap().gap(6.0);
     for action in [
         "Local media",
@@ -111,18 +176,20 @@ fn import(s: &State) -> El {
         .border(1.0, c(LINE))
         .on_edit(|s: &mut State| &mut s.input);
     let mut content = col()
+        .key("import-content")
         .w_full()
+        .min_w(0.0)
         .gap(16.0)
-        .child(label(
+        .child(wrapped_label(
             "Bring the source and its evidence onto one timeline.",
             12.0,
             MUTED,
         ))
         .child(actions)
-        .child(label("SOURCE URL OR FILE PATH", 10.0, MUTED))
+        .child(wrapped_label("SOURCE URL OR FILE PATH", 10.0, MUTED))
         .child(input);
     if s.import_action == "Transcribe" {
-        let mut models = row().gap(6.0);
+        let mut models = row().w_full().flex_wrap().gap(6.0);
         for (name, model) in [
             ("Cohere 2 Nano", "cohere-transcribe-2.0-nano"),
             ("Cohere 2", "cohere-transcribe-2.0"),
@@ -138,28 +205,92 @@ fn import(s: &State) -> El {
                 },
             ));
         }
-        content=content.child(label("TRANSCRIPTION MODEL",10.0,MUTED)).child(models)
-            .child(label("Model file / cache path (optional for Python adapters)",11.0,MUTED))
-            .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local model path").single_line()
-                .placeholder("Local model directory or GGUF file",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
-            .child(label("Local GGUF files run through the native helper. Python model adapters need their inference packages. Download is off unless you enable it below.",11.0,MUTED));
+        content = content
+            .child(wrapped_label("TRANSCRIPTION MODEL", 10.0, MUTED))
+            .child(models)
+            .child(wrapped_label(
+                "Model file / cache path (optional for Python adapters)",
+                11.0,
+                MUTED,
+            ))
+            .child(
+                text_input(&s.model_path, TextStyle::new(12.0, 450.0))
+                    .key("model-path")
+                    .label("Local model path")
+                    .single_line()
+                    .placeholder("Local model directory or GGUF file", c(MUTED))
+                    .w_full()
+                    .h(36.0)
+                    .px(10.0)
+                    .fill(c(BG))
+                    .radius(4.0)
+                    .border(1.0, c(LINE))
+                    .on_edit(|s: &mut State| &mut s.model_path),
+            )
+            .child(
+                wrapped_label(
+                    "Local GGUF files run through the native helper. Python model adapters need their inference packages. Download is off unless you enable it below.",
+                    11.0,
+                    MUTED,
+                )
+                .key("import-help-text"),
+            );
     } else if s.import_action == "Audio classes" {
-        content=content.child(label("Local YAMNet SavedModel directory (optional)",11.0,MUTED))
-            .child(text_input(&s.model_path,TextStyle::new(12.0,450.0)).key("model-path").label("Local YAMNet SavedModel path").single_line()
-                .placeholder("Local SavedModel path, or enable download below",c(MUTED)).w_full().h(36.0).px(10.0).fill(c(BG)).radius(4.0).border(1.0,c(LINE)).on_edit(|s: &mut State| &mut s.model_path))
-            .child(label("Runs Google YAMNet locally. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",12.0,MUTED));
+        content = content
+            .child(wrapped_label(
+                "Local YAMNet SavedModel directory (optional)",
+                11.0,
+                MUTED,
+            ))
+            .child(
+                text_input(&s.model_path, TextStyle::new(12.0, 450.0))
+                    .key("model-path")
+                    .label("Local YAMNet SavedModel path")
+                    .single_line()
+                    .placeholder("Local SavedModel path, or enable download below", c(MUTED))
+                    .w_full()
+                    .h(36.0)
+                    .px(10.0)
+                    .fill(c(BG))
+                    .radius(4.0)
+                    .border(1.0, c(LINE))
+                    .on_edit(|s: &mut State| &mut s.model_path),
+            )
+            .child(
+                wrapped_label(
+                    "Runs Google YAMNet locally. TensorFlow and tensorflow-hub must be installed. Class colors show model evidence.",
+                    12.0,
+                    MUTED,
+                )
+                .key("import-help-text"),
+            );
     } else if s.import_action == "Local media" {
-        content=content.child(label("Local video imports create an H.264/AAC playback proxy when needed. The original recording stays unchanged. Conversion runs as a cancellable background job.",12.0,MUTED));
+        content = content.child(
+            wrapped_label(
+                "Local video imports create an H.264/AAC playback proxy when needed. The original recording stays unchanged. Conversion runs as a cancellable background job.",
+                12.0,
+                MUTED,
+            )
+            .key("import-help-text"),
+        );
     } else if matches!(s.import_action, "YouTube / Twitch VOD" | "Replay chat") {
-        content=content.child(label("Downloads use optional yt-dlp or chat-downloader tools. Replay availability depends on the source. Downloads run as cancellable background jobs.",12.0,MUTED));
+        content = content.child(
+            wrapped_label(
+                "Downloads use optional yt-dlp or chat-downloader tools. Replay availability depends on the source. Downloads run as cancellable background jobs.",
+                12.0,
+                MUTED,
+            )
+            .key("import-help-text"),
+        );
     }
     if matches!(s.import_action, "Transcribe" | "Audio classes") {
         content = content.child(
             row()
                 .w_full()
+                .gap(12.0)
                 .justify_between()
                 .center_y()
-                .child(label(
+                .child(row_label(
                     "Allow this action to download missing model weights",
                     11.0,
                     MUTED,
@@ -176,23 +307,27 @@ fn import(s: &State) -> El {
                 )),
         );
     }
-    content.child(
-        row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .child(label("Jobs report results in the inspector.", 11.0, MUTED))
-            .child(button(
-                "run-import",
-                if s.import_action == "Save project" {
-                    "Save project"
-                } else {
-                    "Run action"
-                },
-                true,
-                run_action,
-            )),
-    )
+    let footer = row()
+        .w_full()
+        .gap(12.0)
+        .justify_between()
+        .center_y()
+        .child(row_label(
+            "Jobs report results in the inspector.",
+            11.0,
+            MUTED,
+        ))
+        .child(button(
+            "run-import",
+            if s.import_action == "Save project" {
+                "Save project"
+            } else {
+                "Run action"
+            },
+            true,
+            run_action,
+        ));
+    (content, footer)
 }
 
 fn run_action(s: &mut State) {
@@ -247,32 +382,59 @@ fn work_summary(unsaved: bool, active_jobs: u64) -> String {
 }
 
 fn confirm_frame(title: &str, body: El, actions: El, s: &State, width: f32, height: f32) -> El {
-    el().key("confirm-overlay")
-        .absolute(0.0, 0.0)
-        .size(width, height)
-        .fill(c("#000000").alpha(0.7))
-        .center()
+    let (modal_w, modal_max_h) = modal_bounds(width, height, 560.0);
+    let mut dialog = col()
+        .key("confirm-dialog")
+        .role("alertdialog")
+        .modal(false, |s: &mut State| s.confirm = None)
+        .label(title)
+        .w(modal_w)
+        .max_h(modal_max_h)
+        .shrink()
+        .min_h(0.0)
+        .frame_motion(Anim::INSTANT)
+        .radius(8.0)
+        .fill(c(PANEL))
+        .border(1.0, c(AMBER))
+        .clip_soft(0.0)
+        .child(
+            col().w_full().min_w(0.0).px(24.0).pt(24.0).pb(14.0).child(
+                wrapped_label(title, 20.0, INK)
+                    .font(TextStyle::new(20.0, 550.0))
+                    .key("confirm-title"),
+            ),
+        )
         .child(
             col()
-                .key("confirm-dialog")
-                .role("alertdialog")
-                .modal(false, |s: &mut State| s.confirm = None)
-                .label(title)
-                .w(560.0)
-                .padding(24.0)
-                .gap(16.0)
-                .radius(8.0)
-                .fill(c(PANEL))
-                .border(1.0, c(AMBER))
-                .child(label(title, 20.0, INK).font(TextStyle::new(20.0, 550.0)))
-                .child(body)
-                .child(if let Some(error) = &s.error {
-                    label(error, 11.0, "#f09b95")
-                } else {
-                    el()
-                })
-                .child(actions),
-        )
+                .key("confirm-body")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .frame_motion(Anim::INSTANT)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().min_w(0.0).px(24.0).pb(16.0).child(body)),
+        );
+    if let Some(error) = &s.error {
+        dialog = dialog.child(error_band("confirm-error", error));
+    }
+    dialog = dialog.child(
+        row()
+            .key("confirm-footer")
+            .w_full()
+            .px(24.0)
+            .py(16.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
+            .child(actions),
+    );
+    col()
+        .key("confirm-overlay")
+        .absolute(0.0, 0.0)
+        .size(width, height)
+        .padding(MODAL_MARGIN * 0.5)
+        .fill(c("#000000").alpha(0.7))
+        .center()
+        .child(dialog)
 }
 
 pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> El {
@@ -290,15 +452,17 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
         } => {
             let (unsaved, active_jobs) = (*unsaved, *active_jobs);
             let body = col()
+                .w_full()
+                .min_w(0.0)
                 .gap(8.0)
-                .child(label(work_summary(unsaved, active_jobs), 13.0, INK))
-                .child(label(
+                .child(wrapped_label(work_summary(unsaved, active_jobs), 13.0, INK))
+                .child(wrapped_label(
                     "Continuing replaces the open project. Discarded work is not kept for recovery.",
                     12.0,
                     MUTED,
                 ))
-                .child(label(save_hint, 11.0, MUTED));
-            let mut actions = row().w_full().gap(8.0).justify_end();
+                .child(wrapped_label(save_hint, 11.0, MUTED).key("confirm-save-hint"));
+            let mut actions = row().w_full().flex_wrap().gap(8.0).justify_end();
             if unsaved {
                 actions = actions.child(button("confirm-save", save_title, true, |s| {
                     let Some(Confirm::Replace { command, .. }) = s.confirm.take() else {
@@ -334,10 +498,12 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
         } => {
             let (unsaved, active_jobs) = (*unsaved, *active_jobs);
             let body = col()
+                .w_full()
+                .min_w(0.0)
                 .gap(8.0)
-                .child(label(work_summary(unsaved, active_jobs), 13.0, INK))
-                .child(label(save_hint, 11.0, MUTED));
-            let mut actions = row().w_full().gap(8.0).justify_end();
+                .child(wrapped_label(work_summary(unsaved, active_jobs), 13.0, INK))
+                .child(wrapped_label(save_hint, 11.0, MUTED).key("confirm-save-hint"));
+            let mut actions = row().w_full().flex_wrap().gap(8.0).justify_end();
             if unsaved {
                 actions = actions.child(button_tx(
                     "confirm-save",
@@ -379,8 +545,8 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
             confirm_frame("Quit CliptIt Studio?", body, actions, s, width, height)
         }
         Confirm::Recover(entries) => {
-            let mut list = col().w_full().gap(8.0);
-            for (index, entry) in entries.iter().take(4).enumerate() {
+            let mut list = col().w_full().min_w(0.0).gap(8.0);
+            for (index, entry) in entries.iter().enumerate() {
                 let session = entry.session_id.clone();
                 let discard = entry.session_id.clone();
                 let detail = match &entry.error {
@@ -398,14 +564,16 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
                 let mut item = row()
                     .key(format!("recovery-entry-{index}"))
                     .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
-                    .center_y()
+                    .items_start()
                     .child(
                         col()
                             .grow(1.0)
+                            .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                label(
+                                wrapped_label(
                                     if entry.title.is_empty() {
                                         "Unknown project"
                                     } else {
@@ -414,9 +582,12 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
                                     13.0,
                                     INK,
                                 )
-                                .truncate(),
+                                .key(format!("recovery-title-{index}")),
                             )
-                            .child(label(detail, 11.0, MUTED).truncate()),
+                            .child(
+                                wrapped_label(detail, 11.0, MUTED)
+                                    .key(format!("recovery-detail-{index}")),
+                            ),
                     );
                 if entry.error.is_none() {
                     item = item.child(button(
@@ -450,64 +621,425 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
                 )));
             }
             let body = col()
+                .w_full()
+                .min_w(0.0)
                 .gap(10.0)
-                .child(label(
+                .child(wrapped_label(
                     "CliptIt Studio stopped before this work was saved. Recovered projects open unsaved. Saved project files were not changed.",
                     12.0,
                     MUTED,
                 ))
                 .child(list);
-            let actions =
-                row()
-                    .w_full()
-                    .justify_end()
-                    .child(button("recover-later", "Later", false, |s| {
-                        s.confirm = None
-                    }));
+            let actions = row().w_full().flex_wrap().justify_end().child(button(
+                "recover-later",
+                "Later",
+                false,
+                |s| s.confirm = None,
+            ));
             confirm_frame("Recover unsaved work?", body, actions, s, width, height)
         }
     }
 }
 
-fn settings(s: &State) -> El {
+fn settings(s: &State) -> (El, El) {
     let enabled = s.snapshot.settings.scripting_api_enabled;
     let endpoint = s
         .server
         .as_ref()
         .map(|server| server.discovery().url.clone())
         .unwrap_or_else(|| "Stopped".into());
-    col().w_full().gap(18.0)
-        .child(label("SCRIPTING API",10.0,CYAN).font(TextStyle::new(10.0,600.0).tracking(1.2)))
-        .child(label("The API gives scripts and agents the same commands as the editor. It binds to 127.0.0.1 and requires a fresh bearer token at each start.",13.0,INK))
-        .child(row().w_full().justify_between().center_y().child(label("Start the API at every launch",13.0,INK))
-            .child(button("permanent-api",if enabled {"Enabled"} else {"Disabled"},enabled,|s| {
-                let mut settings=s.snapshot.settings.clone();settings.scripting_api_enabled = !settings.scripting_api_enabled;
-                s.dispatch(json!({"command":"update_settings","settings":settings}));
-            })))
-        .child(mono(format!("Current endpoint: {endpoint}"),11.0,MUTED))
-        .child(label("The top bar API button changes only this session. CLI: --headless --scripting-api. The port and token are printed to stdout.",12.0,MUTED))
+    let mut content = col()
+        .key("settings-content")
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(
+            wrapped_label("SCRIPTING API", 10.0, CYAN)
+                .font(TextStyle::new(10.0, 600.0).tracking(1.2)),
+        )
+        .child(
+            wrapped_label(
+                "The API gives scripts and agents the same commands as the editor. It binds to 127.0.0.1 and requires a fresh bearer token at each start.",
+                13.0,
+                INK,
+            )
+            .key("settings-api-description"),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .justify_between()
+                .center_y()
+                .child(row_label("Start the API at every launch", 13.0, INK))
+                .child(button(
+                    "permanent-api",
+                    if enabled { "Enabled" } else { "Disabled" },
+                    enabled,
+                    |s| {
+                        let mut settings = s.snapshot.settings.clone();
+                        settings.scripting_api_enabled = !settings.scripting_api_enabled;
+                        s.dispatch(json!({"command":"update_settings","settings":settings}));
+                    },
+                )),
+        )
+        .child(wrapped_mono(
+            format!("Current endpoint: {endpoint}"),
+            11.0,
+            MUTED,
+        ))
+        .child(wrapped_label(
+            "The top bar API button changes only this session. CLI: --headless --scripting-api. The port and token are printed to stdout.",
+            12.0,
+            MUTED,
+        ))
         .child(divider())
-        .child(label("TIMELINE SYNC",10.0,CYAN).font(TextStyle::new(10.0,600.0).tracking(1.2)))
-        .child(row().w_full().justify_between().center_y().child(label("Follow the playhead in text lists",13.0,INK))
-            .child(button("settings-follow",if s.snapshot.settings.follow_playhead {"On"} else {"Off"},s.snapshot.settings.follow_playhead,State::toggle_follow)))
-        .child(row().w_full().gap(10.0).center_y().child(label("Chat offset",13.0,INK).grow(1.0))
-            .child(button("chat-earlier","-0.5s",false,|s|s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_sub(500)}))))
-            .child(mono(format!("{:+.1}s",s.snapshot.settings.chat_delay_ms as f64/1000.0),12.0,CYAN))
-            .child(button("chat-later","+0.5s",false,|s|s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_add(500)})))))
-        .child(label("A positive offset moves chat later on the source timeline. Search and both chat graphs use the same offset.",12.0,MUTED))
-        .child(divider()).child(mono(format!("Settings: {}",s.settings_path.display()),9.0,MUTED))
-        .child(button("check-setup",if s.setup_check.is_some() {"Checking local setup..."} else {"Check local setup"},s.setup_check.is_some(),State::check_setup))
+        .child(
+            wrapped_label("TIMELINE SYNC", 10.0, CYAN)
+                .font(TextStyle::new(10.0, 600.0).tracking(1.2)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .justify_between()
+                .center_y()
+                .child(row_label("Follow the playhead in text lists", 13.0, INK))
+                .child(button(
+                    "settings-follow",
+                    if s.snapshot.settings.follow_playhead {
+                        "On"
+                    } else {
+                        "Off"
+                    },
+                    s.snapshot.settings.follow_playhead,
+                    State::toggle_follow,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(row_label("Chat offset", 13.0, INK))
+                .child(button("chat-earlier", "-0.5s", false, |s| {
+                    s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_sub(500)}))
+                }))
+                .child(
+                    mono(
+                        format!("{:+.1}s", s.snapshot.settings.chat_delay_ms as f64 / 1000.0),
+                        12.0,
+                        CYAN,
+                    )
+                    .nowrap(),
+                )
+                .child(button("chat-later", "+0.5s", false, |s| {
+                    s.dispatch(json!({"command":"set_chat_delay","delay_ms":s.snapshot.settings.chat_delay_ms.saturating_add(500)}))
+                })),
+        )
+        .child(wrapped_label(
+            "A positive offset moves chat later on the source timeline. Search and both chat graphs use the same offset.",
+            12.0,
+            MUTED,
+        ))
+        .child(divider())
+        .child(
+            wrapped_label("LOCAL DEPENDENCIES", 10.0, CYAN)
+                .font(TextStyle::new(10.0, 600.0).tracking(1.2)),
+        )
+        .child(wrapped_label(
+            "Check installed tools and explicitly install optional helper packages into a managed Python 3.12 environment. Model weights are never downloaded here.",
+            12.0,
+            MUTED,
+        ))
+        .child(
+            wrapped_mono(
+                format!("Settings: {}", s.settings_path.display()),
+                9.0,
+                MUTED,
+            )
+            .key("settings-path"),
+        );
+    if let Some(install) = &s.dependency_install {
+        content = content.child(wrapped_label(
+            if install.cancelling {
+                format!("Cancelling {} installation...", install.title)
+            } else {
+                format!("Installing {}...", install.title)
+            },
+            11.0,
+            CYAN,
+        ));
+    }
+    let check_label = if s.setup_check.is_some() {
+        "Checking local setup..."
+    } else if s.dependency_install.is_some() {
+        "View dependency install..."
+    } else {
+        "Check local setup"
+    };
+    let footer = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(row_label(
+            "Inspect Python helpers and install optional dependency groups.",
+            11.0,
+            MUTED,
+        ))
+        .child(button(
+            "check-setup",
+            check_label,
+            s.setup_busy(),
+            State::check_setup,
+        ));
+    (content, footer)
 }
 
-fn setup(s: &State) -> El {
-    let mut content = col().w_full().gap(12.0).child(label(
-        "Checks installed tools and packages. It does not load or download models.",
+struct InstallGroup {
+    feature: &'static str,
+    title: &'static str,
+    action_label: &'static str,
+    scope: String,
+    ready: bool,
+    status_label: String,
+}
+
+fn feature_ready(report: Option<&Value>, key: &str) -> bool {
+    report
+        .and_then(|report| report["features"][key]["ready"].as_bool())
+        .unwrap_or(false)
+}
+
+fn detected_package_managers(report: Option<&Value>) -> Vec<&'static str> {
+    let Some(managers) =
+        report.and_then(|report| report["installer"]["package_managers"].as_object())
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (key, name) in [("uv", "uv"), ("brew", "Homebrew"), ("winget", "winget")] {
+        if managers.get(key).is_some_and(|value| !value.is_null()) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+fn install_groups(report: Option<&Value>) -> Vec<InstallGroup> {
+    let downloads_ready =
+        feature_ready(report, "vod_download") && feature_ready(report, "replay_chat");
+    let yamnet_ready = feature_ready(report, "yamnet");
+    let parakeet_ready = feature_ready(report, "parakeet_python");
+    let cohere_ready = feature_ready(report, "cohere_python");
+    let python_supported = report
+        .and_then(|report| report["installer"]["python_supported"].as_bool())
+        .unwrap_or(false);
+    let python_active = report
+        .and_then(|report| report["installer"]["environment"]["active"].as_bool())
+        .unwrap_or(false);
+    let python_ready = python_supported && python_active;
+    let ffmpeg_ready = feature_ready(report, "local_media") && feature_ready(report, "waveform");
+    let python312_available = python_supported
+        || report.is_some_and(|report| !report["installer"]["python312"].is_null());
+    let tools_ready = ffmpeg_ready && python312_available;
+    let managers = detected_package_managers(report);
+    let needs_recovery = report.is_none() || !python_supported || !ffmpeg_ready;
+
+    let status_for = |ready: bool| -> String {
+        if report.is_none() {
+            "NOT CHECKED".into()
+        } else if ready {
+            "INSTALLED".into()
+        } else {
+            "MISSING".into()
+        }
+    };
+
+    let manager_detail = if managers.is_empty() {
+        "No uv, Homebrew, or winget found; clicking shows manual steps.".to_string()
+    } else {
+        format!("Uses detected package manager: {}.", managers.join(", "))
+    };
+    let tools_group = InstallGroup {
+        feature: "tools",
+        title: "System tools (FFmpeg and Python 3.12)",
+        action_label: "Install tools",
+        scope: format!(
+            "Installs FFmpeg, ffprobe, and Python 3.12 prerequisites when missing. {manager_detail}"
+        ),
+        ready: tools_ready,
+        status_label: status_for(tools_ready),
+    };
+    let python_group = InstallGroup {
+        feature: "python",
+        title: "Managed Python 3.12 environment",
+        action_label: "Setup Python 3.12",
+        scope: "Creates and selects CliptIt Studio's managed Python 3.12 virtual environment without optional ML packages.".into(),
+        ready: python_ready,
+        status_label: if report.is_none() {
+            "NOT CHECKED".into()
+        } else if python_ready {
+            "ACTIVE".into()
+        } else if !python_supported {
+            "RECOVERY NEEDED".into()
+        } else {
+            "NOT ACTIVE".into()
+        },
+    };
+    let package_groups = vec![
+        InstallGroup {
+            feature: "downloads",
+            title: "Download tools",
+            action_label: "Install downloads",
+            scope: "Installs yt-dlp and chat-downloader into the managed Python 3.12 environment for YouTube / Twitch VOD and replay chat. Does not download model weights.".into(),
+            ready: downloads_ready,
+            status_label: status_for(downloads_ready),
+        },
+        InstallGroup {
+            feature: "yamnet",
+            title: "YAMNet audio classes",
+            action_label: "Install YAMNet",
+            scope: "Installs TensorFlow, tensorflow-hub, numpy, and setuptools for local audio event classification. Does not download model weights.".into(),
+            ready: yamnet_ready,
+            status_label: status_for(yamnet_ready),
+        },
+        InstallGroup {
+            feature: "parakeet",
+            title: "Python Parakeet ASR (optional)",
+            action_label: "Install Parakeet",
+            scope: "Installs NeMo ASR and PyTorch for optional Python Parakeet transcription. Does not download model weights.".into(),
+            ready: parakeet_ready,
+            status_label: status_for(parakeet_ready),
+        },
+        InstallGroup {
+            feature: "cohere",
+            title: "Python Cohere ASR (optional)",
+            action_label: "Install Cohere",
+            scope: "Installs pinned Transformers, PyTorch, and audio packages for optional Python Cohere transcription. Does not download model weights.".into(),
+            ready: cohere_ready,
+            status_label: status_for(cohere_ready),
+        },
+    ];
+
+    let mut groups = Vec::with_capacity(6);
+    if needs_recovery {
+        if !ffmpeg_ready || !python312_available || !managers.is_empty() {
+            groups.push(tools_group);
+        }
+        groups.push(python_group);
+        groups.extend(package_groups);
+    } else {
+        groups.extend(package_groups);
+        groups.push(python_group);
+        if !managers.is_empty() {
+            groups.push(tools_group);
+        }
+    }
+    groups
+}
+
+fn render_install_details(mut content: El, details: &Value) -> El {
+    if let Some(manual_steps) = details["manual_steps"].as_array() {
+        for (index, step) in manual_steps.iter().filter_map(Value::as_str).enumerate() {
+            content = content.child(
+                wrapped_label(format!("Manual step: {step}"), 11.0, AMBER)
+                    .key(format!("install-manual-step-{index}")),
+            );
+        }
+    }
+    if let Some(notes) = details["notes"].as_array() {
+        for (index, note) in notes.iter().filter_map(Value::as_str).enumerate() {
+            content = content
+                .child(wrapped_label(note, 11.0, MUTED).key(format!("install-note-{index}")));
+        }
+    }
+    content
+}
+
+fn setup(s: &State) -> (El, El) {
+    let mut content = col()
+        .key("setup-content")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(wrapped_label(
+        "Checks installed tools and packages. Installs only the dependency group you click and does not load or download models.",
         12.0,
         MUTED,
     ));
+
+    if let Some(install) = &s.dependency_install {
+        content = content.child(
+            row()
+                .key("install-status-card")
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .radius(4.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(CYAN))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            wrapped_label(
+                                if install.cancelling {
+                                    format!("Cancelling {} installation...", install.title)
+                                } else {
+                                    format!("Installing {}...", install.title)
+                                },
+                                12.0,
+                                CYAN,
+                            )
+                            .key("install-status"),
+                        )
+                        .child(wrapped_label(
+                            "You can close this dialog and keep editing. Helper processes stop if you cancel or quit.",
+                            11.0,
+                            MUTED,
+                        )),
+                )
+                .child(action_button(
+                    "cancel-install",
+                    if install.cancelling {
+                        "Cancelling..."
+                    } else {
+                        "Cancel install"
+                    },
+                    false,
+                    !install.cancelling,
+                    State::cancel_dependency_install,
+                )),
+        );
+    } else if let Some(notice) = &s.setup_notice {
+        let (message, color) = match notice {
+            SetupNotice::Complete(message) => (message.as_str(), CYAN),
+            SetupNotice::Incomplete(message) => (message.as_str(), AMBER),
+            SetupNotice::Cancelled(message) => (message.as_str(), MUTED),
+        };
+        content = content.child(wrapped_label(message, 12.0, color).key("install-status"));
+    }
+
+    if !s.setup_busy()
+        && let Some(details) = s.install_details.as_ref().or_else(|| {
+            s.setup_report
+                .as_ref()
+                .and_then(|report| report.get("install"))
+        })
+    {
+        content = render_install_details(content, details);
+    }
+
     if s.setup_check.is_some() {
         content = content.child(
-            label(
+            wrapped_label(
                 "Checking local setup. You can close this dialog and keep editing.",
                 12.0,
                 CYAN,
@@ -516,16 +1048,37 @@ fn setup(s: &State) -> El {
         );
     } else if let Some(report) = &s.setup_report {
         content = content.child(
-            mono(
+            wrapped_mono(
                 format!(
                     "Python {}",
                     report["python"]["version"].as_str().unwrap_or("unknown")
                 ),
                 12.0,
-                CYAN,
+                if report["installer"]["python_supported"].as_bool() == Some(false) {
+                    AMBER
+                } else {
+                    CYAN
+                },
             )
             .key("setup-status"),
         );
+        if let Some(executable) = report["installer"]["selected_python"]
+            .as_str()
+            .or_else(|| report["python"]["executable"].as_str())
+            .filter(|path| !path.is_empty())
+        {
+            content = content.child(
+                wrapped_mono(format!("Environment: {executable}"), 10.0, MUTED)
+                    .key("setup-python-path"),
+            );
+        }
+        if let Some(recommendation) = report["installer"]["recommendation"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
+            content = content
+                .child(wrapped_label(recommendation, 11.0, AMBER).key("setup-recommendation"));
+        }
         for (key, title) in [
             ("local_media", "Local video import"),
             ("waveform", "Audio waveform"),
@@ -548,23 +1101,33 @@ fn setup(s: &State) -> El {
                         .join(", ")
                 })
                 .unwrap_or_default();
-            content = content.child(label(
-                format!(
-                    "{title}: {}",
-                    if ready {
-                        "Dependencies installed".to_string()
-                    } else {
-                        format!("Missing {missing}")
-                    }
-                ),
-                12.0,
-                if ready { CYAN } else { "#f09b95" },
-            ));
+            content = content.child(
+                wrapped_label(
+                    format!(
+                        "{title}: {}",
+                        if ready {
+                            "Dependencies installed".to_string()
+                        } else {
+                            format!("Missing {missing}")
+                        }
+                    ),
+                    12.0,
+                    if ready { CYAN } else { ERROR_COLOR },
+                )
+                .key(format!("setup-feature-{key}")),
+            );
         }
-        content=content.child(label("Use Python 3.12 and install the required helper extras. Set CLIPTIT_PYTHON before launching the app. Model weights and actual inference need separate checks. See README setup instructions.",12.0,MUTED));
+        content = content.child(
+            wrapped_label(
+                "Install the groups you need below. The app remembers its managed Python environment. Model files and inference need separate checks.",
+                12.0,
+                MUTED,
+            )
+            .key("setup-instructions"),
+        );
     } else {
         content = content.child(
-            label(
+            wrapped_label(
                 "No setup report is available. Check the error and the selected Python environment.",
                 12.0,
                 MUTED,
@@ -572,7 +1135,124 @@ fn setup(s: &State) -> El {
             .key("setup-status"),
         );
     }
-    content.child(button("setup-back", "Back to settings", false, |s| {
-        s.dialog = Some(Dialog::Settings)
-    }))
+
+    let active_jobs = s
+        .snapshot
+        .jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.status,
+                cliptit_core::JobStatus::Queued | cliptit_core::JobStatus::Running
+            )
+        })
+        .count();
+    let busy = s.setup_busy();
+    let mut installs = col()
+        .key("setup-install-groups")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(divider())
+        .child(
+            wrapped_label("INSTALL DEPENDENCY GROUPS", 10.0, CYAN)
+                .font(TextStyle::new(10.0, 600.0).tracking(1.2)),
+        )
+        .child(wrapped_label(
+            "Explicitly install only the groups you need. Downloads and Python extras install into the managed Python 3.12 environment; model weights stay untouched.",
+            11.0,
+            MUTED,
+        ));
+    if active_jobs > 0 {
+        installs = installs.child(wrapped_label(
+            format!(
+                "{active_jobs} active analysis job(s) are running. Wait for or cancel them before installing dependencies."
+            ),
+            11.0,
+            AMBER,
+        ));
+    }
+    for group in install_groups(s.setup_report.as_ref()) {
+        let is_running_this = s
+            .dependency_install
+            .as_ref()
+            .is_some_and(|install| install.feature == group.feature);
+        let button_title = if is_running_this {
+            "Installing..."
+        } else if group.ready {
+            "Reinstall"
+        } else {
+            group.action_label
+        };
+        let status_color = if group.ready { CYAN } else { AMBER };
+        let feature = group.feature;
+        let title = group.title;
+        installs = installs.child(
+            row()
+                .key(format!("install-row-{feature}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(12.0)
+                .items_start()
+                .justify_between()
+                .radius(4.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(if is_running_this { CYAN } else { LINE }))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    label(title, 12.0, INK)
+                                        .font(TextStyle::new(12.0, 550.0))
+                                        .wrap_anywhere()
+                                        .min_w(0.0),
+                                )
+                                .child(mono(group.status_label, 9.0, status_color).nowrap()),
+                        )
+                        .child(
+                            wrapped_label(group.scope, 11.0, MUTED)
+                                .key(format!("install-scope-{feature}")),
+                        ),
+                )
+                .child(action_button(
+                    format!("install-{feature}"),
+                    button_title,
+                    !group.ready && !busy,
+                    !busy && active_jobs == 0,
+                    move |s| s.install_dependencies(feature, title),
+                )),
+        );
+    }
+    content = content.child(installs);
+
+    let footer = row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(button("setup-back", "Back to settings", false, |s| {
+            s.dialog = Some(Dialog::Settings)
+        }))
+        .child(action_button(
+            "setup-recheck",
+            if s.setup_check.is_some() {
+                "Checking..."
+            } else {
+                "Re-check setup"
+            },
+            false,
+            !busy,
+            State::check_setup,
+        ));
+    (content, footer)
 }

@@ -55,6 +55,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Area | Commands |
 | --- | --- |
 | State | `get_state`, `get_status`, `get_commands`, `check_setup` |
+| Dependencies | `install_dependencies` |
 | Project | `new_project`, `load_demo`, `load_project`, `save_project`, `import_project` |
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
 | Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate` |
@@ -65,6 +66,8 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Recovery | `list_recovery`, `recover_project`, `discard_recovery`, `checkpoint_recovery` |
 
 Status and snapshots report `dirty` and `recovery`. Commands that replace the project refuse unsaved changes or running jobs with a `conflict` error whose `details.reason` is `unsaved_work`. Save first, or repeat the command with `"discard_unsaved": true` (inside `request` for `start_job`). See [project safety and crash recovery](recovery.md).
+
+`install_dependencies` requires an explicit `feature`: `tools`, `python`, `downloads`, `yamnet`, `parakeet`, or `cohere`. For example, `{"command":"install_dependencies","feature":"downloads"}` installs the download packages in the managed Python 3.12 environment. The command blocks until installation ends and returns a refreshed setup report with an `install` summary. It refuses concurrent installs and running media jobs. It does not download model weights. See [local setup](setup.md) for prerequisites and manual steps.
 
 Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
 

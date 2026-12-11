@@ -51,9 +51,13 @@ fn lane_header(title: &str, subtitle: &str, height: f32) -> El {
         .gap(4.0)
         .fill(c(PANEL))
         .border_sides([0.0, 1.0, 0.0, 0.0], c(LINE))
-        .child(label(title, if height < 30.0 { 10.0 } else { 11.0 }, INK));
+        .child(
+            label(title, if height < 30.0 { 10.0 } else { 11.0 }, INK)
+                .truncate()
+                .w_full(),
+        );
     if height >= 30.0 && !subtitle.is_empty() {
-        header = header.child(mono(subtitle, 9.0, MUTED));
+        header = header.child(mono(subtitle, 9.0, MUTED).truncate().w_full());
     }
     header
 }
@@ -113,19 +117,23 @@ fn build_header_and_markers(s: &State, start: u64, end: u64, span: f64, graph_w:
         .gap(8.0)
         .fill(c(PANEL))
         .child(label("SOURCE TIMELINE", 10.0, INK).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
-        .child(mono(
-            if s.snapshot.project.is_demo {
-                "/ SYNTHETIC ANALYSIS"
-            } else {
-                "/ SOURCE TIME"
-            },
-            9.0,
-            if s.snapshot.project.is_demo {
-                AMBER
-            } else {
-                MUTED
-            },
-        ))
+        .child(
+            mono(
+                if s.snapshot.project.is_demo {
+                    "/ SYNTHETIC ANALYSIS"
+                } else {
+                    "/ SOURCE TIME"
+                },
+                9.0,
+                if s.snapshot.project.is_demo {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            )
+            .truncate()
+            .min_w(0.0),
+        )
         .child(el().grow(1.0))
         .child(button("zoom-out", "-", false, |s| zoom(s, 2.0)))
         .child(mono(
@@ -141,7 +149,7 @@ fn build_header_and_markers(s: &State, start: u64, end: u64, span: f64, graph_w:
             }
         }));
 
-    let mut ruler = el().w(graph_w).h(26.0).fill(c("#14171b"));
+    let mut ruler = el().w(graph_w).h(26.0).fill(c("#14171b")).clip_soft(0.0);
     for i in 0..8 {
         let at = start + ((span * i as f64 / 8.0) as u64);
         let at_x = graph_w * i as f32 / 8.0;
@@ -152,6 +160,7 @@ fn build_header_and_markers(s: &State, start: u64, end: u64, span: f64, graph_w:
         .h(26.0)
         .child(
             mono("TRACK / ANALYSIS", 9.0, MUTED)
+                .truncate()
                 .w(GUTTER)
                 .h(26.0)
                 .pl(16.0)
@@ -180,6 +189,8 @@ fn build_header_and_markers(s: &State, start: u64, end: u64, span: f64, graph_w:
                     .on_press(move |s: &mut State| s.seek(at))
                     .child(
                         label(marker.label.clone(), 9.0, AMBER)
+                            .truncate()
+                            .w_full()
                             .px(5.0)
                             .align_y(rune::Align::Center),
                     ),
@@ -251,7 +262,10 @@ fn build_waveform_lane_visual(s: &State, start: u64, end: u64, graph_w: f32) -> 
     let mut wave_visual = el().w(graph_w).h(86.0).shape(waveform).clip_soft(0.0);
     if peaks.is_empty() {
         wave_visual = wave_visual.child(
-            label("Generate a waveform from the source audio", 11.0, MUTED).absolute(16.0, 34.0),
+            label("Generate a waveform from the source audio", 11.0, MUTED)
+                .wrap_anywhere()
+                .w((graph_w - 32.0).max(1.0))
+                .absolute(16.0, 34.0),
         );
     }
 

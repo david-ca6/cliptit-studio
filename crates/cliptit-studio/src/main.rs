@@ -28,16 +28,17 @@ impl Drop for ShutdownJobs {
     }
 }
 
+fn app_data_dir(settings_path: &std::path::Path) -> &std::path::Path {
+    settings_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
 fn recovery_dir(settings_path: &std::path::Path) -> std::path::PathBuf {
     std::env::var_os("CLIPTIT_RECOVERY_DIR")
         .map(Into::into)
-        .unwrap_or_else(|| {
-            settings_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("recovery")
-        })
+        .unwrap_or_else(|| app_data_dir(settings_path).join("recovery"))
 }
 
 fn main() {
@@ -63,9 +64,17 @@ fn run() -> Result<()> {
     } else {
         Project::default()
     };
-    let mut helpers = HelperConfig::default();
+    let mut helpers = HelperConfig {
+        managed_env_dir: std::env::var_os("CLIPTIT_PYTHON_ENV")
+            .map(Into::into)
+            .unwrap_or_else(|| app_data_dir(&settings_path).join("python")),
+        ..HelperConfig::default()
+    };
+    // An explicit CLIPTIT_PYTHON wins over the environment saved by an install.
     if let Some(path) = std::env::var_os("CLIPTIT_PYTHON") {
         helpers.python_program = path.into();
+    } else {
+        helpers.apply_selected_environment();
     }
     if let Some(path) = std::env::var_os("CLIPTIT_HELPER") {
         helpers.script_path = path.into();

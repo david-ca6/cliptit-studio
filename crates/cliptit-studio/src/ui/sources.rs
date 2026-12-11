@@ -148,6 +148,7 @@ fn search_pager(s: &State) -> El {
         .w_full()
         .h(34.0)
         .px(12.0)
+        .gap(8.0)
         .center_y()
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
@@ -166,7 +167,9 @@ fn search_pager(s: &State) -> El {
                 .label(format!(
                     "{status}, results {}",
                     pager.range(s.results.len()).to_ascii_lowercase()
-                )),
+                ))
+                .truncate()
+                .min_w(0.0),
         )
         .child(page_button(
             "search-next",
@@ -446,6 +449,8 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
         .child(
             col().px(12.0).pb(10.0).gap(8.0).child(search).child(
                 row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(6.0)
                     .child(button("filter-all", "All", s.source_filter == "all", |s| {
                         s.source_filter = "all"
@@ -479,6 +484,7 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                 col()
                     .key(format!("result-{i}"))
                     .w_full()
+                    .min_w(0.0)
                     .px(14.0)
                     .py(12.0)
                     .gap(8.0)
@@ -487,6 +493,7 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                     .child(
                         row()
                             .w_full()
+                            .gap(8.0)
                             .justify_between()
                             .child(
                                 label(
@@ -500,15 +507,19 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                                     CYAN,
                                 )
                                 .truncate()
-                                .grow(1.0),
+                                .grow(1.0)
+                                .min_w(0.0),
                             )
-                            .child(mono(format_time(at), 10.0, MUTED)),
+                            .child(mono(format_time(at), 10.0, MUTED).nowrap()),
                     )
-                    .child(label(result["text"].as_str().unwrap_or(""), 12.0, INK)),
+                    .child(
+                        wrapped_label(result["text"].as_str().unwrap_or(""), 12.0, INK)
+                            .key(format!("result-text-{i}")),
+                    ),
             );
         }
         if s.results.is_empty() {
-            results = results.child(label("No matching text.", 12.0, MUTED).padding(16.0));
+            results = results.child(wrapped_label("No matching text.", 12.0, MUTED).padding(16.0));
         }
         body = body
             .child(section(
@@ -523,7 +534,7 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
         body = body.child(table_header());
         if s.source_table.rows.is_empty() {
             body = body.child(
-                label(
+                wrapped_label(
                     "Run transcription or import replay chat to see source text.",
                     12.0,
                     MUTED,
@@ -539,18 +550,24 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
                 .w_full()
                 .h(34.0)
                 .px(12.0)
+                .gap(8.0)
                 .center_y()
                 .justify_between()
                 .border_sides([1.0, 0.0, 0.0, 0.0], c(LINE))
-                .child(label(
-                    if s.snapshot.settings.follow_playhead {
-                        "Following playhead"
-                    } else {
-                        "Follow paused"
-                    },
-                    10.0,
-                    MUTED,
-                ))
+                .child(
+                    label(
+                        if s.snapshot.settings.follow_playhead {
+                            "Following playhead"
+                        } else {
+                            "Follow paused"
+                        },
+                        10.0,
+                        MUTED,
+                    )
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
                 .child(button(
                     "follow",
                     if s.snapshot.settings.follow_playhead {

@@ -4,6 +4,44 @@ The app processes recordings locally. It does not install missing dependencies
 or fetch weights at startup. Run only the installation and model commands you
 need. No step below uploads a recording.
 
+## Install dependencies from the app
+
+Open **Settings > Check local setup**, then choose an install group. The
+dialog shows the result and lists any manual steps that remain.
+
+Each install is one explicit action for one group. Nothing installs at startup,
+and no group downloads model weights or touches recordings.
+
+| Group | Action |
+| --- | --- |
+| `tools` | Install missing FFmpeg/ffprobe and Python 3.12 with uv, Homebrew, or winget. |
+| `python` | Create the managed Python 3.12 environment. |
+| `downloads` | Install `helpers[downloads]` (yt-dlp, chat-downloader). |
+| `yamnet`, `parakeet`, `cohere` | Install that large optional ML extra. |
+
+Package groups install into a managed environment at `python/venv` beside the
+settings file (`CLIPTIT_PYTHON_ENV` selects another root). The installer
+creates it with an installed Python 3.12, or with `uv venv
+--no-python-downloads`, and then runs `pip install` for the selected extra. A
+successful install selects that environment for this run and for later runs.
+Interpreter symlinks are resolved before environment creation. This prevents a
+uv-managed Python link from giving `venv` an incorrect standard-library path
+and failing while it creates pip.
+`CLIPTIT_PYTHON` still overrides it. The installer replaces only a directory
+that it created. If Python 3.12, uv, Homebrew, and winget are all absent, the
+error gives the manual step. On Linux without Homebrew, install FFmpeg with the
+system package manager; the app does not run `sudo`.
+
+Scripts use `{"command":"install_dependencies","feature":"downloads"}`. The
+result is the refreshed setup report with an `install` summary: each step's
+arguments, exit code, and the last 16 KiB of output, plus `manual_steps`. A
+step can run for up to one hour. Cancellation and app exit stop the running
+step and its process group. Installs refuse to start beside running jobs.
+The setup report's `installer` section shows the managed environment, the
+package managers found, and a recommended next step.
+The installer, setup check, and media helpers share the tool search path. This
+includes standard Homebrew and uv directories when the GUI launcher omits them.
+
 ## Build and check the helper environment
 
 Install Rust through rustup, CMake, a C/C++ toolchain, FFmpeg, ffprobe, and
