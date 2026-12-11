@@ -160,6 +160,69 @@ pub enum Command {
         session_id: String,
     },
     CheckpointRecovery,
+    /// List model roots, discovered local models, the catalog, and selections.
+    ListModels,
+    /// Validate a local GGUF file or YAMNet SavedModel and save it as the choice.
+    SelectModel {
+        role: crate::ModelRole,
+        path: String,
+    },
+    /// Add a local folder to the bounded model search roots.
+    AddModelRoot {
+        path: String,
+    },
+    /// Check dependencies and models for a source without starting work.
+    PlanPreparation {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        input_path: Option<String>,
+        #[serde(default)]
+        asr_model: Option<String>,
+    },
+    /// Prepare a source from one link: media, chat, waveform, transcript,
+    /// class bands, and chat graphs. Consent flags are never implied.
+    PrepareSource {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        input_path: Option<String>,
+        #[serde(default)]
+        asr_model: Option<String>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        allow_model_download: bool,
+        #[serde(default)]
+        install_dependencies: bool,
+        #[serde(default)]
+        allow_partial: bool,
+        #[serde(default = "default_true")]
+        reuse_results: bool,
+        #[serde(default)]
+        discard_unsaved: bool,
+    },
+    CancelPreparation {
+        id: String,
+    },
+    /// Run the unfinished stages again, with optional added consent.
+    RetryPreparation {
+        id: String,
+        #[serde(default)]
+        asr_model: Option<String>,
+        #[serde(default)]
+        allow_model_download: bool,
+        #[serde(default)]
+        install_dependencies: bool,
+        #[serde(default)]
+        allow_partial: bool,
+        #[serde(default)]
+        discard_unsaved: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -206,6 +269,8 @@ pub struct Snapshot {
     pub dirty: bool,
     #[serde(default)]
     pub recovery: RecoveryStatus,
+    #[serde(default)]
+    pub preparations: Vec<crate::Preparation>,
 }
 
 /// Lightweight polling data. The project arrays are cloned only by `snapshot`.
@@ -224,6 +289,8 @@ pub struct EngineStatus {
     pub dirty: bool,
     #[serde(default)]
     pub recovery: RecoveryStatus,
+    #[serde(default)]
+    pub preparations: Vec<crate::Preparation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -278,6 +345,12 @@ pub(crate) struct State {
     /// Project revision at the start of each media job that replaces the project.
     pub media_guards: HashMap<String, MediaGuard>,
     pub save_gate: Arc<Mutex<()>>,
+    /// Model store and selection file. Separate from the helper config.
+    pub model_config: crate::ModelConfig,
+    /// Recent one-link preparations, newest last.
+    pub preparations: Vec<crate::Preparation>,
+    /// Cancel flags of running preparation workers.
+    pub preparation_controls: HashMap<String, Arc<AtomicBool>>,
     project_path: Option<String>,
     last_clock: Instant,
     precise_position_ms: f64,
@@ -335,6 +408,7 @@ impl State {
                 .as_ref()
                 .map(Recovery::status)
                 .unwrap_or_default(),
+            preparations: self.preparations.clone(),
         }
     }
 
@@ -355,6 +429,7 @@ impl State {
                 .as_ref()
                 .map(Recovery::status)
                 .unwrap_or_default(),
+            preparations: self.preparations.clone(),
         }
     }
 
@@ -488,6 +563,14 @@ impl Engine {
             recovery: None,
             media_guards: HashMap::new(),
             save_gate: Arc::new(Mutex::new(())),
+            // Hosts choose the model store. An unconfigured engine finds no
+            // models and writes no selection file.
+            model_config: crate::ModelConfig {
+                skip_shared_roots: true,
+                ..crate::ModelConfig::default()
+            },
+            preparations: Vec::new(),
+            preparation_controls: HashMap::new(),
             project_path: None,
             last_clock: Instant::now(),
             precise_position_ms: 0.0,
@@ -509,6 +592,12 @@ impl Engine {
     /// Configure the installed helper and storage location during process setup.
     pub fn with_helper_config(self, config: HelperConfig) -> Self {
         self.lock().helper_config = config;
+        self
+    }
+
+    /// Configure the model store, selection file, and extra search roots.
+    pub fn with_model_config(self, config: crate::ModelConfig) -> Self {
+        self.lock().model_config = config;
         self
     }
 
@@ -639,7 +728,71 @@ impl Engine {
                 let settings = Settings::load(path)?;
                 self.execute(Command::UpdateSettings { settings })
             }
-            Command::StartJob { request } => self.start_job(request),
+            Command::StartJob { request } => self.start_job(self.resolve_job_model(request)?),
+            Command::ListModels => {
+                let config = self.lock().model_config.clone();
+                crate::models::report(&config)
+            }
+            Command::SelectModel { role, path } => {
+                let config = self.lock().model_config.clone();
+                let model = crate::models::select(&config, role, std::path::Path::new(&path))?;
+                Ok(json!({"selected": model}))
+            }
+            Command::AddModelRoot { path } => {
+                let config = self.lock().model_config.clone();
+                let root = crate::models::add_root(&config, std::path::Path::new(&path))?;
+                Ok(json!({"root": root}))
+            }
+            Command::PlanPreparation {
+                url,
+                input_path,
+                asr_model,
+            } => self.plan_preparation(&crate::PrepareOptions {
+                url,
+                input_path,
+                asr_model,
+                ..crate::PrepareOptions::default()
+            }),
+            Command::PrepareSource {
+                url,
+                input_path,
+                asr_model,
+                language,
+                allow_model_download,
+                install_dependencies,
+                allow_partial,
+                reuse_results,
+                discard_unsaved,
+            } => self.prepare_source(crate::PrepareOptions {
+                url,
+                input_path,
+                asr_model,
+                language,
+                allow_model_download,
+                install_dependencies,
+                allow_partial,
+                reuse_results,
+                discard_unsaved,
+            }),
+            Command::CancelPreparation { id } => self.cancel_preparation(&id),
+            Command::RetryPreparation {
+                id,
+                asr_model,
+                allow_model_download,
+                install_dependencies,
+                allow_partial,
+                discard_unsaved,
+            } => self.retry_preparation(
+                &id,
+                crate::PrepareOptions {
+                    asr_model,
+                    allow_model_download,
+                    install_dependencies,
+                    allow_partial,
+                    discard_unsaved,
+                    ..crate::PrepareOptions::default()
+                },
+            ),
             Command::CancelJob { id } => self.cancel_job(&id),
             Command::ListRecovery => Ok(json!({
                 "status": self.recovery_status(),
@@ -863,6 +1016,65 @@ impl Engine {
         chat_buckets(&state.project, bucket_ms, state.settings.chat_delay_ms)
     }
 
+    /// Fill an empty model_path for transcription and audio classes with the
+    /// selected or discovered local model. The requested ASR family is kept:
+    /// a Parakeet request never runs Cohere weights. Without a local model and
+    /// without download consent, fail before starting any helper.
+    fn resolve_job_model(&self, mut request: JobRequest) -> Result<JobRequest, CoreError> {
+        use crate::{HelperOperation, ModelRole};
+        let role = match request.operation {
+            HelperOperation::Transcribe if request.transcript_mode.is_none() => ModelRole::Asr,
+            HelperOperation::Classify => ModelRole::AudioClasses,
+            _ => return Ok(request),
+        };
+        // start_job reports a missing source first.
+        if request
+            .model_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+            || self.lock().project.duration_ms == 0
+        {
+            return Ok(request);
+        }
+        let config = self.lock().model_config.clone();
+        let requested = match role {
+            ModelRole::Asr => request.model.as_deref(),
+            ModelRole::AudioClasses => None,
+        };
+        let resolution = crate::models::resolve(&config, role, requested)?;
+        if let Some(model) = resolution.model {
+            request.model_path = Some(model.path.to_string_lossy().into_owned());
+            if role == ModelRole::Asr {
+                request.model = Some(model.family);
+            }
+            return Ok(request);
+        }
+        if request.allow_model_download || config.app_dir.is_none() {
+            // The Python adapter may fetch weights after consent. An engine
+            // without a model store leaves provisioning to the helper.
+            return Ok(request);
+        }
+        let mut error = CoreError::new(
+            ErrorCode::NotFound,
+            match resolution.downloads.first() {
+                Some(model) => format!(
+                    "model_not_provisioned: {} is not installed. Open Setup to download it ({} MB, {}), or select a local model.",
+                    model.name,
+                    model.bytes / 1_000_000,
+                    model.license
+                ),
+                None => "model_not_provisioned: no local model is installed. Select a local model."
+                    .into(),
+            },
+        );
+        error.details = Some(json!({
+            "reason": "model_not_provisioned",
+            "role": role,
+            "downloads": resolution.downloads,
+        }));
+        Err(error)
+    }
+
     pub fn command_discovery() -> Value {
         let entries = [
             (
@@ -1031,6 +1243,41 @@ impl Engine {
                 "cancel_job",
                 "Cancel a running helper process",
                 json!({"command":"cancel_job","id":"job-id"}),
+            ),
+            (
+                "prepare_source",
+                "One link to a ready source: playable media, replay chat, waveform, word-timed transcript (native GGUF), YAMNet class bands, and chat graphs. Checks dependencies and models first; stops with status needs_setup and a setup list (sizes, licenses) unless install_dependencies or allow_model_download consent is given. Reuses completed results for the same link, media, and model. Poll get_status preparations",
+                json!({"command":"prepare_source","url":"https://www.twitch.tv/videos/123456789","asr_model":"auto","allow_model_download":false,"install_dependencies":false}),
+            ),
+            (
+                "plan_preparation",
+                "Report the dependencies and models prepare_source needs, without starting work or downloading",
+                json!({"command":"plan_preparation","url":"https://www.youtube.com/watch?v=VIDEO"}),
+            ),
+            (
+                "retry_preparation",
+                "Run the unfinished stages of a preparation on the same source, optionally with added consent",
+                json!({"command":"retry_preparation","id":"preparation-id","allow_model_download":true}),
+            ),
+            (
+                "cancel_preparation",
+                "Cancel a running preparation and its jobs",
+                json!({"command":"cancel_preparation","id":"preparation-id"}),
+            ),
+            (
+                "list_models",
+                "List local model roots, validated models, the download catalog with sizes and licenses, and the selected models",
+                json!({"command":"list_models"}),
+            ),
+            (
+                "select_model",
+                "Validate and select a local GGUF ASR file or YAMNet SavedModel folder",
+                json!({"command":"select_model","role":"asr","path":"/path/cohere-transcribe-2.0-nano-Q8_0.gguf"}),
+            ),
+            (
+                "add_model_root",
+                "Add a local folder to the bounded model search roots",
+                json!({"command":"add_model_root","path":"/path/models"}),
             ),
             (
                 "list_recovery",

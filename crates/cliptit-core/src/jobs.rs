@@ -164,7 +164,7 @@ impl JobRequest {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
     }
 
-    fn validate(&self) -> Result<(), CoreError> {
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
         if matches!(
             self.operation,
             HelperOperation::DownloadVod | HelperOperation::DownloadChat
@@ -457,6 +457,41 @@ impl Engine {
             },
         )?;
         Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
+    }
+
+    /// Apply a completed earlier artifact to the active source. The caller
+    /// matched the artifact to this media and model. `source` fences the
+    /// source identity and generation; None replaces the project (media).
+    pub(crate) fn apply_reused_artifact(
+        &self,
+        path: &Path,
+        kind: &str,
+        source: Option<(&str, u64)>,
+        discard_unsaved: bool,
+    ) -> Result<Option<ChatResult>, CoreError> {
+        let mut artifact: Artifact = serde_json::from_value(read_json(path, MAX_PROJECT_BYTES)?)?;
+        if artifact.kind != kind || artifact.error.is_some() {
+            return Err(CoreError::validation(format!(
+                "{} is not a completed {kind} artifact",
+                path.display()
+            )));
+        }
+        let (source_id, generation) = match source {
+            Some((id, generation)) => (id.to_string(), generation),
+            None => {
+                let state = self.lock();
+                (state.project.id.clone(), state.generation)
+            }
+        };
+        artifact.source_id = source_id;
+        self.apply_artifact(
+            artifact,
+            ArtifactContext {
+                generation: Some(generation),
+                discard_unsaved,
+                ..ArtifactContext::default()
+            },
+        )
     }
 
     fn apply_artifact(
@@ -1082,14 +1117,21 @@ impl Engine {
         {
             let mut state = self.lock();
             state.jobs_shutdown = true;
-            for cancel in state.controls.values() {
+            for cancel in state
+                .controls
+                .values()
+                .chain(state.preparation_controls.values())
+            {
                 cancel.store(true, Ordering::Release);
             }
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             let state = self.lock();
-            if state.controls.is_empty() && !state.install_active {
+            if state.controls.is_empty()
+                && state.preparation_controls.is_empty()
+                && !state.install_active
+            {
                 return true;
             }
             drop(state);
