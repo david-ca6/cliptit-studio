@@ -10,14 +10,15 @@
 
 use crate::{
     ChatAnalyticsIndex, CoreError, Engine, ErrorCode, HelperOperation, JobRequest, JobStatus,
-    MAX_PROJECT_BYTES,
+    engine::State,
+    jobs::{JobFence, source_changed},
     models::{self, CatalogModel, ModelRole},
     persistence::{atomic_json, read_json},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -25,12 +26,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_KEPT_PREPARATIONS: usize = 20;
 const MAX_REUSE_SCAN_DIRS: usize = 1_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_CHECKPOINT: Duration = Duration::from_secs(5);
 const ALL_STAGES: [PrepareStage; 8] = [
     PrepareStage::Preflight,
     PrepareStage::Setup,
@@ -222,6 +224,10 @@ pub struct Preparation {
     pub models: Value,
     #[serde(default)]
     pub download: Option<DownloadState>,
+    /// Model downloads the user agreed to from a listed setup plan. None
+    /// means the caller's consent was not tied to a list.
+    #[serde(default)]
+    pub approved_downloads: Option<Vec<String>>,
     #[serde(default)]
     pub source_id: Option<String>,
     #[serde(default)]
@@ -268,6 +274,70 @@ struct SourceGuard {
     duration_ms: u64,
 }
 
+impl SourceGuard {
+    fn fence(&self) -> JobFence {
+        JobFence::Source {
+            source_id: self.source_id.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
+/// The project a preparation may replace, captured when the user started or
+/// retried it. Consent to discard covers this source, generation, and
+/// project revision, and the jobs running then. A later edit, a source
+/// replacement (even with the same id), or a new job is not covered.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceAuthorization {
+    pub source_id: String,
+    pub generation: u64,
+    pub project_revision: u64,
+    pub approved_jobs: HashSet<String>,
+}
+
+impl SourceAuthorization {
+    fn capture(state: &State) -> Self {
+        Self {
+            source_id: state.project.id.clone(),
+            generation: state.generation,
+            project_revision: state.project_revision,
+            approved_jobs: state.controls.keys().cloned().collect(),
+        }
+    }
+
+    /// Call with the state lock held, in the same critical section that
+    /// registers the job or replaces the project.
+    pub(crate) fn check(&self, state: &State) -> Result<(), CoreError> {
+        if state.project.id != self.source_id || state.generation != self.generation {
+            return Err(source_changed(
+                "The active source changed after this preparation started. Start a new preparation.",
+            ));
+        }
+        let reason = if state.project_revision != self.project_revision {
+            "The project was edited after this preparation started. Save or discard the edits, then retry."
+        } else if state
+            .controls
+            .keys()
+            .any(|id| !self.approved_jobs.contains(id))
+        {
+            "Another job started after this preparation started. Let it finish or cancel it, then retry."
+        } else {
+            return Ok(());
+        };
+        Err(CoreError::new(ErrorCode::Conflict, reason))
+    }
+}
+
+/// How a preparation worker begins.
+enum Start {
+    /// Replace the authorized project with the new media.
+    Replace(SourceAuthorization),
+    /// Continue on the exact source and generation the media stage made.
+    Resume(SourceGuard),
+    /// Check setup for the current choices and stop with the plan.
+    Plan,
+}
+
 /// Dependency feature, installable group, and the stage that needs it.
 #[derive(Clone, Debug, Default)]
 struct Needs {
@@ -287,6 +357,7 @@ impl Needs {
     fn report(&self) -> Value {
         let download_bytes: u64 = self.downloads.iter().map(|model| model.bytes).sum();
         json!({
+            "ready": self.is_empty(),
             "dependency_groups": self.groups,
             "missing_features": self.features,
             "blockers": self.blockers,
@@ -323,7 +394,7 @@ impl Engine {
         }
         let id = crate::model::random_id()?;
         let cancel = Arc::new(AtomicBool::new(false));
-        {
+        let authorization = {
             let mut state = self.lock();
             if state.jobs_shutdown {
                 return Err(CoreError::new(
@@ -341,8 +412,10 @@ impl Engine {
                     "A source preparation is already running. Cancel it or wait for it to finish.",
                 ));
             }
-            // The new media replaces the project. Ask before any work starts.
+            // The new media replaces the project. Ask before any work starts,
+            // and bind that answer to the project as it is now.
             state.unsaved_work_guard(options.discard_unsaved)?;
+            let authorization = SourceAuthorization::capture(&state);
             let stages = ALL_STAGES
                 .into_iter()
                 .map(|stage| PreparationStageState {
@@ -362,6 +435,7 @@ impl Engine {
                 setup: None,
                 models: Value::Null,
                 download: None,
+                approved_downloads: None,
                 source_id: None,
                 generation: None,
                 started_at_ms: now_ms(),
@@ -378,20 +452,26 @@ impl Engine {
                 .preparation_controls
                 .insert(id.clone(), cancel.clone());
             state.revision = state.revision.wrapping_add(1);
-        }
-        self.spawn_preparation(id.clone(), cancel, false);
+            authorization
+        };
+        self.spawn_preparation(id.clone(), cancel, Start::Replace(authorization));
         Ok(json!({"preparation_id": id}))
     }
 
     /// Run the remaining stages of a finished preparation. A preparation whose
     /// media is ready resumes on the same source only; otherwise it restarts.
+    /// `plan_only` checks setup for the new choices and stops with the plan.
     pub(crate) fn retry_preparation(
         &self,
         id: &str,
         consent: PrepareOptions,
+        plan_only: bool,
     ) -> Result<Value, CoreError> {
+        if let Some(model) = &consent.asr_model {
+            models::asr_candidates(Some(model))?;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        let resume = {
+        let start = {
             let mut state = self.lock();
             if state.jobs_shutdown {
                 return Err(CoreError::new(
@@ -409,42 +489,83 @@ impl Engine {
                     "A source preparation is already running",
                 ));
             }
-            let project_id = state.project.id.clone();
-            let generation = state.generation;
             let dirty_guard = state.unsaved_work_guard(consent.discard_unsaved);
+            // Bound to the project as it is now, under the same lock.
+            let authorization = SourceAuthorization::capture(&state);
+            let current = (
+                state.project.id.clone(),
+                state.generation,
+                state.project.media_path.clone(),
+                state.project.duration_ms,
+            );
             let preparation = state
                 .preparations
                 .iter_mut()
                 .find(|preparation| preparation.id == id)
                 .ok_or_else(|| {
-                    CoreError::new(ErrorCode::NotFound, format!("No preparation found: {id}"))
+                    CoreError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "No preparation found: {id}. Preparations live only in the process that started them; run prepare_source again with the same link to reuse completed results."
+                        ),
+                    )
                 })?;
             let media_ready = preparation
                 .stage(PrepareStage::Media)
                 .is_some_and(|stage| stage.status.done());
-            let resume = media_ready
-                && preparation.source_id.as_deref() == Some(project_id.as_str())
-                && preparation.generation == Some(generation);
-            if media_ready && !resume {
+            let resume = match (media_ready, &current) {
+                (true, (source_id, generation, Some(media_path), duration_ms))
+                    if preparation.source_id.as_deref() == Some(source_id.as_str())
+                        && preparation.generation == Some(*generation)
+                        && *duration_ms > 0 =>
+                {
+                    Some(SourceGuard {
+                        source_id: source_id.clone(),
+                        generation: *generation,
+                        media_path: media_path.clone(),
+                        duration_ms: *duration_ms,
+                    })
+                }
+                _ => None,
+            };
+            if media_ready && resume.is_none() {
                 return Err(CoreError::new(
                     ErrorCode::Conflict,
                     "The active source changed since this preparation. Start a new preparation for that link.",
                 ));
             }
-            if !resume {
+            if resume.is_none() && !plan_only {
                 dirty_guard?;
             }
+            let listed: Option<Vec<String>> = preparation.setup.as_ref().map(|setup| {
+                setup["model_downloads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|model| model["id"].as_str().map(String::from))
+                    .collect()
+            });
             let options = &mut preparation.options;
-            options.allow_model_download |= consent.allow_model_download;
-            options.install_dependencies |= consent.install_dependencies;
-            options.allow_partial |= consent.allow_partial;
-            options.discard_unsaved = consent.discard_unsaved;
-            if consent.asr_model.is_some() {
-                models::asr_candidates(consent.asr_model.as_deref())?;
-                options.asr_model = consent.asr_model;
+            // A new model choice withdraws download consent given for the old plan.
+            if consent.asr_model.is_some() && consent.asr_model != options.asr_model {
+                options.asr_model = consent.asr_model.clone();
+                options.allow_model_download = false;
+                preparation.approved_downloads = None;
             }
+            if !plan_only {
+                if consent.allow_model_download {
+                    // Consent covers the downloads the last plan listed.
+                    options.allow_model_download = true;
+                    preparation.approved_downloads = listed;
+                }
+                options.install_dependencies |= consent.install_dependencies;
+                options.allow_partial |= consent.allow_partial;
+            }
+            options.discard_unsaved = consent.discard_unsaved;
             for stage in &mut preparation.stages {
-                if !(stage.status.done() || (resume && stage.stage == PrepareStage::Media)) {
+                if !(stage.status.done()
+                    || (resume.is_some() && stage.stage == PrepareStage::Media))
+                {
                     stage.status = StageStatus::Pending;
                     stage.error = None;
                     stage.message.clear();
@@ -456,13 +577,22 @@ impl Engine {
             preparation.setup = None;
             preparation.finished_at_ms = None;
             preparation.summary = None;
-            preparation.message = "Retrying the remaining stages".into();
+            preparation.message = if plan_only {
+                "Checking setup for the new choices".into()
+            } else {
+                "Retrying the remaining stages".into()
+            };
             state.preparation_controls.insert(id.into(), cancel.clone());
             state.revision = state.revision.wrapping_add(1);
-            resume
+            match (plan_only, resume) {
+                (true, _) => Start::Plan,
+                (false, Some(guard)) => Start::Resume(guard),
+                (false, None) => Start::Replace(authorization),
+            }
         };
-        self.spawn_preparation(id.into(), cancel, resume);
-        Ok(json!({"preparation_id": id, "resumed": resume}))
+        let resumed = matches!(start, Start::Resume(_));
+        self.spawn_preparation(id.into(), cancel, start);
+        Ok(json!({"preparation_id": id, "resumed": resumed, "plan_only": plan_only}))
     }
 
     pub(crate) fn cancel_preparation(&self, id: &str) -> Result<Value, CoreError> {
@@ -486,21 +616,28 @@ impl Engine {
         }))
     }
 
-    fn spawn_preparation(&self, id: String, cancel: Arc<AtomicBool>, resume: bool) {
+    fn spawn_preparation(&self, id: String, cancel: Arc<AtomicBool>, start: Start) {
         let engine = self.clone();
         let worker_id = id.clone();
+        let worker_cancel = cancel.clone();
         let spawned = thread::Builder::new()
             .name(format!("cliptit-prepare-{id}"))
             .spawn(move || {
-                let outcome = engine.run_preparation(&worker_id, &cancel, resume);
-                engine.finish_preparation(&worker_id, &cancel, outcome);
+                let outcome = engine.run_preparation(&worker_id, &worker_cancel, start);
+                engine.finish_preparation(&worker_id, &worker_cancel, outcome);
             });
         if let Err(error) = spawned {
-            self.finish_preparation(&id, &AtomicBool::new(false), Err(error.into()));
+            self.finish_preparation(&id, &cancel, Err(error.into()));
         }
     }
 
+    /// Change a preparation and write its record durably.
     fn update_preparation(&self, id: &str, change: impl FnOnce(&mut Preparation)) {
+        self.change_preparation(id, change, true);
+    }
+
+    /// Change a preparation in memory, and on disk only when `persist`.
+    fn change_preparation(&self, id: &str, change: impl FnOnce(&mut Preparation), persist: bool) {
         let record = {
             let mut state = self.lock();
             let Some(preparation) = state
@@ -511,11 +648,20 @@ impl Engine {
                 return;
             };
             change(preparation);
-            let record = preparation.clone();
             state.revision = state.revision.wrapping_add(1);
+            if !persist {
+                return;
+            }
+            let record = state
+                .preparations
+                .iter()
+                .find(|preparation| preparation.id == id)
+                .cloned();
             (record, state.helper_config.work_dir.clone())
         };
-        persist_record(&record.1, &record.0);
+        if let (Some(record), work_dir) = record {
+            persist_record(&work_dir, &record);
+        }
     }
 
     fn set_stage(
@@ -666,16 +812,32 @@ impl Engine {
         &self,
         id: &str,
         cancel: &AtomicBool,
-        resume: bool,
+        start: Start,
     ) -> Result<PreparationStatus, CoreError> {
-        let options = self
+        let (options, approved_downloads) = self
             .lock()
             .preparations
             .iter()
             .find(|preparation| preparation.id == id)
-            .map(|preparation| preparation.options.clone())
+            .map(|preparation| {
+                (
+                    preparation.options.clone(),
+                    preparation.approved_downloads.clone(),
+                )
+            })
             .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "Preparation disappeared"))?;
-        let mut guard = if resume { self.current_guard() } else { None };
+        let (mut guard, authorization, plan_only) = match start {
+            Start::Replace(authorization) => (None, Some(authorization), false),
+            Start::Resume(guard) => (Some(guard), None, false),
+            Start::Plan => (None, None, true),
+        };
+        // Download consent covers only the models the user saw listed.
+        let approved = |model: &CatalogModel| {
+            options.allow_model_download
+                && approved_downloads
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| id == model.id))
+        };
         let pending: Vec<PrepareStage> = self
             .lock()
             .preparations
@@ -699,19 +861,29 @@ impl Engine {
         );
         let (mut needs, mut resolved) = self.preflight(&options, &pending, cancel)?;
         let consented = (needs.groups.is_empty() || options.install_dependencies)
-            && (needs.downloads.is_empty() || options.allow_model_download);
-        if !needs.is_empty() && !(consented && needs.blockers.is_empty()) && !options.allow_partial
+            && needs.downloads.iter().all(approved);
+        if plan_only
+            || (!needs.is_empty()
+                && !(consented && needs.blockers.is_empty())
+                && !options.allow_partial)
         {
             let report = needs.report();
+            let ready = needs.is_empty();
             self.update_preparation(id, |preparation| {
                 preparation.setup = Some(report);
                 preparation.models = resolved;
                 let state = preparation.stage_mut(PrepareStage::Preflight);
-                state.status = StageStatus::Warning;
-                state.message = "Setup is required before preparation can start".into();
+                if ready {
+                    state.status = StageStatus::Succeeded;
+                    state.message = "Dependencies and models are ready".into();
+                } else {
+                    state.status = StageStatus::Warning;
+                    state.message = "Setup is required before preparation can start".into();
+                }
             });
             return Ok(PreparationStatus::NeedsSetup);
         }
+        self.check_authorization(authorization.as_ref())?;
         self.update_preparation(id, |preparation| {
             preparation.models = resolved.clone();
             preparation.setup = (!needs.is_empty()).then(|| needs.report());
@@ -723,9 +895,15 @@ impl Engine {
                 "Some items are missing".into()
             };
         });
-        // Setup: only consented installs and downloads.
+        // Setup: only consented installs and listed, approved downloads.
         let install = options.install_dependencies && !needs.groups.is_empty();
-        let download = options.allow_model_download && !needs.downloads.is_empty();
+        let downloads: Vec<CatalogModel> = needs
+            .downloads
+            .iter()
+            .filter(|model| approved(model))
+            .copied()
+            .collect();
+        let download = !downloads.is_empty();
         if install || download {
             self.set_stage(
                 id,
@@ -745,16 +923,20 @@ impl Engine {
                         StageStatus::Running,
                         format!("Installing the {group} dependency group"),
                     );
-                    if let Err(error) = self.install_dependencies_cancellable(group, cancel) {
-                        if self.stopped(cancel) {
-                            return Err(cancelled());
-                        }
-                        problems.push(format!("{group}: {}", error.message));
+                    let outcome = self.install_dependencies_cancellable(group, cancel);
+                    if self.stopped(cancel) {
+                        return Err(cancelled());
+                    }
+                    match outcome {
+                        // An Ok report can still list manual steps or a failed
+                        // check. Keep them; the fresh preflight below decides.
+                        Ok(report) => problems.extend(install_problems(group, &report)),
+                        Err(error) => problems.push(format!("{group}: {}", error.message)),
                     }
                 }
             }
             if download {
-                for model in needs.downloads.clone() {
+                for model in downloads {
                     if self.stopped(cancel) {
                         return Err(cancelled());
                     }
@@ -818,8 +1000,9 @@ impl Engine {
                 },
             );
         }
+        self.check_authorization(authorization.as_ref())?;
         // Media replaces the project; everything later targets that source.
-        if guard.is_none() {
+        if let Some(authorization) = &authorization {
             if let Some(reason) = needs.blocked_stages.get(&PrepareStage::Media) {
                 self.fail_stage(
                     id,
@@ -829,9 +1012,11 @@ impl Engine {
                 );
                 return Ok(PreparationStatus::Failed);
             }
-            guard = Some(self.prepare_media(id, &options, cancel)?);
+            guard = Some(self.prepare_media(id, &options, authorization, cancel)?);
         }
-        let guard = guard.expect("A media source exists after the media stage");
+        let guard = guard.ok_or_else(|| {
+            CoreError::new(ErrorCode::Conflict, "No prepared source to continue on")
+        })?;
         self.update_preparation(id, |preparation| {
             preparation.source_id = Some(guard.source_id.clone());
             preparation.generation = Some(guard.generation);
@@ -868,26 +1053,41 @@ impl Engine {
             (state.model_config.clone(), state.helper_config.clone())
         };
         let mut last = 0_u64;
+        let mut checkpoint: Option<Instant> = None;
         let mut progress = |bytes: u64| {
             if bytes == last {
                 return;
             }
             last = bytes;
-            self.update_preparation(id, |preparation| {
-                preparation.download = Some(DownloadState {
-                    model_id: model.id.into(),
-                    bytes,
-                    total_bytes: model.bytes,
-                });
-            });
+            // Progress is live in memory. The record on disk is a bounded
+            // checkpoint; the final setup transition is written durably.
+            let persist = checkpoint.is_none_or(|at| at.elapsed() >= PROGRESS_CHECKPOINT);
+            if persist {
+                checkpoint = Some(Instant::now());
+            }
+            self.change_preparation(
+                id,
+                |preparation| {
+                    preparation.download = Some(DownloadState {
+                        model_id: model.id.into(),
+                        bytes,
+                        total_bytes: model.bytes,
+                    });
+                },
+                persist,
+            );
         };
         let stopped = || self.stopped(cancel);
         models::provision(&model_config, &helpers, model, &stopped, &mut progress).map(|_| ())
     }
 
-    /// The active source, when it has media. Used to resume and to verify.
-    fn current_guard(&self) -> Option<SourceGuard> {
+    /// The active source, only when it is exactly this source and
+    /// generation and it has media.
+    fn guard_for(&self, source_id: &str, generation: u64) -> Option<SourceGuard> {
         let state = self.lock();
+        if state.project.id != source_id || state.generation != generation {
+            return None;
+        }
         let media_path = state.project.media_path.clone()?;
         (state.project.duration_ms > 0).then(|| SourceGuard {
             source_id: state.project.id.clone(),
@@ -895,6 +1095,17 @@ impl Engine {
             media_path,
             duration_ms: state.project.duration_ms,
         })
+    }
+
+    /// Stop before more work when the authorized project changed.
+    fn check_authorization(
+        &self,
+        authorization: Option<&SourceAuthorization>,
+    ) -> Result<(), CoreError> {
+        match authorization {
+            Some(authorization) => authorization.check(&self.lock()),
+            None => Ok(()),
+        }
     }
 
     fn guard_holds(&self, guard: &SourceGuard) -> bool {
@@ -906,8 +1117,11 @@ impl Engine {
         &self,
         id: &str,
         options: &PrepareOptions,
+        authorization: &SourceAuthorization,
         cancel: &AtomicBool,
     ) -> Result<SourceGuard, CoreError> {
+        let fence = JobFence::Replace(authorization.clone());
+        let stale = || source_changed("Another source became active before preparation continued");
         let work_dir = self.lock().helper_config.work_dir.clone();
         let want = match (&options.url, &options.input_path) {
             (Some(url), _) => Want::url(url),
@@ -919,20 +1133,38 @@ impl Engine {
                 if self.stopped(cancel) {
                     return Err(cancelled());
                 }
-                if self
-                    .apply_reused_artifact(&artifact, "media", None, options.discard_unsaved)
-                    .is_ok()
-                {
-                    let guard = self.current_guard().ok_or_else(|| {
-                        CoreError::new(ErrorCode::Conflict, "The reused media is not active")
-                    })?;
-                    self.update_preparation(id, |preparation| {
-                        let state = preparation.stage_mut(PrepareStage::Media);
-                        state.status = StageStatus::Reused;
-                        state.reused_artifact = Some(artifact.to_string_lossy().into_owned());
-                        state.message = "Reused the media downloaded earlier for this link".into();
-                    });
-                    return Ok(guard);
+                match self.apply_reused_artifact(
+                    &artifact,
+                    "media",
+                    &fence,
+                    options.discard_unsaved,
+                    cancel,
+                ) {
+                    Ok(applied) => {
+                        let guard = self
+                            .guard_for(&applied.source_id, applied.generation)
+                            .ok_or_else(stale)?;
+                        self.update_preparation(id, |preparation| {
+                            let state = preparation.stage_mut(PrepareStage::Media);
+                            state.status = StageStatus::Reused;
+                            state.reused_artifact = Some(artifact.to_string_lossy().into_owned());
+                            state.message =
+                                "Reused the media downloaded earlier for this link".into();
+                        });
+                        return Ok(guard);
+                    }
+                    Err(_) if self.stopped(cancel) => return Err(cancelled()),
+                    // The project changed after consent: never fall through to a download.
+                    Err(error) if error.code == ErrorCode::Conflict => {
+                        self.fail_stage(
+                            id,
+                            PrepareStage::Media,
+                            StageStatus::Failed,
+                            error.clone(),
+                        );
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -945,7 +1177,7 @@ impl Engine {
         request.input_path = options.input_path.clone();
         request.discard_unsaved = options.discard_unsaved;
         self.set_stage(id, PrepareStage::Media, StageStatus::Running, "Starting");
-        let job_id = match self.start_job(request) {
+        let job_id = match self.start_job_fenced(request, Some(fence)) {
             Ok(value) => value["job_id"].as_str().unwrap_or_default().to_string(),
             Err(error) => {
                 self.fail_stage(id, PrepareStage::Media, StageStatus::Failed, error.clone());
@@ -964,28 +1196,18 @@ impl Engine {
             .cloned();
         match (statuses.first().copied(), job) {
             (Some(JobStatus::Succeeded), Some(job)) => {
-                let guard = self.current_guard();
-                // The finished media must still be the active project.
-                let artifact_media = job.artifact_path.as_deref().and_then(|path| {
-                    read_json(Path::new(path), MAX_PROJECT_BYTES)
-                        .ok()
-                        .and_then(|value| value["data"]["media_path"].as_str().map(String::from))
-                        .and_then(|path| fs::canonicalize(path).ok())
-                });
+                // The source this job created must still be the active project.
+                let guard = job
+                    .result_source
+                    .as_ref()
+                    .and_then(|(source_id, generation)| self.guard_for(source_id, *generation));
                 match guard {
-                    Some(guard)
-                        if artifact_media
-                            .as_ref()
-                            .is_some_and(|path| Path::new(&guard.media_path) == path) =>
-                    {
+                    Some(guard) => {
                         self.set_stage(id, PrepareStage::Media, StageStatus::Succeeded, "Ready");
                         Ok(guard)
                     }
-                    _ => {
-                        let error = CoreError::new(
-                            ErrorCode::Conflict,
-                            "Another source became active before preparation continued",
-                        );
+                    None => {
+                        let error = stale();
                         self.fail_stage(
                             id,
                             PrepareStage::Media,
@@ -1049,8 +1271,7 @@ impl Engine {
                 break;
             }
             if !self.guard_holds(guard) {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
+                return Err(source_changed(
                     "The active source changed during preparation",
                 ));
             }
@@ -1084,15 +1305,26 @@ impl Engine {
                 let want = Want::analysis(guard, &request);
                 let mut reused = false;
                 for artifact in find_reusable(&work_dir, stage, &want) {
-                    if !self.guard_holds(guard) {
-                        break;
+                    // Never fall through to a new job after a cancel or a
+                    // source change.
+                    if self.stopped(cancel) {
+                        return Err(cancelled());
                     }
-                    match self.apply_reused_artifact(
-                        &artifact,
-                        stage.artifact_kind(),
-                        Some((&guard.source_id, guard.generation)),
-                        false,
-                    ) {
+                    if !self.guard_holds(guard) {
+                        return Err(source_changed(
+                            "The active source changed during preparation",
+                        ));
+                    }
+                    match self
+                        .apply_reused_artifact(
+                            &artifact,
+                            stage.artifact_kind(),
+                            &guard.fence(),
+                            false,
+                            cancel,
+                        )
+                        .map(|applied| applied.chat)
+                    {
                         Ok(chat) if chat.as_ref().is_none_or(|chat| chat.message_count > 0) => {
                             self.update_preparation(id, |preparation| {
                                 let state = preparation.stage_mut(stage);
@@ -1116,24 +1348,19 @@ impl Engine {
                 if reused {
                     continue;
                 }
+                if self.stopped(cancel) {
+                    return Err(cancelled());
+                }
+                if !self.guard_holds(guard) {
+                    return Err(source_changed(
+                        "The active source changed during preparation",
+                    ));
+                }
             }
-            match self.start_job(request) {
+            // Registration checks the source and generation under its lock.
+            match self.start_job_fenced(request, Some(guard.fence())) {
                 Ok(value) => {
                     let job_id = value["job_id"].as_str().unwrap_or_default().to_string();
-                    // A job registered on another source is stale. Stop it.
-                    let source = self
-                        .lock()
-                        .jobs
-                        .iter()
-                        .find(|job| job.id == job_id)
-                        .map(|job| job.source_id.clone());
-                    if source.as_deref() != Some(guard.source_id.as_str()) {
-                        let _ = self.cancel_job(&job_id);
-                        return Err(CoreError::new(
-                            ErrorCode::Conflict,
-                            "The active source changed during preparation",
-                        ));
-                    }
                     self.update_preparation(id, |preparation| {
                         let state = preparation.stage_mut(stage);
                         state.status = StageStatus::Running;
@@ -1146,6 +1373,13 @@ impl Engine {
                         };
                     });
                     running.push((stage, job_id));
+                }
+                Err(error) if error.code == ErrorCode::Conflict && !self.guard_holds(guard) => {
+                    self.fail_stage(id, stage, StageStatus::Failed, error.clone());
+                    for (_, job_id) in &running {
+                        let _ = self.cancel_job(job_id);
+                    }
+                    return Err(error);
                 }
                 Err(error) => self.fail_stage(id, stage, StageStatus::Failed, error),
             }
@@ -1192,8 +1426,7 @@ impl Engine {
             return Err(cancelled());
         }
         if !self.guard_holds(guard) {
-            return Err(CoreError::new(
-                ErrorCode::Conflict,
+            return Err(source_changed(
                 "The active source changed during preparation",
             ));
         }
@@ -1204,8 +1437,7 @@ impl Engine {
         let summary = {
             let state = self.lock();
             if state.project.id != guard.source_id || state.generation != guard.generation {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
+                return Err(source_changed(
                     "The active source changed during preparation",
                 ));
             }
@@ -1283,18 +1515,29 @@ impl Engine {
         }
     }
 
+    /// Publish the terminal status and release this run's cancel control in
+    /// one critical section. A retry can start only after the status is
+    /// terminal, and the identity check never removes a newer run's control.
     fn finish_preparation(
         &self,
         id: &str,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         outcome: Result<PreparationStatus, CoreError>,
     ) {
         let stopped = cancel.load(Ordering::Acquire);
-        self.update_preparation(id, |preparation| {
+        let finish = |preparation: &mut Preparation| {
             let (status, error) = match outcome {
                 Ok(status) => (status, None),
                 Err(_) if stopped => (PreparationStatus::Cancelled, None),
-                Err(error) if error.code == ErrorCode::Conflict => {
+                // Only a changed source or generation makes it stale. Other
+                // conflicts (an install, a helper change, unsaved edits) keep
+                // their actionable message as a failure.
+                Err(error)
+                    if error
+                        .details
+                        .as_ref()
+                        .is_some_and(|details| details["reason"] == "source_changed") =>
+                {
                     (PreparationStatus::Stale, Some(error))
                 }
                 Err(error) => (PreparationStatus::Failed, Some(error)),
@@ -1313,8 +1556,15 @@ impl Engine {
             preparation.download = None;
             preparation.status = status;
             preparation.finished_at_ms = Some(now_ms());
+            let plan_ready = preparation
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup["ready"] == true);
             preparation.message = match (status, &error) {
                 (_, Some(error)) => error.message.clone(),
+                (PreparationStatus::NeedsSetup, _) if plan_ready => {
+                    "Nothing to install for these choices. Continue to prepare the source.".into()
+                }
                 (PreparationStatus::NeedsSetup, _) => {
                     "Setup is required. Review the missing items and allow the downloads to continue."
                         .into()
@@ -1327,9 +1577,54 @@ impl Engine {
                 (PreparationStatus::Cancelled, _) => "Preparation cancelled".into(),
                 _ => "Preparation stopped".into(),
             };
-        });
-        self.lock().preparation_controls.remove(id);
+        };
+        let record = {
+            let mut state = self.lock();
+            let record = state
+                .preparations
+                .iter_mut()
+                .find(|preparation| preparation.id == id)
+                .map(|preparation| {
+                    finish(preparation);
+                    preparation.clone()
+                });
+            if state
+                .preparation_controls
+                .get(id)
+                .is_some_and(|control| Arc::ptr_eq(control, cancel))
+            {
+                state.preparation_controls.remove(id);
+            }
+            state.revision = state.revision.wrapping_add(1);
+            record.map(|record| (record, state.helper_config.work_dir.clone()))
+        };
+        if let Some((record, work_dir)) = record {
+            persist_record(&work_dir, &record);
+        }
     }
+}
+
+/// Manual steps and setup check failures an installer report carries.
+fn install_problems(group: &str, report: &Value) -> Vec<String> {
+    let mut problems: Vec<String> = report["install"]["manual_steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|step| format!("{group}: {step}"))
+        .collect();
+    if report["install"]["status"] == "incomplete" && problems.is_empty() {
+        problems.push(format!("{group}: the installation is incomplete"));
+    }
+    let check = &report["setup_check"];
+    if !check.is_null() && check["status"] != "succeeded" {
+        problems.push(format!(
+            "{group}: the setup check after installing {}: {}",
+            check["status"].as_str().unwrap_or("failed"),
+            check["error"]["message"].as_str().unwrap_or("no details")
+        ));
+    }
+    problems
 }
 
 fn validate_input(options: &PrepareOptions) -> Result<(), CoreError> {
@@ -1390,6 +1685,8 @@ struct Want {
     duration_ms: Option<u64>,
     model_path: Option<String>,
     language: Option<String>,
+    revision: Option<String>,
+    transcript_mode: Option<String>,
 }
 
 impl Want {
@@ -1414,6 +1711,8 @@ impl Want {
             duration_ms: Some(guard.duration_ms),
             model_path: request.model_path.clone(),
             language: request.language.clone(),
+            revision: request.revision.clone(),
+            transcript_mode: request.transcript_mode.clone(),
         }
     }
 }
@@ -1462,6 +1761,39 @@ fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// The newest change in a model file or model directory. A SavedModel
+/// directory keeps its own time when `saved_model.pb` or a variables file is
+/// rewritten in place, so every file inside counts. None when the walk is
+/// unreadable or too large to prove.
+fn model_modified(path: &Path) -> Option<SystemTime> {
+    const MAX_MODEL_ENTRIES: usize = 10_000;
+    let mut newest = modified(path)?;
+    if !path.is_dir() {
+        return Some(newest);
+    }
+    let mut pending = vec![path.to_path_buf()];
+    let mut seen = 0_usize;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            seen += 1;
+            if seen > MAX_MODEL_ENTRIES {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            // Follow no links: a link could point anywhere.
+            if kind.is_symlink() {
+                continue;
+            }
+            newest = newest.max(entry.metadata().ok()?.modified().ok()?);
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Some(newest)
+}
+
 /// Completed artifacts in the job directory that match `want`, newest first.
 /// Matching uses the saved request: source link, media path and clock
 /// (duration), and model file. A media or model file changed after the
@@ -1484,11 +1816,15 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
         let matches = match stage {
             PrepareStage::Media => {
                 if let Some(url) = &want.url {
+                    // The media artifact names the downloaded file; that file
+                    // is the source proof. Older download requests may carry
+                    // an unrelated input_path from the source active then.
                     text("url").is_some_and(|value| &normalize_url(&value) == url)
-                        && text("input_path").is_none()
                         && media_unchanged_since(&artifact, written)
                 } else {
                     // A local probe: same file, unchanged since the probe.
+                    // The probe may name a playable proxy: it must exist and
+                    // be unchanged too.
                     want.input_path.is_some()
                         && text("input_path") == want.input_path
                         && text("url").is_none()
@@ -1497,12 +1833,15 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
                             .as_deref()
                             .and_then(|path| modified(Path::new(path)))
                             .is_some_and(|time| time <= written)
+                        && media_unchanged_since(&artifact, written)
                 }
             }
             PrepareStage::Chat => {
+                // A chat download with a message limit is intentionally partial.
                 want.url.is_some()
                     && text("url").map(|value| normalize_url(&value)) == want.url
                     && request["duration_ms"].as_u64() == want.duration_ms
+                    && request["limit"].is_null()
             }
             PrepareStage::Waveform | PrepareStage::Transcript | PrepareStage::AudioClasses => {
                 let media_unchanged = want
@@ -1518,13 +1857,16 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
                             && want
                                 .model_path
                                 .as_deref()
-                                .and_then(|path| modified(Path::new(path)))
+                                .and_then(|path| model_modified(Path::new(path)))
                                 .is_some_and(|time| time <= written)
                     }
                 };
                 let options_match = match stage {
                     PrepareStage::Transcript => {
-                        text("language") == want.language && request.get("chunk_ms").is_none()
+                        text("language") == want.language
+                            && text("revision") == want.revision
+                            && text("transcript_mode") == want.transcript_mode
+                            && request.get("chunk_ms").is_none()
                     }
                     PrepareStage::AudioClasses => request.get("threshold").is_none(),
                     _ => request.get("bucket_ms").is_none(),
@@ -1699,5 +2041,125 @@ mod tests {
             .is_empty()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn savedmodel_files_rewritten_in_place_invalidate_class_reuse() {
+        let root = std::env::temp_dir().join(format!(
+            "cliptit-yamnet-reuse-{}",
+            crate::model::random_id().unwrap()
+        ));
+        let model = root.join("yamnet");
+        fs::create_dir_all(model.join("variables")).unwrap();
+        fs::write(model.join("saved_model.pb"), b"graph").unwrap();
+        fs::write(model.join("variables/variables.index"), b"index").unwrap();
+        let media = root.join("media.mp4");
+        fs::write(&media, b"m").unwrap();
+        let canonical = |path: &Path| {
+            fs::canonicalize(path)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (media_path, model_path) = (canonical(&media), canonical(&model));
+        let dir = root.join("classes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("request.json"),
+            json!({"input_path":media_path,"duration_ms":5000,"model_path":model_path}).to_string(),
+        )
+        .unwrap();
+        let artifact = dir.join("artifact.json");
+        fs::write(
+            &artifact,
+            json!({"format_version":1,"kind":"classifications","source_id":"old","data":{}})
+                .to_string(),
+        )
+        .unwrap();
+        let written = SystemTime::now() + Duration::from_secs(60);
+        set_mtime(&artifact, written);
+        let guard = SourceGuard {
+            source_id: "s".into(),
+            generation: 1,
+            media_path,
+            duration_ms: 5000,
+        };
+        let mut request = JobRequest::new(HelperOperation::Classify);
+        request.model_path = Some(model_path);
+        let want = Want::analysis(&guard, &request);
+        assert_eq!(
+            find_reusable(&root, PrepareStage::AudioClasses, &want),
+            vec![artifact.clone()]
+        );
+        // Rewriting a file in place leaves the directory time alone.
+        fs::write(model.join("saved_model.pb"), b"other graph").unwrap();
+        set_mtime(
+            &model.join("saved_model.pb"),
+            written + Duration::from_secs(60),
+        );
+        assert!(modified(&model).unwrap() <= written);
+        assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
+        // The same holds for a variables file.
+        set_mtime(&model.join("saved_model.pb"), written);
+        assert_eq!(
+            find_reusable(&root, PrepareStage::AudioClasses, &want),
+            vec![artifact]
+        );
+        set_mtime(
+            &model.join("variables/variables.index"),
+            written + Duration::from_secs(60),
+        );
+        assert!(find_reusable(&root, PrepareStage::AudioClasses, &want).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An old worker that finishes late never removes the cancel control of
+    /// a newer run of the same preparation.
+    #[test]
+    fn finishing_an_old_run_keeps_the_newer_run_control() {
+        let engine = Engine::new(crate::Project::default());
+        let old = Arc::new(AtomicBool::new(false));
+        let newer = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = engine.lock();
+            state.preparations.push(Preparation {
+                id: "p".into(),
+                options: PrepareOptions::default(),
+                status: PreparationStatus::Running,
+                stages: Vec::new(),
+                setup: None,
+                models: Value::Null,
+                download: None,
+                approved_downloads: None,
+                source_id: None,
+                generation: None,
+                started_at_ms: 0,
+                finished_at_ms: None,
+                message: String::new(),
+                summary: None,
+            });
+            state.preparation_controls.insert("p".into(), newer.clone());
+        }
+        engine.finish_preparation("p", &old, Ok(PreparationStatus::Failed));
+        assert!(
+            engine
+                .lock()
+                .preparation_controls
+                .get("p")
+                .is_some_and(|control| Arc::ptr_eq(control, &newer))
+        );
+        engine.finish_preparation("p", &newer, Ok(PreparationStatus::Succeeded));
+        let state = engine.lock();
+        assert!(state.preparation_controls.is_empty());
+        assert_eq!(state.preparations[0].status, PreparationStatus::Succeeded);
     }
 }

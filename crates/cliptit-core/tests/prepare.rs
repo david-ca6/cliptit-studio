@@ -17,6 +17,8 @@ const URL: &str = "https://www.twitch.tv/videos/2955073909";
 const HELPER: &str = r#"import argparse,json,os,pathlib,sys,time
 root=pathlib.Path(__file__).parent
 if sys.argv[1]=='doctor':
+    (root/'doctor-started').touch()
+    while (root/'gate-doctor').exists(): time.sleep(0.01)
     missing=[] if not (root/'no-yamnet').exists() else ['tensorflow']
     ready=lambda m:{'ready':not m,'missing':m}
     print(json.dumps({'format_version':1,'python':{'executable':sys.executable,'version':'3.12.0'},'programs':{},'packages':{},
@@ -166,6 +168,47 @@ impl Rig {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    /// Block until a marker file exists. The fake helper writes it.
+    fn wait_for_file(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.root.join(name).exists() {
+            assert!(Instant::now() < deadline, "{name} did not appear");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Start a preparation whose preflight holds in the fake doctor until
+    /// `release` runs.
+    fn prepare_held(&self, extra: Value) -> String {
+        fs::write(self.root.join("gate-doctor"), b"").unwrap();
+        let _ = fs::remove_file(self.root.join("doctor-started"));
+        let id = self.prepare(extra);
+        self.wait_for_file("doctor-started");
+        id
+    }
+
+    fn release(&self) {
+        fs::remove_file(self.root.join("gate-doctor")).unwrap();
+    }
+
+    fn local_media(&self) -> PathBuf {
+        let media = self.root.join("local.mp4");
+        fs::write(&media, b"local video").unwrap();
+        self.engine
+            .execute_json(json!({"command":"import_media","path":media,"duration_ms":10000,"discard_unsaved":true}))
+            .unwrap();
+        media
+    }
+
+    fn job(&self, id: &str) -> Job {
+        self.engine
+            .status()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == id)
+            .unwrap()
     }
 
     fn wait(&self, id: &str) -> Preparation {
@@ -461,4 +504,352 @@ fn start_job_uses_local_models_by_family_and_refuses_missing_weights_early() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(rig.engine.snapshot().project.transcript.len(), 1);
+}
+
+/// A replacement or an edit after consent, made while the preflight still
+/// runs, must refuse the old preparation. Nothing replaces the new project.
+#[test]
+fn consent_binds_to_the_project_at_start_even_during_a_held_preflight() {
+    let rig = Rig::new();
+    rig.install_models();
+    // 1. A different source replaces the project.
+    let id = rig.prepare_held(json!({"discard_unsaved":true,"allow_partial":true}));
+    rig.engine
+        .execute_json(
+            json!({"command":"new_project","title":"Other source","discard_unsaved":true}),
+        )
+        .unwrap();
+    let other = rig.engine.snapshot().project;
+    rig.release();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Stale,
+        "{preparation:#?}"
+    );
+    assert_eq!(rig.engine.snapshot().project, other);
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    // 2. The same project id comes back as a new generation.
+    let id = rig.prepare_held(json!({"discard_unsaved":true}));
+    let mut same_id = other.clone();
+    same_id.title = "Same id, reloaded".into();
+    rig.engine
+        .execute_json(json!({"command":"import_project","project":same_id,"discard_unsaved":true}))
+        .unwrap();
+    rig.release();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Stale,
+        "{preparation:#?}"
+    );
+    assert_eq!(rig.engine.snapshot().project.title, "Same id, reloaded");
+    assert!(rig.calls().is_empty());
+    // 3. An edit after consent is not covered by it. The failure says why.
+    rig.local_media();
+    let id = rig.prepare_held(json!({"discard_unsaved":true}));
+    rig.engine
+        .execute_json(json!({"command":"add_marker","start_ms":10,"end_ms":20,"label":"keep me"}))
+        .unwrap();
+    let edited = rig.engine.snapshot().project;
+    rig.release();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Failed,
+        "{preparation:#?}"
+    );
+    assert!(
+        preparation.message.contains("edited"),
+        "{}",
+        preparation.message
+    );
+    assert_eq!(rig.engine.snapshot().project, edited);
+    assert!(rig.calls().is_empty());
+    // A retry asks again and binds to the edited project.
+    rig.engine
+        .execute_json(json!({"command":"retry_preparation","id":id,"discard_unsaved":true}))
+        .unwrap();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Succeeded,
+        "{preparation:#?}"
+    );
+    assert_eq!(rig.engine.snapshot().project.title, "i lived");
+}
+
+/// A job that starts after consent is not covered. A job running at the
+/// start is, and an ordinary preparation still replaces the project.
+#[test]
+fn only_jobs_running_at_consent_may_be_replaced() {
+    let rig = Rig::new();
+    rig.install_models();
+    rig.local_media();
+    fs::write(rig.root.join("gate-waveform"), b"").unwrap();
+    let id = rig.prepare_held(json!({"discard_unsaved":true}));
+    let later = rig
+        .engine
+        .execute_json(json!({"command":"start_job","request":{"operation":"waveform"}}))
+        .unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rig.release();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Failed,
+        "{preparation:#?}"
+    );
+    assert!(
+        preparation.message.contains("Another job"),
+        "{}",
+        preparation.message
+    );
+    assert!(matches!(
+        rig.job(&later).status,
+        JobStatus::Queued | JobStatus::Running
+    ));
+    assert_eq!(rig.engine.snapshot().project.title, "local");
+    // The same job running when the user agrees is approved.
+    let id = rig.prepare(json!({"discard_unsaved":true}));
+    // The preparation's own waveform stage uses the same gate. Open it once
+    // the new media replaced the project.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.engine.snapshot().project.title != "i lived" {
+        assert!(
+            Instant::now() < deadline,
+            "media did not replace the project"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    fs::remove_file(rig.root.join("gate-waveform")).unwrap();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Succeeded,
+        "{preparation:#?}"
+    );
+    assert_eq!(rig.engine.snapshot().project.title, "i lived");
+    assert_ne!(rig.job(&later).status, JobStatus::Succeeded);
+}
+
+/// A setup list belongs to one model. Changing the model plans again, and
+/// consent given for another list never downloads or runs another family.
+#[test]
+fn consent_covers_only_the_listed_plan_for_the_selected_model() {
+    let rig = Rig::new();
+    yamnet(&rig.models.join("yamnet"));
+    let id = rig.prepare(json!({"asr_model":"auto"}));
+    let first = rig.wait(&id);
+    assert_eq!(first.status, PreparationStatus::NeedsSetup);
+    let downloads = |preparation: &Preparation| -> Vec<String> {
+        preparation.setup.as_ref().unwrap()["model_downloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(downloads(&first), ["cohere-transcribe-2.0-nano"]);
+    // Plan again for Parakeet: no consent, no source work.
+    let planned = rig
+        .engine
+        .execute_json(json!({"command":"retry_preparation","id":id,"asr_model":"parakeet-tdt-0.6b-v3","plan_only":true}))
+        .unwrap();
+    assert_eq!(planned["plan_only"], true);
+    let parakeet = rig.wait(&id);
+    assert_eq!(parakeet.status, PreparationStatus::NeedsSetup);
+    assert_eq!(
+        parakeet.options.asr_model.as_deref(),
+        Some("parakeet-tdt-0.6b-v3")
+    );
+    assert_eq!(downloads(&parakeet), ["parakeet-tdt-0.6b-v3"]);
+    // Consent to the Parakeet list does not cover a switch back to Cohere:
+    // nothing downloads, and the new list is shown instead.
+    rig.engine
+        .execute_json(json!({"command":"retry_preparation","id":id,"asr_model":"cohere-transcribe-2.0-nano","allow_model_download":true}))
+        .unwrap();
+    let switched = rig.wait(&id);
+    assert_eq!(
+        switched.status,
+        PreparationStatus::NeedsSetup,
+        "{switched:#?}"
+    );
+    assert_eq!(
+        switched.approved_downloads,
+        Some(vec!["parakeet-tdt-0.6b-v3".to_string()])
+    );
+    assert_eq!(downloads(&switched), ["cohere-transcribe-2.0-nano"]);
+    assert!(switched.download.is_none());
+    assert!(rig.calls().is_empty());
+    // With both families local, the plan for Parakeet is ready and the run
+    // uses the Parakeet family.
+    rig.install_models();
+    sparse_gguf(
+        &rig.models.join("parakeet-tdt-0.6b-v3-Q8_0.gguf"),
+        "parakeet",
+        "tdt-0.6b-v3",
+        739_508_576,
+    );
+    rig.engine
+        .execute_json(json!({"command":"retry_preparation","id":id,"asr_model":"parakeet-tdt-0.6b-v3","plan_only":true}))
+        .unwrap();
+    let ready = rig.wait(&id);
+    assert_eq!(ready.status, PreparationStatus::NeedsSetup);
+    assert_eq!(ready.setup.as_ref().unwrap()["ready"], true);
+    assert!(rig.calls().is_empty());
+    rig.engine
+        .execute_json(
+            json!({"command":"retry_preparation","id":id,"asr_model":"parakeet-tdt-0.6b-v3"}),
+        )
+        .unwrap();
+    let done = rig.wait(&id);
+    assert_eq!(done.status, PreparationStatus::Succeeded, "{done:#?}");
+    assert_eq!(done.models["asr"]["model_id"], "parakeet-tdt-0.6b-v3");
+    let calls = rig.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("native-asr parakeet ")),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("cohere")),
+        "{calls:?}"
+    );
+}
+
+/// Earlier results are reused only when they are complete and match.
+#[test]
+fn reuse_refuses_limited_chat_and_reuses_vod_downloaded_over_another_source() {
+    let rig = Rig::new();
+    rig.install_models();
+    // An intentionally limited chat download for the same link and clock.
+    for (name, request, data) in [
+        (
+            "limited-request",
+            json!({"url":URL,"duration_ms":10000,"limit":1}),
+            json!({"chat":[{"id":"c0","author":"a","text":"hi","time_ms":0}],"availability":"available"}),
+        ),
+        (
+            "limited-result",
+            json!({"url":URL,"duration_ms":10000}),
+            json!({"chat":[{"id":"c0","author":"a","text":"hi","time_ms":0}],"availability":"available",
+                "limited":true,"limit_reached":true,"stop_reason":"limit"}),
+        ),
+    ] {
+        let dir = rig.root.join("jobs").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("request.json"), request.to_string()).unwrap();
+        fs::write(
+            dir.join("artifact.json"),
+            json!({"format_version":1,"kind":"chat","source_id":"old","data":data}).to_string(),
+        )
+        .unwrap();
+    }
+    // Another source with media is active when the link is prepared.
+    rig.local_media();
+    let id = rig.prepare(json!({"discard_unsaved":true}));
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Succeeded,
+        "{preparation:#?}"
+    );
+    assert_eq!(
+        stage(&preparation, PrepareStage::Chat),
+        StageStatus::Succeeded
+    );
+    assert_eq!(rig.engine.snapshot().project.chat.len(), 9);
+    // The VOD request carries no media path from the source active then.
+    let vod_job = preparation
+        .stage(PrepareStage::Media)
+        .unwrap()
+        .job_id
+        .clone()
+        .unwrap();
+    let request: Value = serde_json::from_str(
+        &fs::read_to_string(rig.root.join("jobs").join(&vod_job).join("request.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(request.get("input_path").is_none(), "{request}");
+    // Preparing the same link over another source again reuses that VOD.
+    rig.local_media();
+    let again = rig.prepare(json!({"discard_unsaved":true}));
+    let again = rig.wait(&again);
+    assert_eq!(again.status, PreparationStatus::Succeeded, "{again:#?}");
+    assert_eq!(stage(&again, PrepareStage::Media), StageStatus::Reused);
+    assert_eq!(stage(&again, PrepareStage::Chat), StageStatus::Reused);
+    assert_eq!(
+        rig.calls()
+            .iter()
+            .filter(|call| *call == "download-vod")
+            .count(),
+        1
+    );
+}
+
+/// A model resolved through a Hugging Face snapshot link has an
+/// extensionless blob path. It still runs in the native GGUF helper.
+#[cfg(unix)]
+#[test]
+fn snapshot_blob_models_run_in_the_native_helper() {
+    let rig = Rig::new();
+    yamnet(&rig.models.join("yamnet"));
+    let blobs = rig.models.join("hub/blobs");
+    let snapshot = rig.models.join("hub/snapshots/rev");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(&snapshot).unwrap();
+    sparse_gguf(
+        &blobs.join("5f1e0c"),
+        "cohere_v2",
+        "cohere-transcribe-2.0-nano",
+        527_797_280,
+    );
+    std::os::unix::fs::symlink(
+        "../../blobs/5f1e0c",
+        snapshot.join("cohere-transcribe-2.0-nano-Q8_0.gguf"),
+    )
+    .unwrap();
+    let id = rig.prepare(json!({}));
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Succeeded,
+        "{preparation:#?}"
+    );
+    let calls = rig.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("native-asr cohere") && call.ends_with("5f1e0c")),
+        "{calls:?}"
+    );
+    // A direct start_job resolves the same blob and also runs natively.
+    let job = rig
+        .engine
+        .execute_json(json!({"command":"start_job","request":{"operation":"transcribe","model":"cohere-transcribe-2.0-nano"}}))
+        .unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.job(&job).status != JobStatus::Succeeded {
+        assert!(
+            matches!(rig.job(&job).status, JobStatus::Queued | JobStatus::Running),
+            "{:?}",
+            rig.job(&job)
+        );
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        rig.calls()
+            .iter()
+            .filter(|call| call.starts_with("native-asr cohere"))
+            .count(),
+        2
+    );
 }

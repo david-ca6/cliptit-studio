@@ -218,6 +218,10 @@ pub enum Command {
         allow_partial: bool,
         #[serde(default)]
         discard_unsaved: bool,
+        /// Check setup for the new choices and stop with the plan. Runs no
+        /// source work and grants no consent.
+        #[serde(default)]
+        plan_only: bool,
     },
 }
 
@@ -782,6 +786,7 @@ impl Engine {
                 install_dependencies,
                 allow_partial,
                 discard_unsaved,
+                plan_only,
             } => self.retry_preparation(
                 &id,
                 crate::PrepareOptions {
@@ -792,6 +797,7 @@ impl Engine {
                     discard_unsaved,
                     ..crate::PrepareOptions::default()
                 },
+                plan_only,
             ),
             Command::CancelJob { id } => self.cancel_job(&id),
             Command::ListRecovery => Ok(json!({
@@ -1256,7 +1262,7 @@ impl Engine {
             ),
             (
                 "retry_preparation",
-                "Run the unfinished stages of a preparation on the same source, optionally with added consent",
+                "Run the unfinished stages of a preparation on the same source, optionally with added consent. Consent covers the downloads the last setup list named. plan_only with asr_model checks setup for that model and stops with its list. Works only in the process that started the preparation",
                 json!({"command":"retry_preparation","id":"preparation-id","allow_model_download":true}),
             ),
             (
