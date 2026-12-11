@@ -215,8 +215,9 @@ fn end_shuttle(s: &mut State) {
 
 /// Space and K: pause, or play forward at the normal rate.
 pub(super) fn toggle_play(s: &mut State) {
+    let was_playing = s.snapshot.transport.playing;
     release(s);
-    if s.snapshot.transport.playing {
+    if was_playing {
         s.dispatch(json!({"command":"pause"}));
         end_shuttle(s);
         return;

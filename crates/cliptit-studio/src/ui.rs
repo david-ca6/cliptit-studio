@@ -1415,6 +1415,24 @@ mod tests {
     }
 
     #[test]
+    fn toggling_play_during_arrow_holds_pauses_in_both_directions() {
+        let mut rt = runtime(1480.0, 940.0);
+        for direction in [-1, 1] {
+            for key in [" ", "k"] {
+                rt.state.seek(10_000);
+                let pressed = std::time::Instant::now();
+                transport_keys::press_arrow(&mut rt.state, direction, pressed);
+                transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+                assert!(transport(&rt).playing);
+                press(&mut rt, Key::Text(key.into()));
+                assert!(!transport(&rt).playing, "{key:?} must pause a held arrow");
+                assert!(!rt.state.keys.hold_active());
+                assert_eq!(transport(&rt).rate, 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn j_k_l_shuttle_cycles_speeds_and_restores_the_rate() {
         let mut rt = runtime(1480.0, 940.0);
         rt.state.seek(60_000);
