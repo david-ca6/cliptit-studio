@@ -28,6 +28,7 @@ const MAX_VISIBLE_SLOTS: usize = 48;
 const MAX_CACHED_FRAMES: usize = 256;
 const MAX_FAILED_TIMESTAMPS: usize = 256;
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(80);
+const METADATA_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
@@ -70,7 +71,7 @@ struct ViewportRequestKey {
 
 struct CachedFrame {
     pixels: Pixels,
-    last_used: u64,
+    last_used: Cell<u64>,
 }
 
 #[derive(Clone)]
@@ -84,15 +85,18 @@ struct DecodeBatch {
 #[derive(Debug)]
 enum DecodeResult {
     Frame {
+        generation: u64,
         source: SourceIdentity,
         time_ms: u64,
         rgba: Arc<[u8]>,
     },
     Failed {
+        generation: u64,
         source: SourceIdentity,
         time_ms: u64,
     },
     Unavailable {
+        generation: u64,
         source: SourceIdentity,
         reason: String,
     },
@@ -218,6 +222,7 @@ fn worker_loop(
                     consecutive_failures = 0;
                     if res_tx
                         .send(DecodeResult::Frame {
+                            generation,
                             source: batch.source.clone(),
                             time_ms,
                             rgba,
@@ -232,6 +237,7 @@ fn worker_loop(
                 }
                 FrameOutcome::MissingFfmpeg => {
                     let _ = res_tx.send(DecodeResult::Unavailable {
+                        generation,
                         source: batch.source.clone(),
                         reason:
                             "FFmpeg is required for video thumbnails. Open Setup to install tools."
@@ -244,6 +250,7 @@ fn worker_loop(
                 }
                 FrameOutcome::NoVideoTrack => {
                     let _ = res_tx.send(DecodeResult::Unavailable {
+                        generation,
                         source: batch.source.clone(),
                         reason: "This source has no decodable video stream for thumbnails.".into(),
                     });
@@ -255,6 +262,7 @@ fn worker_loop(
                 FrameOutcome::Failed => {
                     consecutive_failures += 1;
                     let _ = res_tx.send(DecodeResult::Failed {
+                        generation,
                         source: batch.source.clone(),
                         time_ms,
                     });
@@ -265,6 +273,7 @@ fn worker_loop(
                     // stop hammering the decoder and surface an honest unavailable status.
                     if !extracted_any && consecutive_failures >= 3 {
                         let _ = res_tx.send(DecodeResult::Unavailable {
+                            generation,
                             source: batch.source.clone(),
                             reason: "Video thumbnails could not be decoded from this media file."
                                 .into(),
@@ -360,77 +369,83 @@ fn select_lod_step_ms(span_ms: u64, graph_w: f32) -> u64 {
 
 /// Asynchronous local video thumbnail strip state owned per window inside `State`.
 pub(crate) struct ThumbnailStrip {
+    source_initialized: bool,
     source_project_id: String,
     source_path: Option<String>,
     source_duration_ms: u64,
     source_is_demo: bool,
+    source_project_revision: u64,
     source: Option<SourceIdentity>,
     status: StripStatus,
     frames: HashMap<u64, CachedFrame>,
     failed: HashSet<u64>,
-    access_clock: u64,
+    protected_frames: HashSet<u64>,
+    access_clock: Cell<u64>,
     visual_revision: u64,
+    synced_visual_revision: u64,
+    min_accepted_generation: u64,
     observed_graph_w: Cell<f32>,
     last_viewport: Option<ViewportRequestKey>,
     pending_dispatch: Option<(ViewportRequestKey, Instant)>,
+    last_metadata_check: Option<Instant>,
+    metadata_recheck_interval: Duration,
     worker: Option<ThumbnailWorker>,
     extractor: FrameExtractor,
-    ffmpeg_checked: bool,
-    ffmpeg_path: Option<PathBuf>,
     debounce: Duration,
+    #[cfg(test)]
+    metadata_check_count: usize,
 }
 
 impl ThumbnailStrip {
     pub(crate) fn new(snapshot: &Snapshot) -> Self {
-        let mut strip = Self::with_extractor(Arc::new(default_ffmpeg_extractor), VIEWPORT_DEBOUNCE);
-        strip.source_project_id = snapshot.project.id.clone();
-        strip.source_path = snapshot.project.media_path.clone();
-        strip.source_duration_ms = snapshot.project.duration_ms;
-        strip.source_is_demo = snapshot.project.is_demo;
-        strip.status = match snapshot.project.media_path.as_deref() {
-            None => StripStatus::NoMedia {
-                is_demo: snapshot.project.is_demo,
-            },
-            Some(_) if snapshot.project.duration_ms == 0 => {
-                StripStatus::Unavailable("Media duration is zero.".into())
-            }
-            Some(path_str) => match inspect_media_file(path_str) {
-                Ok((file_len, modified_nanos)) => {
-                    strip.source = Some(SourceIdentity {
-                        media_path: path_str.to_string(),
-                        file_len,
-                        modified_nanos,
-                        duration_ms: snapshot.project.duration_ms,
-                    });
-                    StripStatus::Active
-                }
-                Err(reason) => StripStatus::Unavailable(reason),
-            },
-        };
+        let mut strip = Self::with_extractor_and_recheck(
+            Arc::new(default_ffmpeg_extractor),
+            VIEWPORT_DEBOUNCE,
+            METADATA_RECHECK_INTERVAL,
+        );
+        strip.reset_for_source(snapshot);
+        strip.visual_revision = 0;
+        strip.synced_visual_revision = 0;
         strip
     }
 
-    fn with_extractor(extractor: FrameExtractor, debounce: Duration) -> Self {
+    fn with_extractor_and_recheck(
+        extractor: FrameExtractor,
+        debounce: Duration,
+        metadata_recheck_interval: Duration,
+    ) -> Self {
         Self {
+            source_initialized: false,
             source_project_id: String::new(),
             source_path: None,
             source_duration_ms: 0,
             source_is_demo: false,
+            source_project_revision: 0,
             source: None,
             status: StripStatus::NoMedia { is_demo: false },
             frames: HashMap::new(),
             failed: HashSet::new(),
-            access_clock: 0,
+            protected_frames: HashSet::new(),
+            access_clock: Cell::new(0),
             visual_revision: 0,
+            synced_visual_revision: 0,
+            min_accepted_generation: 0,
             observed_graph_w: Cell::new(1320.0),
             last_viewport: None,
             pending_dispatch: None,
+            last_metadata_check: None,
+            metadata_recheck_interval,
             worker: None,
             extractor,
-            ffmpeg_checked: false,
-            ffmpeg_path: None,
             debounce,
+            #[cfg(test)]
+            metadata_check_count: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn with_extractor(extractor: FrameExtractor, debounce: Duration) -> Self {
+        Self::with_extractor_and_recheck(extractor, debounce, METADATA_RECHECK_INTERVAL)
     }
 
     /// Record the timeline graph width seen during view build.
@@ -454,40 +469,119 @@ impl ThumbnailStrip {
                 || (self.worker.is_some() && self.frames.is_empty() && self.failed.is_empty()))
     }
 
-    /// Look up cached pixels for a planned slot.
+    /// Look up cached pixels for a planned slot and refresh its LRU recency.
     ///
     /// Returns the exact sample frame when decoded, or the nearest cached frame strictly inside
     /// the slot's own `[start_ms, end_ms)` source window (preserving source-time accuracy while
     /// zooming out). Never fabricates or reuses frames from outside the slot window.
     pub(super) fn pixels_for_slot(&self, slot: &ThumbnailSlot) -> Option<&Pixels> {
-        if let Some(entry) = self.frames.get(&slot.sample_ms) {
-            return Some(&entry.pixels);
+        let time_ms = self.resolve_slot_frame_time(slot)?;
+        let entry = self.frames.get(&time_ms)?;
+        entry.last_used.set(self.next_access_tick());
+        Some(&entry.pixels)
+    }
+
+    fn resolve_slot_frame_time(&self, slot: &ThumbnailSlot) -> Option<u64> {
+        if self.frames.contains_key(&slot.sample_ms) {
+            return Some(slot.sample_ms);
         }
         // Fallback only to frames strictly inside this slot's own time window.
-        let mut best: Option<(u64, &Pixels)> = None;
-        for (&time_ms, entry) in &self.frames {
+        let mut best: Option<(u64, u64)> = None;
+        for &time_ms in self.frames.keys() {
             if time_ms >= slot.start_ms && time_ms < slot.end_ms {
                 let dist = time_ms.abs_diff(slot.sample_ms);
-                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                    best = Some((dist, &entry.pixels));
+                if best.is_none_or(|(best_dist, best_ts)| {
+                    dist < best_dist || (dist == best_dist && time_ms < best_ts)
+                }) {
+                    best = Some((dist, time_ms));
                 }
             }
         }
-        best.map(|(_, pixels)| pixels)
+        best.map(|(_, time_ms)| time_ms)
+    }
+
+    fn next_access_tick(&self) -> u64 {
+        let next = self.access_clock.get().wrapping_add(1);
+        self.access_clock.set(next);
+        next
+    }
+
+    fn update_visible_protection(&mut self, slots: &[ThumbnailSlot]) {
+        self.protected_frames.clear();
+        for slot in slots {
+            self.protected_frames.insert(slot.sample_ms);
+            if !self.frames.is_empty()
+                && let Some(time_ms) = self.resolve_slot_frame_time(slot)
+            {
+                self.protected_frames.insert(time_ms);
+                let tick = self.next_access_tick();
+                if let Some(entry) = self.frames.get(&time_ms) {
+                    entry.last_used.set(tick);
+                }
+            }
+        }
     }
 
     /// Immediately clear cached frames and update status when source identity changes,
-    /// without spawning worker threads. Keeps the very next frame free of stale thumbnails.
+    /// without spawning worker threads. Rechecks file metadata on project revision changes
+    /// or at a bounded cadence so same-path replacements invalidate stale pixels without
+    /// hitting the filesystem on every animation frame.
     pub(crate) fn reset_if_source_changed(&mut self, snapshot: &Snapshot) -> bool {
-        let path_changed = self.source_project_id != snapshot.project.id
+        let descriptor_changed = !self.source_initialized
+            || self.source_project_id != snapshot.project.id
             || self.source_path != snapshot.project.media_path
             || self.source_duration_ms != snapshot.project.duration_ms
             || self.source_is_demo != snapshot.project.is_demo;
-        if path_changed {
-            self.reset_for_source(snapshot)
-        } else {
-            false
+        if descriptor_changed {
+            return self.reset_for_source(snapshot);
         }
+
+        let Some(path_str) = snapshot.project.media_path.as_deref() else {
+            self.source_project_revision = snapshot.project_revision;
+            return false;
+        };
+        if snapshot.project.duration_ms == 0 {
+            self.source_project_revision = snapshot.project_revision;
+            return false;
+        }
+
+        let now = Instant::now();
+        let revision_changed = self.source_project_revision != snapshot.project_revision;
+        let interval_elapsed = self.last_metadata_check.is_none_or(|last| {
+            now.saturating_duration_since(last) >= self.metadata_recheck_interval
+        });
+        if !revision_changed && !interval_elapsed {
+            return false;
+        }
+
+        self.source_project_revision = snapshot.project_revision;
+        self.last_metadata_check = Some(now);
+        let inspection = self.inspect_media_file_tracked(path_str);
+        match (self.source.as_ref(), inspection) {
+            (Some(current), Ok((file_len, modified_nanos)))
+                if current.file_len == file_len && current.modified_nanos == modified_nanos =>
+            {
+                false
+            }
+            (None, Err(reason)) => {
+                if matches!(&self.status, StripStatus::Unavailable(existing) if existing == &reason)
+                {
+                    false
+                } else {
+                    self.status = StripStatus::Unavailable(reason);
+                    self.visual_revision = self.visual_revision.wrapping_add(1);
+                    true
+                }
+            }
+            (_, inspection) => self.apply_source_inspection(snapshot, path_str, inspection, now),
+        }
+    }
+
+    /// Explicitly retry loading thumbnails for the current source after FFmpeg installation
+    /// or media recovery, without requiring a project or path change.
+    pub(crate) fn retry(&mut self, snapshot: &Snapshot, waker: Option<&Waker>) -> bool {
+        self.reset_for_source(snapshot);
+        self.sync(snapshot, waker)
     }
 
     /// Synchronize source identity, drain finished background frames, and schedule missing visible
@@ -495,21 +589,36 @@ impl ThumbnailStrip {
     pub(crate) fn sync(&mut self, snapshot: &Snapshot, waker: Option<&Waker>) -> bool {
         let mut changed = self.reset_if_source_changed(snapshot);
 
+        let planned = if self.status == StripStatus::Active && self.source.is_some() {
+            let graph_w = self.observed_graph_w.get().max(1.0);
+            let start_ms = snapshot.timeline.start_ms;
+            let end_ms = snapshot.timeline.end_ms.max(start_ms + 1);
+            let (step_ms, slots) =
+                plan_slots(snapshot.project.duration_ms, start_ms, end_ms, graph_w);
+            self.update_visible_protection(&slots);
+            Some((graph_w, start_ms, end_ms, step_ms, slots))
+        } else {
+            self.protected_frames.clear();
+            None
+        };
+
         changed |= self.drain_worker();
 
         if self.status != StripStatus::Active {
-            return changed;
+            self.protected_frames.clear();
+            return self.finish_sync(changed);
         }
         let Some(source) = self.source.clone() else {
-            return changed;
+            return self.finish_sync(changed);
         };
-
-        let graph_w = self.observed_graph_w.get().max(1.0);
-        let start_ms = snapshot.timeline.start_ms;
-        let end_ms = snapshot.timeline.end_ms.max(start_ms + 1);
-        let (step_ms, slots) = plan_slots(snapshot.project.duration_ms, start_ms, end_ms, graph_w);
+        let Some((graph_w, start_ms, end_ms, step_ms, slots)) = planned else {
+            return self.finish_sync(changed);
+        };
         if slots.is_empty() {
-            return changed;
+            return self.finish_sync(changed);
+        }
+        if changed {
+            self.update_visible_protection(&slots);
         }
 
         let viewport_key = ViewportRequestKey {
@@ -541,7 +650,13 @@ impl ThumbnailStrip {
             self.dispatch_missing(&source, &slots, waker);
         }
 
-        changed
+        self.finish_sync(changed)
+    }
+
+    fn finish_sync(&mut self, changed: bool) -> bool {
+        let visual_changed = self.synced_visual_revision != self.visual_revision;
+        self.synced_visual_revision = self.visual_revision;
+        changed || visual_changed
     }
 
     /// Suggested poll wake interval while thumbnails are debouncing or decoding.
@@ -559,22 +674,38 @@ impl ThumbnailStrip {
         self.worker = None;
     }
 
-    fn reset_for_source(&mut self, snapshot: &Snapshot) -> bool {
-        self.source_project_id = snapshot.project.id.clone();
-        self.source_path = snapshot.project.media_path.clone();
-        self.source_duration_ms = snapshot.project.duration_ms;
-        self.source_is_demo = snapshot.project.is_demo;
+    fn inspect_media_file_tracked(&mut self, path_str: &str) -> Result<(u64, u128), String> {
+        #[cfg(test)]
+        {
+            self.metadata_check_count += 1;
+        }
+        inspect_media_file(path_str)
+    }
+
+    fn clear_cache_and_cancel_in_flight(&mut self) {
         self.last_viewport = None;
         self.pending_dispatch = None;
         self.frames.clear();
         self.failed.clear();
-        self.access_clock = 0;
+        self.protected_frames.clear();
+        self.access_clock.set(0);
 
         if let Some(worker) = &self.worker {
-            worker.cancel_in_flight();
+            self.min_accepted_generation = worker.cancel_in_flight();
         }
+    }
+
+    fn reset_for_source(&mut self, snapshot: &Snapshot) -> bool {
+        self.source_initialized = true;
+        self.source_project_id = snapshot.project.id.clone();
+        self.source_path = snapshot.project.media_path.clone();
+        self.source_duration_ms = snapshot.project.duration_ms;
+        self.source_is_demo = snapshot.project.is_demo;
+        self.source_project_revision = snapshot.project_revision;
+        self.clear_cache_and_cancel_in_flight();
 
         let Some(path_str) = snapshot.project.media_path.as_deref() else {
+            self.last_metadata_check = None;
             self.source = None;
             self.status = StripStatus::NoMedia {
                 is_demo: snapshot.project.is_demo,
@@ -584,13 +715,35 @@ impl ThumbnailStrip {
         };
 
         if snapshot.project.duration_ms == 0 {
+            self.last_metadata_check = None;
             self.source = None;
             self.status = StripStatus::Unavailable("Media duration is zero.".into());
             self.visual_revision = self.visual_revision.wrapping_add(1);
             return true;
         }
 
-        match inspect_media_file(path_str) {
+        let now = Instant::now();
+        let inspection = self.inspect_media_file_tracked(path_str);
+        self.apply_source_inspection(snapshot, path_str, inspection, now)
+    }
+
+    fn apply_source_inspection(
+        &mut self,
+        snapshot: &Snapshot,
+        path_str: &str,
+        inspection: Result<(u64, u128), String>,
+        checked_at: Instant,
+    ) -> bool {
+        self.source_initialized = true;
+        self.source_project_id = snapshot.project.id.clone();
+        self.source_path = snapshot.project.media_path.clone();
+        self.source_duration_ms = snapshot.project.duration_ms;
+        self.source_is_demo = snapshot.project.is_demo;
+        self.source_project_revision = snapshot.project_revision;
+        self.last_metadata_check = Some(checked_at);
+        self.clear_cache_and_cancel_in_flight();
+
+        match inspection {
             Ok((file_len, modified_nanos)) => {
                 self.source = Some(SourceIdentity {
                     media_path: path_str.to_string(),
@@ -652,11 +805,14 @@ impl ThumbnailStrip {
         for result in results {
             match result {
                 DecodeResult::Frame {
+                    generation,
                     source,
                     time_ms,
                     rgba,
                 } => {
-                    if self.source.as_ref() != Some(&source) {
+                    if generation < self.min_accepted_generation
+                        || self.source.as_ref() != Some(&source)
+                    {
                         continue;
                     }
                     if rgba.len() != THUMB_RGBA_BYTES {
@@ -666,16 +822,28 @@ impl ThumbnailStrip {
                     self.insert_frame(time_ms, pixels);
                     changed = true;
                 }
-                DecodeResult::Failed { source, time_ms } => {
-                    if self.source.as_ref() != Some(&source) {
+                DecodeResult::Failed {
+                    generation,
+                    source,
+                    time_ms,
+                } => {
+                    if generation < self.min_accepted_generation
+                        || self.source.as_ref() != Some(&source)
+                    {
                         continue;
                     }
                     if self.failed.len() < MAX_FAILED_TIMESTAMPS {
                         self.failed.insert(time_ms);
                     }
                 }
-                DecodeResult::Unavailable { source, reason } => {
-                    if self.source.as_ref() != Some(&source) {
+                DecodeResult::Unavailable {
+                    generation,
+                    source,
+                    reason,
+                } => {
+                    if generation < self.min_accepted_generation
+                        || self.source.as_ref() != Some(&source)
+                    {
                         continue;
                     }
                     if self.frames.is_empty() {
@@ -690,20 +858,28 @@ impl ThumbnailStrip {
     }
 
     fn insert_frame(&mut self, time_ms: u64, pixels: Pixels) {
-        self.access_clock = self.access_clock.wrapping_add(1);
-        let clock = self.access_clock;
-        if !self.frames.contains_key(&time_ms)
-            && self.frames.len() >= MAX_CACHED_FRAMES
-            && let Some((&oldest_ts, _)) =
-                self.frames.iter().min_by_key(|(_, entry)| entry.last_used)
-        {
-            self.frames.remove(&oldest_ts);
+        let clock = self.next_access_tick();
+        if !self.frames.contains_key(&time_ms) && self.frames.len() >= MAX_CACHED_FRAMES {
+            let evict_ts = self
+                .frames
+                .iter()
+                .filter(|(ts, _)| !self.protected_frames.contains(ts))
+                .min_by_key(|(_, entry)| entry.last_used.get())
+                .or_else(|| {
+                    self.frames
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used.get())
+                })
+                .map(|(&ts, _)| ts);
+            if let Some(oldest_ts) = evict_ts {
+                self.frames.remove(&oldest_ts);
+            }
         }
         self.frames.insert(
             time_ms,
             CachedFrame {
                 pixels,
-                last_used: clock,
+                last_used: Cell::new(clock),
             },
         );
         self.visual_revision = self.visual_revision.wrapping_add(1);
@@ -727,13 +903,12 @@ impl ThumbnailStrip {
         self.visual_revision = self.visual_revision.wrapping_add(1);
     }
 
-    #[allow(dead_code)]
-    fn resolve_ffmpeg_cached(&mut self) -> Option<&Path> {
-        if !self.ffmpeg_checked {
-            self.ffmpeg_checked = true;
-            self.ffmpeg_path = find_ffmpeg();
-        }
-        self.ffmpeg_path.as_deref()
+    #[cfg(test)]
+    pub(crate) fn set_test_extractor(&mut self, extractor: FrameExtractor, debounce: Duration) {
+        self.shutdown();
+        self.extractor = extractor;
+        self.debounce = debounce;
+        self.min_accepted_generation = 0;
     }
 }
 
@@ -1278,6 +1453,564 @@ mod tests {
             assert!(
                 matches!(outcome, FrameOutcome::NoVideoTrack | FrameOutcome::Failed),
                 "audio-only source must not produce video frame: {outcome:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn first_pixel_rgba(pixels: &Pixels) -> [u8; 4] {
+        pixels
+            .with_rgba(|_, _, bytes| [bytes[0], bytes[1], bytes[2], bytes[3]])
+            .expect("pixels should expose rgba bytes")
+    }
+
+    #[test]
+    fn cache_eviction_protects_visible_slots_and_refreshes_lru_without_churn() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-evict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("evict.mp4");
+        std::fs::write(&file, b"eviction-regression-media").unwrap();
+
+        let requested = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let requested_ref = requested.clone();
+        let extractor: FrameExtractor = Arc::new(move |_path, time_ms, _dur, cancelled| {
+            if cancelled() {
+                return None;
+            }
+            requested_ref.lock().unwrap().push(time_ms);
+            let r = ((time_ms / 1_000) % 250) as u8;
+            Some(FrameOutcome::Frame(solid_rgba(r, 110, 190)))
+        });
+
+        let engine = Engine::new(Project {
+            id: "evict-proj".into(),
+            duration_ms: 600_000,
+            media_path: Some(file.to_string_lossy().into_owned()),
+            ..Project::default()
+        });
+        engine
+            .execute_json(serde_json::json!({
+                "command": "set_zoom",
+                "start_ms": 0,
+                "end_ms": 60_000
+            }))
+            .unwrap();
+
+        let mut strip = ThumbnailStrip::with_extractor(extractor, Duration::ZERO);
+        strip.observe_graph_width(1320.0);
+
+        // 1. Decode viewport A ([0, 60s)) so all its slots enter the cache first.
+        let snap_a = engine.snapshot();
+        let (_, slots_a) = plan_slots(600_000, 0, 60_000, 1320.0);
+        assert!(slots_a.len() >= 8, "expected multiple visible slots");
+        strip.sync(&snap_a, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots_a.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "viewport A did not finish");
+            strip.sync(&snap_a, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. Pan away to viewport B so viewport A is no longer protected, then fill the
+        //    cache to MAX_CACHED_FRAMES (256) such that half of viewport A's slots survive
+        //    as the OLDEST entries in the cache while the other half are evicted.
+        engine
+            .execute_json(serde_json::json!({
+                "command": "set_zoom",
+                "start_ms": 300_000,
+                "end_ms": 360_000
+            }))
+            .unwrap();
+        let snap_b = engine.snapshot();
+        let (_, slots_b) = plan_slots(600_000, 300_000, 360_000, 1320.0);
+        strip.sync(&snap_b, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots_b.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "viewport B did not finish");
+            strip.sync(&snap_b, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Rebuild cache contents to exact capacity (256): keep the first half of viewport A's
+        // sample timestamps with the lowest last_used ticks, drop the second half, and fill
+        // the rest with newer non-visible frames.
+        let keep_count = slots_a.len() / 2;
+        let reused_ts: Vec<u64> = slots_a[..keep_count].iter().map(|s| s.sample_ms).collect();
+        let missing_ts: Vec<u64> = slots_a[keep_count..].iter().map(|s| s.sample_ms).collect();
+        strip.frames.clear();
+        strip.protected_frames.clear();
+        strip.access_clock.set(0);
+        for &ts in &reused_ts {
+            strip.insert_frame(
+                ts,
+                Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, solid_rgba(42, 42, 42)),
+            );
+        }
+        let filler_count = MAX_CACHED_FRAMES - reused_ts.len();
+        for i in 0..filler_count {
+            strip.insert_frame(
+                1_000_000 + (i as u64) * 100,
+                Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, solid_rgba(9, 9, 9)),
+            );
+        }
+        assert_eq!(strip.cached_frame_count(), MAX_CACHED_FRAMES);
+        for &ts in &reused_ts {
+            assert!(strip.frames.contains_key(&ts));
+        }
+        for &ts in &missing_ts {
+            assert!(!strip.frames.contains_key(&ts));
+        }
+
+        // 3. Pan/zoom back to viewport A. Reused older entries must NOT be evicted as the
+        //    missing slots decode into the full 256-frame cache, and reused entries must not
+        //    be re-requested from the worker.
+        requested.lock().unwrap().clear();
+        strip.sync(&snap_a, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots_a.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(
+                Instant::now() < deadline,
+                "viewport A left blank slots after cache eviction"
+            );
+            strip.sync(&snap_a, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(strip.cached_frame_count(), MAX_CACHED_FRAMES);
+        for slot in &slots_a {
+            assert!(
+                strip.pixels_for_slot(slot).is_some(),
+                "visible slot at {}ms became blank",
+                slot.sample_ms
+            );
+        }
+        let decoded_calls = requested.lock().unwrap().clone();
+        assert_eq!(
+            decoded_calls.len(),
+            missing_ts.len(),
+            "worker should decode only the missing slots without churn: {decoded_calls:?}"
+        );
+        for &ts in &reused_ts {
+            assert!(
+                !decoded_calls.contains(&ts),
+                "reused cached slot {ts}ms must not be re-decoded"
+            );
+        }
+
+        // 4. Additional non-visible inserts while viewport A stays visible keep all visible
+        //    slots intact and maintain the MAX_CACHED_FRAMES memory cap.
+        for i in 0..64u64 {
+            strip.insert_frame(
+                2_000_000 + i * 100,
+                Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, solid_rgba(7, 8, 9)),
+            );
+        }
+        assert_eq!(strip.cached_frame_count(), MAX_CACHED_FRAMES);
+        for slot in &slots_a {
+            assert!(
+                strip.pixels_for_slot(slot).is_some(),
+                "visible slot at {}ms was evicted by new inserts",
+                slot.sample_ms
+            );
+        }
+
+        // 5. pixels_for_slot refreshes LRU recency even when protected_frames is empty.
+        strip.protected_frames.clear();
+        let oldest_slot = &slots_a[0];
+        let oldest_ts = oldest_slot.sample_ms;
+        // Force oldest_ts to have the smallest last_used before reading it.
+        strip.frames.get(&oldest_ts).unwrap().last_used.set(0);
+        assert!(strip.pixels_for_slot(oldest_slot).is_some());
+        for i in 0..10u64 {
+            strip.insert_frame(
+                3_000_000 + i * 100,
+                Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, solid_rgba(3, 4, 5)),
+            );
+        }
+        assert_eq!(strip.cached_frame_count(), MAX_CACHED_FRAMES);
+        assert!(
+            strip.frames.contains_key(&oldest_ts),
+            "pixels_for_slot must refresh LRU recency so recently displayed frames survive eviction"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_recovers_after_missing_ffmpeg_and_restored_media_without_changing_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"ffmpeg-retry-media").unwrap();
+
+        // Subcase A: MissingFfmpeg -> Unavailable -> FFmpeg becomes available -> retry -> Active.
+        let ffmpeg_installed = Arc::new(AtomicBool::new(false));
+        let ffmpeg_flag = ffmpeg_installed.clone();
+        let extractor: FrameExtractor = Arc::new(move |_path, _time_ms, _dur, cancelled| {
+            if cancelled() {
+                return None;
+            }
+            if !ffmpeg_flag.load(Ordering::Acquire) {
+                return Some(FrameOutcome::MissingFfmpeg);
+            }
+            Some(FrameOutcome::Frame(solid_rgba(30, 180, 90)))
+        });
+
+        let snap = Engine::new(Project {
+            id: "retry-ffmpeg".into(),
+            duration_ms: 60_000,
+            media_path: Some(file.to_string_lossy().into_owned()),
+            ..Project::default()
+        })
+        .snapshot();
+        let (_, slots) = plan_slots(60_000, 0, 60_000, 720.0);
+
+        let mut strip = ThumbnailStrip::with_extractor(extractor.clone(), Duration::ZERO);
+        strip.observe_graph_width(720.0);
+        strip.sync(&snap, None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(strip.status(), StripStatus::Unavailable(_)) {
+            assert!(
+                Instant::now() < deadline,
+                "expected MissingFfmpeg unavailable"
+            );
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        match strip.status() {
+            StripStatus::Unavailable(msg) => assert!(msg.contains("FFmpeg"), "msg={msg}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(strip.cached_frame_count(), 0);
+
+        // Simulate user installing FFmpeg without changing project ID, path, or duration.
+        ffmpeg_installed.store(true, Ordering::Release);
+        assert!(
+            !strip.sync(&snap, None),
+            "unavailable state must not busy-loop without retry"
+        );
+        assert!(matches!(strip.status(), StripStatus::Unavailable(_)));
+
+        // Explicit retry restores thumbnails without changing project or path.
+        assert!(strip.retry(&snap, None));
+        assert_eq!(strip.status(), &StripStatus::Active);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(
+                Instant::now() < deadline,
+                "thumbnails did not recover after retry"
+            );
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(strip.status(), &StripStatus::Active);
+        assert_eq!(
+            first_pixel_rgba(strip.pixels_for_slot(&slots[0]).unwrap()),
+            [30, 180, 90, 255]
+        );
+
+        // Subcase B: Missing media file -> Unavailable -> file restored at same path -> retry -> Active.
+        let missing_path = dir.join("restored_later.mp4");
+        let missing_snap = Engine::new(Project {
+            id: "retry-missing-file".into(),
+            duration_ms: 60_000,
+            media_path: Some(missing_path.to_string_lossy().into_owned()),
+            ..Project::default()
+        })
+        .snapshot();
+        let mut missing_strip = ThumbnailStrip::with_extractor(extractor, Duration::ZERO);
+        missing_strip.observe_graph_width(720.0);
+        missing_strip.sync(&missing_snap, None);
+        assert!(matches!(
+            missing_strip.status(),
+            StripStatus::Unavailable(msg) if msg.contains("not found")
+        ));
+
+        std::fs::write(&missing_path, b"restored-video-bytes").unwrap();
+        assert!(missing_strip.retry(&missing_snap, None));
+        assert_eq!(missing_strip.status(), &StripStatus::Active);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots
+            .iter()
+            .any(|s| missing_strip.pixels_for_slot(s).is_none())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "restored media did not decode after retry"
+            );
+            missing_strip.sync(&missing_snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            first_pixel_rgba(missing_strip.pixels_for_slot(&slots[0]).unwrap()),
+            [30, 180, 90, 255]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_replacement_at_same_path_invalidates_stale_frames_and_avoids_per_frame_stat() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("same_path.mp4");
+        std::fs::write(&media, b"version-1-bytes").unwrap();
+
+        let color_tag = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let color_ref = color_tag.clone();
+        let extractor: FrameExtractor = Arc::new(move |_path, _time_ms, _dur, cancelled| {
+            if cancelled() {
+                return None;
+            }
+            let rgba = match color_ref.load(Ordering::Acquire) {
+                1 => solid_rgba(220, 20, 20),
+                2 => solid_rgba(20, 220, 40),
+                _ => solid_rgba(20, 40, 220),
+            };
+            Some(FrameOutcome::Frame(rgba))
+        });
+
+        let mut snap = Engine::new(Project {
+            id: "same-path-proj".into(),
+            duration_ms: 60_000,
+            media_path: Some(media.to_string_lossy().into_owned()),
+            ..Project::default()
+        })
+        .snapshot();
+        let (_, slots) = plan_slots(60_000, 0, 60_000, 720.0);
+
+        // 1. Bounded cadence avoids filesystem stat on every animation frame.
+        let mut bounded = ThumbnailStrip::with_extractor_and_recheck(
+            extractor.clone(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        bounded.observe_graph_width(720.0);
+        bounded.sync(&snap, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| bounded.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "v1 frames did not decode");
+            bounded.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let checks_after_init = bounded.metadata_check_count;
+        assert_eq!(checks_after_init, 1);
+        for _ in 0..60 {
+            assert!(!bounded.sync(&snap, None));
+        }
+        assert_eq!(
+            bounded.metadata_check_count, checks_after_init,
+            "metadata must not be re-statted on every animation frame"
+        );
+
+        // 2. Overwriting the same file path (same project ID, path, duration, and revision)
+        //    clears stale pixels on bounded recheck and decodes with fresh SourceIdentity.
+        let mut strip = ThumbnailStrip::with_extractor_and_recheck(
+            extractor,
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        strip.observe_graph_width(720.0);
+        strip.sync(&snap, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(
+                Instant::now() < deadline,
+                "initial v1 frames did not decode"
+            );
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let old_identity = strip.source.clone().expect("v1 identity");
+        assert_eq!(
+            first_pixel_rgba(strip.pixels_for_slot(&slots[0]).unwrap()),
+            [220, 20, 20, 255]
+        );
+
+        // Overwrite with new length/content at identical path and keep snap unchanged.
+        color_tag.store(2, Ordering::Release);
+        std::fs::write(&media, b"version-2-replaced-with-different-length").unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        // Simulate State::refresh() calling reset_if_source_changed() before sync().
+        assert!(
+            strip.reset_if_source_changed(&snap),
+            "same-path replacement must invalidate cached frames"
+        );
+        assert_eq!(
+            strip.cached_frame_count(),
+            0,
+            "stale pixels must disappear immediately upon replacement detection"
+        );
+        assert!(strip.pixels_for_slot(&slots[0]).is_none());
+        let v2_identity = strip.source.clone().expect("v2 identity");
+        assert_ne!(
+            v2_identity, old_identity,
+            "new decode must use fresh SourceIdentity"
+        );
+        assert_ne!(v2_identity.file_len, old_identity.file_len);
+
+        // Even though reset_if_source_changed already ran, sync must still report visual change
+        // and schedule fresh decode for v2.
+        assert!(strip.sync(&snap, None));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "v2 frames did not decode");
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        for slot in &slots {
+            assert_eq!(
+                first_pixel_rgba(strip.pixels_for_slot(slot).unwrap()),
+                [20, 220, 40, 255],
+                "every visible slot must reflect replacement media, not stale v1 pixels"
+            );
+        }
+
+        // 3. Same-length replacement with changed mtime plus a project_revision bump triggers
+        //    immediate invalidation even before the periodic interval elapses.
+        strip.metadata_recheck_interval = Duration::from_secs(60);
+        color_tag.store(3, Ordering::Release);
+        let same_len_payload = b"version-3-same-len-exact-40-byte-buffer!";
+        assert_eq!(
+            same_len_payload.len(),
+            b"version-2-replaced-with-different-length".len()
+        );
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&media)
+                .unwrap();
+            use std::io::Write;
+            let mut writer = &file;
+            writer.write_all(same_len_payload).unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(10))
+                .unwrap();
+        }
+        snap.project_revision = snap.project_revision.wrapping_add(1);
+        assert!(strip.sync(&snap, None));
+        assert_eq!(strip.cached_frame_count(), 0);
+        let v3_identity = strip.source.clone().expect("v3 identity");
+        assert_eq!(v3_identity.file_len, v2_identity.file_len);
+        assert_ne!(v3_identity.modified_nanos, v2_identity.modified_nanos);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "v3 frames did not decode");
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            first_pixel_rgba(strip.pixels_for_slot(&slots[0]).unwrap()),
+            [20, 40, 220, 255]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_in_flight_decode_from_old_file_identity_is_rejected_after_same_path_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-inflight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("inflight.mp4");
+        std::fs::write(&media, b"old-file-v1").unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let release_old = Arc::new(AtomicBool::new(false));
+        let release_old_ref = release_old.clone();
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let phase_ref = phase.clone();
+
+        let extractor: FrameExtractor = Arc::new(move |_path, time_ms, _dur, cancelled| {
+            if phase_ref.load(Ordering::Acquire) == 1 {
+                if time_ms == 0 {
+                    let _ = started_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !release_old_ref.load(Ordering::Acquire)
+                        && !cancelled()
+                        && Instant::now() < deadline
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // Deliberately return a frame even if cancelled on race boundary to verify
+                // drain_worker also enforces generation + SourceIdentity rejection.
+                return Some(FrameOutcome::Frame(solid_rgba(250, 10, 10)));
+            }
+            if cancelled() {
+                return None;
+            }
+            Some(FrameOutcome::Frame(solid_rgba(10, 210, 250)))
+        });
+
+        let snap = Engine::new(Project {
+            id: "inflight-replace".into(),
+            duration_ms: 60_000,
+            media_path: Some(media.to_string_lossy().into_owned()),
+            ..Project::default()
+        })
+        .snapshot();
+        let (_, slots) = plan_slots(60_000, 0, 60_000, 720.0);
+
+        let mut strip = ThumbnailStrip::with_extractor_and_recheck(
+            extractor,
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        strip.observe_graph_width(720.0);
+        strip.sync(&snap, None);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old worker batch should start");
+
+        // Replace media at same path while v1 decode is in-flight.
+        std::fs::write(&media, b"new-file-v2-with-more-bytes").unwrap();
+        phase.store(2, Ordering::Release);
+        release_old.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(25));
+
+        assert!(strip.sync(&snap, None));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slots.iter().any(|s| strip.pixels_for_slot(s).is_none()) {
+            assert!(Instant::now() < deadline, "fresh v2 frames did not decode");
+            strip.sync(&snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        for slot in &slots {
+            assert_eq!(
+                first_pixel_rgba(strip.pixels_for_slot(slot).unwrap()),
+                [10, 210, 250, 255],
+                "stale v1 in-flight frame must never populate fresh v2 strip"
             );
         }
 

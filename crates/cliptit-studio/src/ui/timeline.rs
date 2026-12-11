@@ -15,6 +15,8 @@ const TOPBAR_H: f32 = 36.0;
 const RULER_H: f32 = 24.0;
 const MARKERS_H: f32 = 26.0;
 const THUMBS_H: f32 = thumbnails::STRIP_HEIGHT;
+const THUMB_RETRY_W: f32 = 58.0;
+const THUMB_RETRY_H: f32 = 22.0;
 const WAVEFORM_H: f32 = 68.0;
 const AUDIO_EVENTS_H: f32 = 38.0;
 const CHAT_H: f32 = 36.0;
@@ -453,11 +455,12 @@ fn build_thumbnails_lane_visual(s: &State, start: u64, end: u64, graph_w: f32) -
             );
         }
         thumbnails::StripStatus::Unavailable(reason) => {
+            let status_w = (graph_w - 28.0 - THUMB_RETRY_W - 12.0).max(1.0);
             strip = strip.child(
                 label(reason.clone(), 10.5, AMBER)
                     .key("timeline-thumbnails-status")
                     .truncate()
-                    .w((graph_w - 28.0).max(1.0))
+                    .w(status_w)
                     .absolute(14.0, 15.0),
             );
         }
@@ -1138,7 +1141,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
     let thumbnails_visual = memo("memo-timeline-thumbnails", thumb_key, || {
         build_thumbnails_lane_visual(s, start, end, graph_w)
     });
-    let thumbnails_lane = col().w_full().h(THUMBS_H).child(thumbnails_visual).child(
+    let mut thumbnails_lane = col().w_full().h(THUMBS_H).child(thumbnails_visual).child(
         seek_surface(
             s,
             "timeline-thumbnails",
@@ -1148,6 +1151,36 @@ pub(super) fn view(s: &State, width: f32) -> El {
         )
         .absolute(GUTTER, 0.0),
     );
+    if matches!(
+        s.thumbnails.status(),
+        thumbnails::StripStatus::Unavailable(_)
+    ) {
+        let retry_x = GUTTER + (graph_w - THUMB_RETRY_W - 12.0).max(0.0);
+        let retry_y = (THUMBS_H - THUMB_RETRY_H) * 0.5;
+        thumbnails_lane = thumbnails_lane.child(
+            row()
+                .key("timeline-thumbnails-retry")
+                .role("button")
+                .label("Retry video thumbnails")
+                .help("Re-check FFmpeg and media file to load video thumbnails")
+                .focusable(true)
+                .focus_on_press()
+                .absolute(retry_x, retry_y)
+                .w(THUMB_RETRY_W)
+                .h(THUMB_RETRY_H)
+                .center()
+                .radius(4.0)
+                .fill(c(SURFACE))
+                .border(1.0, c(AMBER).alpha(0.6))
+                .hover(c(INK).alpha(0.08))
+                .press_scale(0.97)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.thumbnails.retry(&s.snapshot, s.waker.as_ref());
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                })
+                .child(label("Retry", 10.0, AMBER).truncate()),
+        );
+    }
 
     let waveform_visual = memo("memo-timeline-waveform", lane_key, || {
         build_waveform_lane_visual(s, start, end, graph_w)
@@ -1240,4 +1273,151 @@ pub(super) fn view(s: &State, width: f32) -> El {
         .child(navigator)
         .child(grid)
         .child(playhead_overlay(s, start, end, span, graph_w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliptit_core::{Engine, Project};
+    use rune::{Env, Runtime};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant, UNIX_EPOCH},
+    };
+
+    fn make_test_state(project: Project) -> State {
+        State::from_boot(Boot {
+            engine: Engine::new(project),
+            server: None,
+            settings_path: std::env::temp_dir().join(format!(
+                "cliptit-timeline-retry-settings-{}.json",
+                std::process::id()
+            )),
+            startup_error: None,
+        })
+    }
+
+    fn click_key(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("Missing timeline automation key: {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 30.0);
+    }
+
+    #[test]
+    fn unavailable_thumbnail_retry_control_restores_ready_frames_without_changing_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-timeline-retry-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"ui-retry-media").unwrap();
+
+        let project = Project {
+            id: "ui-retry-proj".into(),
+            duration_ms: 60_000,
+            media_path: Some(file.to_string_lossy().into_owned()),
+            ..Project::default()
+        };
+
+        let mut rt = Runtime::new(
+            make_test_state(project),
+            |s: &State, cx: &mut Cx<State>| view(s, cx.window_size().0),
+            (1480.0, TIMELINE_HEIGHT),
+            Env::new(true, 1.0),
+        );
+
+        let ffmpeg_ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = ffmpeg_ready.clone();
+        let rgba_bytes =
+            vec![160u8; (thumbnails::THUMB_PX_W as usize) * (thumbnails::THUMB_PX_H as usize) * 4];
+        let shared_rgba: Arc<[u8]> = Arc::from(rgba_bytes);
+        rt.state.thumbnails.set_test_extractor(
+            Arc::new(move |_path, _time_ms, _dur, cancelled| {
+                if cancelled() {
+                    return None;
+                }
+                if !ready_flag.load(Ordering::Acquire) {
+                    return Some(thumbnails::FrameOutcome::MissingFfmpeg);
+                }
+                Some(thumbnails::FrameOutcome::Frame(shared_rgba.clone()))
+            }),
+            Duration::ZERO,
+        );
+
+        rt.frame(0.0);
+        assert!(
+            rt.find("timeline-thumbnails-retry").is_none(),
+            "retry button must not appear while active"
+        );
+
+        // Drive sync until MissingFfmpeg puts the strip into Unavailable.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = rt.state.snapshot.clone();
+            if rt.state.thumbnails.sync(&snap, None) {
+                rt.invalidate();
+                rt.frame(1.0 / 30.0);
+            }
+            if matches!(
+                rt.state.thumbnails.status(),
+                thumbnails::StripStatus::Unavailable(_)
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected unavailable state");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            rt.find("timeline-thumbnails-retry").is_some(),
+            "retry button must appear when thumbnails are unavailable"
+        );
+
+        // Simulate FFmpeg becoming installed without changing project or path, then click Retry.
+        ffmpeg_ready.store(true, Ordering::Release);
+        click_key(&mut rt, "timeline-thumbnails-retry");
+        assert_eq!(
+            rt.state.thumbnails.status(),
+            &thumbnails::StripStatus::Active
+        );
+        assert!(
+            rt.find("timeline-thumbnails-retry").is_none(),
+            "retry button should hide once retry transitions strip back to active"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.find("timeline-thumb-slot-0").is_none()
+            || rt.find("timeline-thumbnails-status").is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "thumbnail slots did not render after clicking Retry"
+            );
+            let snap = rt.state.snapshot.clone();
+            if rt.state.thumbnails.sync(&snap, None) {
+                rt.invalidate();
+                rt.frame(1.0 / 30.0);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            rt.state.thumbnails.status(),
+            &thumbnails::StripStatus::Active
+        );
+        assert!(rt.find("timeline-thumbnails-retry").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
