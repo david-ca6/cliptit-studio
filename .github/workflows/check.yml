@@ -33,8 +33,12 @@ jobs:
           python-version: '3.12'
       - name: Install media and native build tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg cmake build-essential
+          # These packages only need Ubuntu. Ignore unrelated runner feeds.
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$sources" ]]; then sources=/etc/apt/sources.list; fi
+          apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_sources[@]}" update -qq
+          sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends ffmpeg cmake build-essential
       - name: Install the pinned Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
