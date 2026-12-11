@@ -227,3 +227,58 @@ fn native_preview_waits_for_the_current_play_request_only() {
     action(&engine, json!({"op":"preview_ready","play_id":second}));
     assert!(!engine.status().editor.unwrap().playing);
 }
+
+#[test]
+fn repeated_bounds_allow_rename_and_untouched_clip_can_be_deleted_after_close() {
+    let engine = Engine::demo();
+    open(&engine);
+    let delete = json!({"command":"delete_marker","id":CLIP});
+    assert!(
+        engine
+            .execute_json(delete.clone())
+            .unwrap_err()
+            .message
+            .contains("retry delete_marker")
+    );
+    action(
+        &engine,
+        json!({"op":"apply","action":{"op":"set_track","track":0,"volume":0.7}}),
+    );
+    engine.execute_json(json!({"command":"update_marker","id":CLIP,"start_ms":337400,"end_ms":363000,"label":"new name"})).unwrap();
+    assert!(
+        engine
+            .execute_json(json!({"command":"update_marker","id":CLIP,"end_ms":363001}))
+            .is_err()
+    );
+    action(&engine, json!({"op":"undo"}));
+    action(&engine, json!({"op":"close"}));
+    engine.execute_json(delete).unwrap();
+}
+
+#[test]
+fn late_source_positions_and_full_envelopes_can_be_split() {
+    use cliptit_core::{EditAction, Keyframe, MAX_KEYFRAMES, MAX_TIMELINE_MS, Sequence};
+    let start = MAX_TIMELINE_MS + 1;
+    for offset in [0, 2000] {
+        let mut seq = Sequence::new(start, start + 3000).unwrap();
+        seq.segments[0].zoom_keys = (0..MAX_KEYFRAMES)
+            .map(|i| Keyframe {
+                offset_ms: i as u64 + offset,
+                value: 2.0,
+            })
+            .collect();
+        seq.apply(
+            EditAction::Split {
+                id: seq.segments[0].id.clone(),
+                at_ms: 1500,
+            },
+            start + 3000,
+        )
+        .unwrap();
+        assert_eq!(seq.segments.len(), 2);
+        assert_eq!(
+            seq.segments[0].zoom_keys.len() + seq.segments[1].zoom_keys.len(),
+            MAX_KEYFRAMES + 1
+        );
+    }
+}

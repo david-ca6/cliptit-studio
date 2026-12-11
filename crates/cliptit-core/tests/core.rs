@@ -785,6 +785,7 @@ fn selection_markers_and_zoom_share_validation() {
     let engine = Engine::new(small_project());
     let marker = engine
         .execute(Command::AddMarker {
+            consume_in_revision: None,
             expected_generation: None,
             start_ms: 2_000,
             end_ms: Some(4_000),
@@ -1200,6 +1201,7 @@ fn lightweight_status_distinguishes_project_changes_from_transport_changes() {
     assert_eq!(after.project_revision, before.project_revision);
     engine
         .execute(Command::AddMarker {
+            consume_in_revision: None,
             expected_generation: None,
             start_ms: 100,
             end_ms: Some(200),
@@ -1556,4 +1558,35 @@ fn search_keeps_later_word_times_after_a_normalized_token() {
         .unwrap()
         .hits[0];
     assert_eq!(earlier.word_index, None);
+}
+
+#[test]
+fn matching_after_a_missing_token_requires_a_word_boundary_and_limited_scan() {
+    let mut span = TranscriptSpan {
+        id: "a".into(),
+        start_ms: 0,
+        end_ms: 5000,
+        text: "go cat".into(),
+        words: ["go", "missing", "a", "cat"]
+            .into_iter()
+            .map(|text| Word {
+                text: text.into(),
+                start_ms: 0,
+                end_ms: 1,
+            })
+            .collect(),
+    };
+    assert_eq!(matching_word(&span, &span.text, 4), Some(3));
+    span.words.pop();
+    assert_eq!(matching_word(&span, &span.text, 4), None);
+    span.text = "x".repeat(50_000) + "target";
+    span.words = vec![
+        Word {
+            text: "zz".into(),
+            start_ms: 0,
+            end_ms: 1
+        };
+        50_000
+    ];
+    assert_eq!(matching_word(&span, &span.text, 50_000), None);
 }

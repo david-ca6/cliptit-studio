@@ -25,7 +25,7 @@ The app does not install Python packages or model weights at startup. The core, 
 
 Use **All** to read speech and chat side by side. **Transcript** and **Chat** work with or without a search. Click a word, message, or search result to seek to its source time and return keyboard control to the timeline. Scrolling pauses follow mode. **Resume** returns to the playhead.
 
-To collect a clip, press **I** at one end and **O** at the other. The amber band shows the selection. Press **O** again to adjust the end. **Preview** plays the range once at 1x and stops at Out. Press **Enter** or click **Add clip** to keep it in **Moments**. This replaces the previous shortcut where O saved a range immediately.
+To collect a clip, press **I** at one end and **O** at the other. The amber band shows the selection. The earlier time becomes In, even if you marked it second. Press **O** again to adjust the range from that earlier time. **Preview** starts at 1x and stops at the later endpoint. Press **Enter** or click **Add clip** to keep it in **Moments**. This replaces the previous shortcut where O saved a range immediately.
 
 **Moments** lists clips and point bookmarks separately in source order. Click a name or time to seek, or use **Label** on a clip and **Edit** on a bookmark to change the text and color. Save the project to keep these markers. Clips refer to the original VOD. They do not create new video files.
 
@@ -62,7 +62,7 @@ Frame steps use nearby video packet timestamps from local ffprobe, including var
 
 ## Edit a Moment
 
-Double-click a clip in **Moments**, or select **Open**. The clip editor starts at sequence time zero. Use **Source** or **Esc** to return to the VOD. The source playhead stays where you left it. **Resume** reopens an edited sequence. **Preview** in Moments always plays the original range.
+Double-click a clip in **Moments**, or select **Open**. The clip editor starts at sequence time zero. Use **Source** or **Esc** to return to the VOD. **Open** keeps the current VOD position. A double-click first seeks to the clip start. Returning to Source keeps that position. **Resume** reopens an edited sequence. **Preview** in Moments always plays the original range.
 
 ![Native clip editor with a synthetic test pattern and demo waveform](assets/clip-editor.png)
 

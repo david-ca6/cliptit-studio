@@ -25,6 +25,7 @@ pub(super) struct Workspace {
     drag: Option<lanes::DropTarget>,
     grab_version: Option<u64>,
     slider: Option<(String, f32)>,
+    slider_target: Option<(String, u64)>,
 }
 
 impl Workspace {
@@ -127,6 +128,7 @@ pub(super) fn reconcile(s: &mut State) {
         };
     }
     s.edit.slider = None;
+    s.edit.slider_target = None;
     s.edit.drag = None;
     s.edit.grab_version = None;
     if !opening && s.edit.selected.is_none() {
@@ -193,6 +195,7 @@ pub(super) fn save_selection(s: &mut State) {
     if command(
         s,
         Op::SaveMoment {
+            selection_revision: Some(status(s).selection_revision),
             start_ms: range.start_ms,
             end_ms: range.end_ms,
             label: String::new(),
@@ -325,8 +328,9 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if (event.mods.cmd || event.mods.ctrl || event.mods.logo)
-        && matches!(&event.key,Key::Text(key) if key.eq_ignore_ascii_case("z"))
+    if event.is_command('z')
+        || (event.mods.cmd || event.mods.ctrl || event.mods.logo)
+            && matches!(&event.key,Key::Text(key) if key.eq_ignore_ascii_case("z"))
     {
         if !repeat {
             command(s, if event.mods.shift { Op::Redo } else { Op::Undo });

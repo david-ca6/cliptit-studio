@@ -238,14 +238,20 @@ impl Segment {
                 .filter(|key| key.offset_ms < local_ms)
                 .cloned()
                 .collect();
-            left_keys.push(Keyframe {
-                offset_ms: local_ms,
-                value: cut,
-            });
-            let mut right_keys = vec![Keyframe {
-                offset_ms: 0,
-                value: cut,
-            }];
+            // Outside the envelope the nearest key already holds the value.
+            if keys.last().unwrap().offset_ms >= local_ms {
+                left_keys.push(Keyframe {
+                    offset_ms: local_ms,
+                    value: cut,
+                });
+            }
+            let mut right_keys = Vec::new();
+            if keys[0].offset_ms <= local_ms {
+                right_keys.push(Keyframe {
+                    offset_ms: 0,
+                    value: cut,
+                });
+            }
             right_keys.extend(
                 keys.iter()
                     .filter(|key| key.offset_ms > local_ms)
@@ -320,7 +326,12 @@ pub struct Sequence {
 impl Sequence {
     /// A sequence with one base-lane segment for the source range.
     pub fn new(start_ms: u64, end_ms: u64) -> Result<Self, CoreError> {
-        check_range(start_ms, end_ms, MAX_TIMELINE_MS)?;
+        check_range(start_ms, end_ms, u64::MAX)?;
+        if end_ms - start_ms > MAX_TIMELINE_MS {
+            return Err(CoreError::validation(
+                "Clip exceeds the timeline duration limit",
+            ));
+        }
         Ok(Self {
             segments: vec![Segment::create(0, 0, start_ms, end_ms)?],
             levels: [1.0; TRACKS],
@@ -413,7 +424,7 @@ impl Sequence {
             segments,
             levels: self.levels,
         };
-        result.validate(MAX_TIMELINE_MS)?;
+        result.validate(u64::MAX)?;
         Ok(result)
     }
 
@@ -614,7 +625,7 @@ fn check_range(start_ms: u64, end_ms: u64, duration_ms: u64) -> Result<(), CoreE
             "Segment start must be before its end",
         ));
     }
-    if end_ms > duration_ms || end_ms > MAX_TIMELINE_MS {
+    if end_ms > duration_ms {
         return Err(CoreError::validation(
             "Segment range must be inside the source",
         ));

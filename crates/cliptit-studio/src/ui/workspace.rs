@@ -248,7 +248,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
     let monitor_detail = if preview_error.is_some() {
         "PREVIEW FAILED"
     } else if s.snapshot.transport.preview_end_ms.is_some() {
-        "CLIP PREVIEW / 1x"
+        "CLIP PREVIEW"
     } else if s.player.is_some() {
         "FIT / SOURCE"
     } else if s.snapshot.project.is_demo {
@@ -584,7 +584,7 @@ fn range_bar(s: &State, width: f32) -> El {
             range.is_some(),
             |s, tx| {
                 if let Some(r) = s.snapshot.selection {
-                    s.preview_clip(r.start_ms, r.end_ms);
+                    s.preview_clip(r.start_ms, r.end_ms, s.snapshot.project_generation);
                     tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
                 }
             },
@@ -693,7 +693,7 @@ fn marker_row(s: &State, marker: &cliptit_core::Marker) -> El {
             )
             .child(
                 button_tx(format!("preview-{id}"), "Preview", false, move |s, tx| {
-                    s.preview_clip(start, end);
+                    s.preview_clip(start, end, generation);
                     tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
                 })
                 .label("Preview original source range")

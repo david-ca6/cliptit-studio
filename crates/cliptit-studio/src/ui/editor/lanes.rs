@@ -271,9 +271,12 @@ fn block(s: &State, w: Window, x: &Segment, from: u64, to: u64) -> El {
                 let moving = d.dx.abs() > 3.0 || d.dy.abs() > 3.0;
                 let target = moving.then(|| drop_target(s, w, seg, d));
                 if d.phase == Phase::Up {
+                    let original = (seg.track, seg.at_ms);
                     s.edit.drag = None;
+                    let version = s.edit.grab_version.take();
                     if let Some(target) = target
-                        && s.edit.grab_version.take() == Some(status(s).version)
+                        && (target.track, target.at) != original
+                        && version == Some(status(s).version)
                         && apply(
                             s,
                             Edit::Move {

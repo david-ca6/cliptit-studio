@@ -144,6 +144,8 @@ pub enum Command {
     /// Omit `end_ms` (or repeat `start_ms`) for a point marker.
     AddMarker {
         #[serde(default)]
+        consume_in_revision: Option<u64>,
+        #[serde(default)]
         expected_generation: Option<u64>,
         start_ms: u64,
         #[serde(default)]
@@ -360,6 +362,8 @@ pub struct Snapshot {
     pub selection: Option<TimeRange>,
     #[serde(default)]
     pub pending_in_ms: Option<u64>,
+    #[serde(default)]
+    pub in_revision: u64,
     /// Changes only when replacing source data, never on marker edits.
     #[serde(default)]
     pub source_revision: u64,
@@ -389,6 +393,8 @@ pub struct EngineStatus {
     pub selection: Option<TimeRange>,
     #[serde(default)]
     pub pending_in_ms: Option<u64>,
+    #[serde(default)]
+    pub in_revision: u64,
     /// Changes only when replacing source data, never on marker edits.
     #[serde(default)]
     pub source_revision: u64,
@@ -441,10 +447,12 @@ pub(crate) struct MediaGuard {
 pub(crate) struct State {
     pub project: Project,
     pub(crate) editor: Option<crate::editor::Session>,
+    pub(crate) save_budget: crate::persistence::SaveBudget,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
     pub pending_in_ms: Option<u64>,
+    pub in_revision: u64,
     pub source_revision: u64,
     pub settings: Settings,
     pub jobs: Vec<Job>,
@@ -528,6 +536,7 @@ impl State {
             timeline: self.timeline,
             selection: self.selection,
             pending_in_ms: self.pending_in_ms,
+            in_revision: self.in_revision,
             source_revision: self.source_revision,
             settings: self.settings.clone(),
             jobs: self.jobs.clone(),
@@ -553,6 +562,7 @@ impl State {
             timeline: self.timeline,
             selection: self.selection,
             pending_in_ms: self.pending_in_ms,
+            in_revision: self.in_revision,
             source_revision: self.source_revision,
             settings: self.settings.clone(),
             jobs: self.jobs.clone(),
@@ -593,6 +603,17 @@ impl State {
         label: String,
         color: Option<String>,
     ) -> Result<Marker, CoreError> {
+        self.add_moment(start_ms, end_ms, label, color, None)
+    }
+
+    pub(crate) fn add_moment(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+        label: String,
+        color: Option<String>,
+        sequence: Option<crate::Sequence>,
+    ) -> Result<Marker, CoreError> {
         let color = normalize_color(color);
         validate_marker_fields(
             start_ms,
@@ -609,6 +630,14 @@ impl State {
             color,
         };
         self.project.markers.push(marker.clone());
+        if let Some(seq) = sequence {
+            self.project.sequences.insert(marker.id.clone(), seq);
+        }
+        if let Err(error) = self.save_budget.check(&self.project, self.source_revision) {
+            self.project.markers.pop();
+            self.project.sequences.remove(&marker.id);
+            return Err(error);
+        }
         self.touch_project();
         Ok(marker)
     }
@@ -747,9 +776,11 @@ impl Engine {
             project,
             transport: Transport::default(),
             editor: None,
+            save_budget: Default::default(),
             timeline,
             selection: None,
             pending_in_ms: None,
+            in_revision: 0,
             source_revision: 0,
             settings: Settings::default(),
             jobs: Vec::new(),
@@ -846,6 +877,7 @@ impl Engine {
         snapshot.timeline = status.timeline;
         snapshot.selection = status.selection;
         snapshot.pending_in_ms = status.pending_in_ms;
+        snapshot.in_revision = status.in_revision;
         snapshot.settings = status.settings;
         snapshot.jobs = status.jobs;
         snapshot.revision = status.revision;
@@ -1285,6 +1317,7 @@ impl Engine {
                     return Err(CoreError::validation("Load a source before setting In"));
                 }
                 state.pending_in_ms = Some(state.transport.position_ms);
+                state.in_revision = state.revision.wrapping_add(1);
                 state.selection = None;
             }
             Command::SetOut => {
@@ -1325,6 +1358,7 @@ impl Engine {
                 return Ok(serde_json::to_value(marker)?);
             }
             Command::AddMarker {
+                consume_in_revision,
                 start_ms,
                 end_ms,
                 label,
@@ -1333,6 +1367,13 @@ impl Engine {
             } => {
                 let end_ms = end_ms.unwrap_or(start_ms);
                 let marker = state.add_marker(start_ms, end_ms, label, color)?;
+                if consume_in_revision == Some(state.in_revision)
+                    && state
+                        .pending_in_ms
+                        .is_some_and(|at| at == start_ms || at == end_ms)
+                {
+                    state.pending_in_ms = None;
+                }
                 return Ok(serde_json::to_value(marker)?);
             }
             Command::UpdateMarker {
@@ -1344,18 +1385,11 @@ impl Engine {
                 ..
             } => {
                 let duration_ms = state.project.duration_ms;
-                if (start_ms.is_some() || end_ms.is_some())
-                    && (state.project.sequences.contains_key(&id)
-                        || state
-                            .editor
-                            .as_ref()
-                            .is_some_and(|e| e.status.marker_id == id))
-                {
-                    return Err(CoreError::new(
-                        ErrorCode::Conflict,
-                        "The source bounds of an open or edited clip cannot change",
-                    ));
-                }
+                let locked = state.project.sequences.contains_key(&id)
+                    || state
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.status.marker_id == id);
                 let marker = state
                     .project
                     .markers
@@ -1375,6 +1409,12 @@ impl Engine {
                     (None, Some(end)) => (marker.start_ms, end),
                     (None, None) => (marker.start_ms, marker.end_ms),
                 };
+                if locked && (start_ms, end_ms) != (marker.start_ms, marker.end_ms) {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "The source bounds of an open or edited clip cannot change",
+                    ));
+                }
                 let color = match color {
                     Some(color) => normalize_color(color),
                     None => marker.color.clone(),
@@ -1387,6 +1427,7 @@ impl Engine {
                     duration_ms,
                 )?;
                 let label = label.unwrap_or_else(|| marker.label.clone());
+                let old = marker.clone();
                 *marker = Marker {
                     id,
                     start_ms,
@@ -1394,6 +1435,16 @@ impl Engine {
                     label,
                     color,
                 };
+                let state = &mut *state;
+                if let Err(error) = state
+                    .save_budget
+                    .check(&state.project, state.source_revision)
+                {
+                    if let Some(m) = state.project.markers.iter_mut().find(|m| m.id == old.id) {
+                        *m = old;
+                    }
+                    return Err(error);
+                }
                 state.touch_project();
             }
             Command::DeleteMarker { id, .. } => {
@@ -1405,7 +1456,11 @@ impl Engine {
                 {
                     return Err(CoreError::new(
                         ErrorCode::Conflict,
-                        "Close the editor and use delete_edited_clip to remove edits",
+                        if state.project.sequences.contains_key(&id) {
+                            "Close the editor and use delete_edited_clip to remove edits"
+                        } else {
+                            "Close the editor and retry delete_marker to remove the untouched clip"
+                        },
                     ));
                 }
                 let index = state
@@ -1871,12 +1926,19 @@ pub fn matching_word(
     match_offset: usize,
 ) -> Option<usize> {
     let mut cursor = 0;
+    let mut resync = false;
     for (index, word) in span.words.iter().enumerate() {
         let text = word.text.to_lowercase();
+        let text = text.trim();
         if text.is_empty() {
             continue;
         }
-        let Some(relative) = indexed[cursor..].find(&text) else {
+        // A missing ASR token must not rescan the whole remaining passage.
+        // Bound work by the token bytes plus a fixed amount of nearby context.
+        let rest = &indexed[cursor..];
+        let limit = rest.floor_char_boundary(text.len().saturating_add(256).min(rest.len()));
+        let Some(relative) = rest[..limit].find(text) else {
+            resync = true;
             continue;
         };
         let start = cursor + relative;
@@ -1884,6 +1946,16 @@ pub fn matching_word(
             return None;
         }
         let end = start + text.len();
+        if resync {
+            let joined_left = text.starts_with(char::is_alphanumeric)
+                && indexed[..start].ends_with(char::is_alphanumeric);
+            let joined_right = text.ends_with(char::is_alphanumeric)
+                && indexed[end..].starts_with(char::is_alphanumeric);
+            if joined_left || joined_right {
+                continue;
+            }
+            resync = false;
+        }
         if match_offset < end {
             return Some(index);
         }

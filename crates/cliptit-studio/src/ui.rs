@@ -759,10 +759,10 @@ impl State {
         }
     }
 
-    fn preview_clip(&mut self, start: u64, end: u64) {
+    fn preview_clip(&mut self, start: u64, end: u64, generation: u64) {
         transport_keys::release(self);
         if self.try_dispatch(json!({"command":"play_range","start_ms":start,"end_ms":end,
-            "expected_generation":self.snapshot.project_generation}))
+            "expected_generation":generation}))
         {
             self.keys = transport_keys::TransportKeys::default();
             self.notice = format!("Clip preview / {}", markers::time_text(start, end));
@@ -2425,6 +2425,97 @@ mod tests {
                 samples[45], samples[85]
             );
         }
+    }
+
+    #[test]
+    fn native_edit_shortcuts_and_snapped_no_op_keep_history() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "sequence-ruler");
+        press(&mut rt, Key::Text("s".into()));
+        for (shift, count) in [(false, 1), (true, 2)] {
+            rt.key(KeyEvent {
+                key: Key::Command('z'),
+                mods: Mods {
+                    cmd: true,
+                    shift,
+                    ..Default::default()
+                },
+            });
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
+                count
+            );
+        }
+        let before = rt.state.snapshot.editor.as_ref().unwrap().version;
+        let id = &rt.state.snapshot.sequence.as_ref().unwrap().segments[1].id;
+        let (x, y) = rt.find(&format!("segment-{id}")).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 5., y);
+        rt.frame(0.016);
+        rt.pointer_up(x + 5., y);
+        settle(&mut rt);
+        assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().version, before);
+    }
+
+    #[test]
+    fn animated_drag_uses_original_offset_and_navigation_includes_endpoint_keys() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "sequence-ruler");
+        click(&mut rt, "split");
+        click(&mut rt, "key-volume");
+        press(&mut rt, Key::Home);
+        click(&mut rt, "volume-next");
+        assert_eq!(
+            rt.state.snapshot.editor.as_ref().unwrap().position_ms,
+            12800
+        );
+        editor::seek(&mut rt.state, 14000);
+        click(&mut rt, "edit-play");
+        let (x, y) = rt.find("adjust-volume").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        let e = rt.state.snapshot.editor.as_ref().unwrap();
+        assert!(!e.playing);
+        let offset = e.position_ms - 12800;
+        editor::seek(&mut rt.state, 19000);
+        rt.pointer_move(x - 8., y);
+        rt.frame(0.016);
+        rt.pointer_up(x - 8., y);
+        settle(&mut rt);
+        let keys = &rt.state.snapshot.sequence.as_ref().unwrap().segments[1].volume_keys;
+        assert_eq!(keys.last().unwrap().offset_ms, offset);
+    }
+
+    #[test]
+    fn a_new_in_survives_an_older_draft_and_stale_preview_is_rejected() {
+        let mut rt = runtime(1480., 940.);
+        rt.state.seek(1000);
+        press(&mut rt, Key::Text("m".into()));
+        rt.state
+            .engine
+            .execute_json(json!({"command":"set_in"}))
+            .unwrap();
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.engine.status().pending_in_ms, Some(1000));
+        let generation = rt.state.snapshot.project_generation;
+        let pressed = std::time::Instant::now();
+        transport_keys::press_arrow(&mut rt.state, 1, pressed);
+        transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+        let project = rt.state.snapshot.project.clone();
+        rt.state
+            .engine
+            .execute_json(
+                json!({"command":"import_project","project":project,"discard_unsaved":true}),
+            )
+            .unwrap();
+        rt.state.preview_clip(1000, 2000, generation);
+        assert!(!transport(&rt).playing);
+        assert!(transport(&rt).preview_end_ms.is_none());
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub(super) const MARKER_COLORS: [(Option<&str>, &str); 7] = [
 pub(super) struct MarkerDraft {
     pub(super) project_generation: u64,
     pub(super) editor_version: Option<u64>,
+    pub(super) selection_revision: Option<u64>,
     pub(super) id: Option<String>,
     pub(super) start_ms: u64,
     pub(super) end_ms: u64,
@@ -85,6 +86,12 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         MarkerDraft {
             project_generation: s.snapshot.project_generation,
             editor_version,
+            selection_revision: s
+                .snapshot
+                .editor
+                .as_ref()
+                .map(|e| e.selection_revision)
+                .or_else(|| pending.map(|_| s.snapshot.in_revision)),
             id: None,
             start_ms,
             end_ms,
@@ -103,6 +110,7 @@ pub(super) fn open_edit(s: &mut State, id: &str, tx: &mut Tx) {
     let draft = MarkerDraft {
         project_generation: s.snapshot.project_generation,
         editor_version: None,
+        selection_revision: None,
         id: Some(marker.id.clone()),
         start_ms: marker.start_ms,
         end_ms: marker.end_ms,
@@ -134,7 +142,7 @@ pub(super) fn commit(s: &mut State) {
     };
     if let Some(version) = draft.editor_version {
         if s.try_dispatch(json!({"command":"editor","expected_version":version,
-            "action":{"op":"save_moment","start_ms":draft.start_ms,"end_ms":draft.end_ms,
+            "action":{"op":"save_moment","selection_revision":draft.selection_revision,"start_ms":draft.start_ms,"end_ms":draft.end_ms,
             "label":s.marker_text.text.trim(),"color":draft.color}}))
         {
             s.edit.notice = Some(if draft.start_ms == draft.end_ms {
@@ -157,6 +165,7 @@ pub(super) fn commit(s: &mut State) {
     let mut command = match &draft.id {
         None => json!({
             "command": "add_marker",
+            "consume_in_revision":draft.selection_revision,
             "expected_generation": draft.project_generation,
             "start_ms": draft.start_ms,
             "end_ms": draft.end_ms,
@@ -176,13 +185,6 @@ pub(super) fn commit(s: &mut State) {
         fields.remove("label");
     }
     if s.try_dispatch(command) {
-        if draft.id.is_none()
-            && s.snapshot
-                .pending_in_ms
-                .is_some_and(|at| at == draft.start_ms || at == draft.end_ms)
-        {
-            s.clear_range();
-        }
         s.notice = if draft.id.is_some() {
             "Marker updated".into()
         } else {

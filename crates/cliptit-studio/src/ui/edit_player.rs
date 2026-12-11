@@ -261,7 +261,8 @@ impl TrackSlot {
         let volume_changed = match self.applied_volume {
             None => true,
             Some(prev) => {
-                (volume == 0.0 && prev != 0.0)
+                (prev == 0.0 && volume > 0.0)
+                    || (volume == 0.0 && prev != 0.0)
                     || (volume == 1.0 && prev != 1.0)
                     || (volume - prev).abs() >= VOLUME_EPSILON
             }
@@ -338,6 +339,7 @@ pub(super) struct Presentation {
     size: Option<(u32, u32)>,
     error: Option<String>,
     pub priming: bool,
+    backing_error: Option<String>,
     // A/B cuts can replace the underlying player on the same visible track.
     mounted: [Option<usize>; TRACKS],
     standby: Option<usize>,
@@ -617,13 +619,7 @@ impl EditPlayer {
 
         self.error = self
             .visible_track
-            .and_then(|track| self.tracks[track].error.clone())
-            .or_else(|| {
-                self.tracks
-                    .iter()
-                    .filter(|slot| slot.active)
-                    .find_map(|slot| slot.error.clone())
-            });
+            .and_then(|track| self.tracks[track].error.clone());
     }
 
     fn standby_matches_swap(
@@ -795,9 +791,21 @@ impl EditPlayer {
         false
     }
 
+    fn backing_error(&self) -> Option<String> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(i, slot)| Some(*i) != self.visible_track && slot.active)
+            .find_map(|(i, slot)| {
+                slot.error
+                    .as_ref()
+                    .map(|message| format!("Track {} audio unavailable. {message}", i + 1))
+            })
+    }
     pub(super) fn presentation(&self) -> Presentation {
         Presentation {
             track: self.visible_track,
+            backing_error: self.backing_error(),
             mounted: std::array::from_fn(|i| {
                 let slot = &self.tracks[i];
                 slot.player
@@ -933,6 +941,19 @@ impl EditPlayer {
             }
         }
 
+        if let Some(warning) = self.backing_error() {
+            root = root.child(
+                label(&warning, 11., AMBER)
+                    .key("edit-audio-warning")
+                    .help(warning.clone())
+                    .truncate()
+                    .w((width - 20.).max(1.))
+                    .fill(c(PANEL))
+                    .px(8.)
+                    .h(26.)
+                    .absolute(10., 10.),
+            );
+        }
         root
     }
 
@@ -2473,6 +2494,15 @@ mod tests {
         assert!(rt.find("edit-program-frame").is_some());
         assert!(rt.find("edit-program-video-2").is_some());
 
+        rt.state.tracks[0].error = Some("Audio decoder failed".into());
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("edit-audio-warning").is_some());
+        assert!(rt.find("edit-program-video-2").is_some());
+        let slot = &mut rt.state.tracks[2];
+        slot.apply_audio(0.);
+        slot.apply_audio(0.001);
+        assert_eq!(slot.player.as_ref().unwrap().volume(), 0.001);
         // Playback error renders an actionable message instead of a blank frame.
         let mut errored = EditPlayer::default();
         errored.path = Some("missing.mp4".into());

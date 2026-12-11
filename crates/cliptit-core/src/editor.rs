@@ -24,6 +24,8 @@ pub enum EditorCommand {
     SetOut,
     ClearSelection,
     SaveMoment {
+        #[serde(default)]
+        selection_revision: Option<u64>,
         start_ms: u64,
         end_ms: u64,
         #[serde(default)]
@@ -53,6 +55,7 @@ pub struct EditorStatus {
     /// Only this playback request can start the clock after decoder warmup.
     pub waiting_for_preview: Option<u64>,
     pub pending_in_ms: Option<u64>,
+    pub selection_revision: u64,
     pub selection: Option<TimeRange>,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -60,7 +63,7 @@ pub struct EditorStatus {
 
 pub(crate) struct Session {
     pub status: EditorStatus,
-    original: Sequence,
+    original: Option<Sequence>,
     // None restores an untouched moment without serializing a redundant sequence.
     undo: VecDeque<Option<Sequence>>,
     redo: Vec<Option<Sequence>>,
@@ -104,12 +107,10 @@ fn conflict(message: &str) -> CoreError {
 impl State {
     pub(crate) fn active_sequence(&self) -> Option<&Sequence> {
         let editor = self.editor.as_ref()?;
-        Some(
-            self.project
-                .sequences
-                .get(&editor.status.marker_id)
-                .unwrap_or(&editor.original),
-        )
+        self.project
+            .sequences
+            .get(&editor.status.marker_id)
+            .or(editor.original.as_ref())
     }
 
     pub(crate) fn open_editor(&mut self, marker_id: String) -> Result<(), CoreError> {
@@ -122,13 +123,13 @@ impl State {
         if marker.is_point() {
             return Err(CoreError::validation("Select a clip, not a bookmark"));
         }
-        let original = Sequence::new(marker.start_ms, marker.end_ms)?;
-        let duration_ms = self
-            .project
-            .sequences
-            .get(&marker_id)
-            .unwrap_or(&original)
-            .duration_ms();
+        let (original, duration_ms) = if let Some(saved) = self.project.sequences.get(&marker_id) {
+            (None, saved.duration_ms())
+        } else {
+            let initial = Sequence::new(marker.start_ms, marker.end_ms)?;
+            let duration = initial.duration_ms();
+            (Some(initial), duration)
+        };
         self.transport.playing = false;
         self.transport.preview_end_ms = None;
         self.transport.seek_revision = self.transport.seek_revision.wrapping_add(1);
@@ -144,6 +145,7 @@ impl State {
                 preview_attached: false,
                 waiting_for_preview: None,
                 pending_in_ms: None,
+                selection_revision: 0,
                 selection: None,
                 can_undo: false,
                 can_redo: false,
@@ -187,6 +189,7 @@ impl State {
         let editor = self.editor.as_mut().unwrap();
         let id = &editor.status.marker_id;
         let undoing = matches!(command, EditorCommand::Undo);
+        let redoing = matches!(command, EditorCommand::Redo);
         let replacement = match command {
             EditorCommand::Close => {
                 self.editor = None;
@@ -240,6 +243,7 @@ impl State {
                     ));
                 }
                 editor.status.pending_in_ms = Some(editor.status.position_ms);
+                editor.status.selection_revision = self.revision.wrapping_add(1);
                 editor.status.selection = None;
                 return Ok(());
             }
@@ -255,6 +259,7 @@ impl State {
                         "Move the playhead away from In before setting Out",
                     ));
                 }
+                e.selection_revision = self.revision.wrapping_add(1);
                 e.selection = Some(TimeRange {
                     start_ms: now.min(anchor),
                     end_ms: now.max(anchor),
@@ -268,6 +273,7 @@ impl State {
                 return Ok(());
             }
             EditorCommand::SaveMoment {
+                selection_revision,
                 start_ms,
                 end_ms,
                 label,
@@ -293,12 +299,13 @@ impl State {
                             CoreError::validation("The selection only contains a gap")
                         })?;
                     let last = sub.segments.iter().map(|x| x.end_ms).max().unwrap();
-                    let marker = self.add_marker(first, last, label, color)?;
-                    self.project.sequences.insert(marker.id, sub);
+                    self.add_moment(first, last, label, color, Some(sub))?;
                 }
                 let e = &mut self.editor.as_mut().unwrap().status;
-                e.pending_in_ms = None;
-                e.selection = None;
+                if selection_revision.is_none_or(|rev| rev == e.selection_revision) {
+                    e.pending_in_ms = None;
+                    e.selection = None;
+                }
                 return Ok(());
             }
             EditorCommand::Pause => {
@@ -337,9 +344,9 @@ impl State {
                     .project
                     .sequences
                     .get(id)
-                    .unwrap_or(&editor.original)
+                    .or(editor.original.as_ref())
+                    .expect("an open clip has an original or saved sequence")
                     .edited(action, self.project.duration_ms)?;
-                editor.redo.clear();
                 Some(next)
             }
             EditorCommand::Undo => editor
@@ -355,9 +362,24 @@ impl State {
             Some(next) => self.project.sequences.insert(id.clone(), next),
             None => self.project.sequences.remove(id),
         };
+        if let Err(error) = self.save_budget.check(&self.project, self.source_revision) {
+            let rejected = match old {
+                Some(previous) => self.project.sequences.insert(id.clone(), previous),
+                None => self.project.sequences.remove(id),
+            };
+            if undoing {
+                editor.undo.push_back(rejected);
+            } else if redoing {
+                editor.redo.push(rejected);
+            }
+            return Err(error);
+        }
         if undoing {
             editor.redo.push(old);
         } else {
+            if !redoing {
+                editor.redo.clear();
+            }
             editor.undo.push_back(old);
             // Keep at least the last edit. A large sequence should not retain
             // 64 complete copies of all its keys and segment strings.
@@ -387,7 +409,8 @@ impl State {
             .project
             .sequences
             .get(id)
-            .unwrap_or(&editor.original)
+            .or(editor.original.as_ref())
+            .expect("an open clip has an original or saved sequence")
             .duration_ms();
         editor.status.position_ms = editor.status.position_ms.min(editor.status.duration_ms);
         editor.status.pending_in_ms = None;

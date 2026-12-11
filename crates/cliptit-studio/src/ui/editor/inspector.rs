@@ -22,6 +22,9 @@ impl Control {
         }
     }
     fn set(self, s: &mut State, value: f32) {
+        self.set_at(s, value, None);
+    }
+    fn set_at(self, s: &mut State, value: f32, target: Option<&(String, u64)>) {
         let (lo, hi) = self.range();
         let value = (value.clamp(lo, hi) * 100.0).round() / 100.0;
         let action = match self {
@@ -38,7 +41,11 @@ impl Control {
                         parameter,
                         value,
                     }
-                } else if let Some(offset_ms) = offset(s, x) {
+                } else if let Some(offset_ms) = match target {
+                    Some((segment, at)) if segment == &id => Some(*at),
+                    Some(_) => None,
+                    None => offset(s, x),
+                } {
                     Edit::SetKey {
                         id,
                         parameter,
@@ -119,6 +126,13 @@ fn slider(s: &State, control: Control, current: f32, width: f32, enabled: bool) 
             .on_set_value(move |s: &mut State, v, _| control.set(s, v as f32))
             .on_step(move |s: &mut State, n, _| control.set(s, current + n as f32 * 0.01))
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if d.phase == Phase::Down && !d.cancelled() && status(s).version == version {
+                    if status(s).playing {
+                        command(s, Op::Pause);
+                    }
+                    s.edit.slider_target =
+                        selected(s).and_then(|x| offset(s, x).map(|at| (x.id.clone(), at)));
+                }
                 if d.cancelled()
                     || s.snapshot
                         .editor
@@ -126,12 +140,14 @@ fn slider(s: &State, control: Control, current: f32, width: f32, enabled: bool) 
                         .is_none_or(|e| e.version != version)
                 {
                     s.edit.slider = None;
+                    s.edit.slider_target = None;
                     return;
                 }
                 let v = lo + (d.x / d.w).clamp(0.0, 1.0) * (hi - lo);
                 if d.phase == Phase::Up {
                     s.edit.slider = None;
-                    control.set(s, v);
+                    let target = s.edit.slider_target.take();
+                    control.set_at(s, v, target.as_ref());
                 } else {
                     s.edit.slider = Some((key.to_owned(), v));
                 }
@@ -192,11 +208,11 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
     let previous = envelope
         .iter()
         .rev()
-        .find(|k| k.offset_ms < local)
+        .find(|k| x.at_ms + k.offset_ms < status(s).position_ms)
         .map(|k| x.at_ms + k.offset_ms);
     let next = envelope
         .iter()
-        .find(|k| k.offset_ms > local)
+        .find(|k| x.at_ms + k.offset_ms > status(s).position_ms)
         .map(|k| x.at_ms + k.offset_ms);
     let id = x.id.clone();
     let reset_id = id.clone();

@@ -89,6 +89,8 @@ The UI calls range markers clips and point markers bookmarks. Send these command
 - `select_range` sets a complete range. `clear_selection` clears both pending and complete ranges. Only `save_selection` writes the selection into the project. It adds a range marker and clears the selection in one operation. Optional `expected_selection` rejects a changed range.
 - `play_range` starts a one-time preview at 1x. It leaves the selection intact. Both clocks stop at `transport.preview_end_ms` and advance `seek_revision` to reject late decoder samples. A seek, pause, frame step, reverse playback, or source change cancels the stop point. `play_range` and `save_selection` accept the same optional `expected_generation` as marker commands.
 
+A source marker dialog can pass the `in_revision` it captured at In as `consume_in_revision` on `add_marker`. The command clears only that pending In, and only when it is one of the marker endpoints. Omit the field to keep In. This also protects an In that another client set at the same timestamp.
+
 A marker is a point when `start_ms == end_ms` and a range otherwise. New `label` input is optional text (default empty, at most 500 characters, no control characters). Existing version-1 labels remain readable and can be resaved; updates that omit `label` preserve them. `color` is optional `#RRGGBB` and is stored uppercase. Markers without a color use the default amber. Marker commands accept optional `expected_generation`, checked under the core lock against `project_generation` from the state or status response. A mismatch returns `conflict` without changing a reloaded project.
 
 ```json
@@ -133,9 +135,9 @@ A native preview host sends `attach_preview` once per session. On forward play i
 
 Editor transport uses sequence milliseconds. `set_rate` accepts magnitudes from 0.1 to 8 in either direction. `step_frame` takes a direction of -1 or 1. It pauses and uses the same frame index as the source timeline, with the nearest visible cut as a limit. A gap uses nominal timing. The source playhead stays in place.
 
-`set_in`, `set_out` and `clear_selection` change the session only. Send the selection bounds to `save_moment` to create an independent sequence with all intersecting tracks and interpolated keyframes. The marker bounds span its source media. Equal bounds add a source bookmark on the top visible segment. A gap has no source picture to bookmark. Saving clears the selection. The new Moment belongs to the project and stays separate from the open sequence's undo history.
+`set_in`, `set_out` and `clear_selection` change the session only. Send the selection bounds to `save_moment` to create an independent sequence with all intersecting tracks and interpolated keyframes. The marker bounds span its source media. Equal bounds add a source bookmark on the top visible segment. A gap has no source picture to bookmark. Saving clears the selection. A dialog can pass the original `editor.selection_revision` as `selection_revision` to preserve any newer selection. The new Moment belongs to the project and stays separate from the open sequence's undo history.
 
-Use `expected_generation` on open and `expected_version` on editor commands to reject stale actions. Each open, edit, undo and redo changes the editor version. Seeking and editing pause sequence playback. Forward play at the end restarts at zero. Reverse play stops at zero. Closing leaves edits in the project and clears session history. Save the project to write them to disk.
+Use `expected_generation` on open and `expected_version` on editor commands to reject stale actions. Each open, edit, undo and redo changes the editor version. Seeking and editing pause sequence playback. Forward play at the end restarts at zero. Reverse play stops at zero. Closing leaves edits in the project and clears session history. An edit that would exceed the project file limit returns `request_too_large` and preserves the sequence and undo history. Save the project to write them to disk.
 
 | Apply operation | Fields | Effect |
 | --- | --- | --- |
@@ -159,7 +161,7 @@ An open or edited clip keeps its original source bounds. Labels and colors remai
 {"command":"search","query":"duck","source":"all","limit":100,"offset":0}
 ```
 
-Search sources are `all`, `chat`, and `transcript`. Search is case-insensitive and returns exact source text. Transcript results seek to the first matching model word when word timing is available. Segment-only results use the original span start. Results are ordered by source time, then stable ID. The default page size is 100 and the maximum is 1000. An empty query returns no hits. The response contains `query`, `total`, `offset`, `limit`, and `hits`.
+Search sources are `all`, `chat`, and `transcript`. Search is case-insensitive and returns exact source text. Transcript results seek to the first matching model word when word timing is available. The matcher scans up to 256 bytes of context per token. After a missing token it requires a word boundary before using another timestamp. Unaligned results use the original span start. Results are ordered by source time, then stable ID. The default page size is 100 and the maximum is 1000. An empty query returns no hits. The response contains `query`, `total`, `offset`, `limit`, and `hits`.
 
 ```json
 {"command":"chat_analytics","bucket_ms":10000}
