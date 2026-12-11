@@ -586,7 +586,7 @@ impl State {
         }
     }
 
-    fn add_marker(
+    pub(crate) fn add_marker(
         &mut self,
         start_ms: u64,
         end_ms: u64,
@@ -1107,7 +1107,7 @@ impl Engine {
             Command::Editor {
                 action,
                 expected_version,
-            } => state.run_editor(action, expected_version)?,
+            } => state.run_editor(self, action, expected_version)?,
             Command::DeleteEditedClip {
                 id,
                 expected_project_revision,
@@ -1645,7 +1645,7 @@ impl Engine {
             ),
             (
                 "editor",
-                "Edit the active sequence. Operations: seek, play, pause, apply, undo, redo, close",
+                "Edit the active sequence. Operations: seek, play, pause, attach_preview, preview_ready, set_rate, step_frame, set_in, set_out, clear_selection, save_moment, apply, undo, redo, close",
                 json!({"command":"editor","action":{"op":"apply","action":{"op":"split","id":"segment-id","at_ms":1000}}}),
             ),
             (

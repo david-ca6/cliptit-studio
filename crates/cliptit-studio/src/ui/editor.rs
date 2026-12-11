@@ -1,5 +1,5 @@
-//! Sequence workspace. The UI owns the selection, viewport and pending drags.
-//! The engine owns playback, edit history and the persisted sequence.
+//! The UI owns segment focus, the viewport and pending drags.
+//! The engine owns In/Out, playback, edit history and the persisted sequence.
 use super::*;
 use cliptit_core::{EditAction as Edit, EditorCommand as Op, Parameter, Segment, Sequence, TRACKS};
 use rune::{Drag, Phase, Shape};
@@ -12,7 +12,11 @@ const LANE_COLORS: [&str; TRACKS] = [CYAN, "#a6acff", AMBER];
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub(super) notice: Option<&'static str>,
     clip: Option<String>,
+    // Index the source bin once per project revision, never per clock sample.
+    clips: Vec<usize>,
+    live: PlaybackDisplay,
     selected: Option<String>,
     track: usize,
     // None fits the sequence. Otherwise the viewport follows the playhead.
@@ -21,6 +25,75 @@ pub(super) struct Workspace {
     drag: Option<lanes::DropTarget>,
     grab_version: Option<u64>,
     slider: Option<(String, f32)>,
+}
+
+impl Workspace {
+    pub(super) fn needs_index(&self) -> bool {
+        self.clips.is_empty()
+    }
+}
+
+struct PlaybackDisplay {
+    time: rune::LiveText,
+    head: rune::Live<[f32; 2]>,
+    width: std::cell::Cell<f32>,
+}
+
+impl Default for PlaybackDisplay {
+    fn default() -> Self {
+        Self {
+            time: rune::LiveText::new("00:00.000"),
+            head: rune::Live::new([0., 0.]),
+            width: Default::default(),
+        }
+    }
+}
+
+pub(super) fn index_clips(s: &mut State) {
+    let markers = &s.snapshot.project.markers;
+    let mut indices: Vec<usize> = (0..markers.len())
+        .filter(|&i| !markers[i].is_point())
+        .collect();
+    indices.sort_by_key(|&i| markers[i].start_ms);
+    s.edit.clips = indices;
+}
+
+// During steady playback, Rune can redraw video, time and playhead without
+// rebuilding the element tree. Recommit on a cut, an effect, or a control change.
+pub(super) fn tick_display(s: &mut State, previous: Option<(u64, bool)>) -> bool {
+    let e = status(s);
+    let at = e.position_ms;
+    let playing = e.playing;
+    s.edit.live.time.set(format_time(at));
+    let page_changed = lanes::update_head(s);
+    let Some((old, was_playing)) = previous else {
+        return true;
+    };
+    if page_changed || playing != was_playing || (!playing && at != old) {
+        return true;
+    }
+    if old == at {
+        return false;
+    }
+    let crosses = |edge: u64| (old < edge) != (at < edge) || (old == edge) != (at == edge);
+    // The player reports changes to the visible track and mounted players.
+    // Only the selected segment changes the split button or inspector.
+    let Some(x) = selected(s) else { return false };
+    let end = x.at_ms + x.duration_ms();
+    if crosses(x.at_ms) || crosses(end) {
+        return true;
+    }
+    if !(x.at_ms..=end).contains(&at) {
+        return false;
+    }
+    let local = at - x.at_ms;
+    let last = old.saturating_sub(x.at_ms);
+    [&x.zoom_keys, &x.volume_keys].into_iter().any(|keys| {
+        let index = |ms| keys.binary_search_by_key(&ms, |k| k.offset_ms);
+        index(last) != index(local)
+    }) || [Parameter::Zoom, Parameter::Volume]
+        .into_iter()
+        .any(|p| x.value(p, last) != x.value(p, local))
 }
 
 pub(super) fn open(s: &mut State, id: &str, generation: u64, tx: &mut Tx) {
@@ -35,6 +108,7 @@ pub(super) fn open(s: &mut State, id: &str, generation: u64, tx: &mut Tx) {
 pub(super) fn reconcile(s: &mut State) {
     let (Some(status), Some(seq)) = (&s.snapshot.editor, &s.snapshot.sequence) else {
         s.program.clear();
+        s.keys = transport_keys::TransportKeys::default();
         s.edit = Workspace::default();
         s.timeline_focused_once = false;
         s.last_follow_key.clear();
@@ -90,16 +164,17 @@ fn selected(s: &State) -> Option<&Segment> {
         .iter()
         .find(|x| &x.id == id)
 }
-fn command(s: &mut State, action: Op) -> bool {
+pub(super) fn command(s: &mut State, action: Op) -> bool {
     let Some(editor) = &s.snapshot.editor else {
         return false;
     };
+    s.edit.notice = None;
     s.try_dispatch(json!({"command":"editor","expected_version":editor.version,"action":action}))
 }
 fn apply(s: &mut State, action: Edit) -> bool {
     command(s, Op::Apply { action })
 }
-fn seek(s: &mut State, position_ms: u64) {
+pub(super) fn seek(s: &mut State, position_ms: u64) {
     command(
         s,
         Op::Seek {
@@ -108,16 +183,43 @@ fn seek(s: &mut State, position_ms: u64) {
     );
 }
 fn toggle(s: &mut State) {
-    command(
+    transport_keys::toggle_play(s);
+}
+
+pub(super) fn save_selection(s: &mut State) {
+    let Some(range) = status(s).selection else {
+        return;
+    };
+    if command(
         s,
-        if status(s).playing {
-            Op::Pause
+        Op::SaveMoment {
+            start_ms: range.start_ms,
+            end_ms: range.end_ms,
+            label: String::new(),
+            color: None,
+        },
+    ) {
+        s.edit.notice = Some("Added selection to Moments");
+    }
+}
+
+pub(super) fn zoom(s: &mut State, closer: bool) {
+    let duration = status(s).duration_ms;
+    if duration == 0 {
+        return;
+    }
+    let span = s.edit.span.unwrap_or(duration).min(duration);
+    lanes::zoom(
+        s,
+        if closer {
+            (span / 2).max(100).min(span)
         } else {
-            Op::Play
+            span * 2
         },
     );
 }
 fn back(s: &mut State, tx: &mut Tx) {
+    transport_keys::release(s);
     if command(s, Op::Close) {
         s.notice = "Back to source. Save the project to keep your edits.".into();
         tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
@@ -204,6 +306,19 @@ fn save(s: &mut State) {
 }
 pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let repeat = tx.key_repeat();
+    if event.is_command('f') || event.is_command('o') {
+        if !repeat {
+            back(s, tx);
+            if s.snapshot.editor.is_none() {
+                if event.is_command('f') {
+                    tx.focus("source-search", true);
+                } else {
+                    s.dialog = Some(Dialog::Import);
+                }
+            }
+        }
+        return true;
+    }
     if event.is_command('s') {
         if !repeat {
             save(s);
@@ -226,18 +341,8 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return false;
     }
-    let at = status(s).position_ms;
-    let step = if event.mods.shift { 1_000 } else { 10 };
+
     match &event.key {
-        Key::Left => seek(s, at.saturating_sub(step)),
-        Key::Right => seek(s, at.saturating_add(step)),
-        Key::Home => seek(s, 0),
-        Key::End => seek(s, status(s).duration_ms),
-        Key::Text(key) if key == " " => {
-            if !repeat {
-                toggle(s)
-            }
-        }
         Key::Text(key) if key.eq_ignore_ascii_case("s") => {
             if !repeat {
                 split(s)
@@ -250,83 +355,99 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape => {
             if !repeat {
-                back(s, tx)
+                if status(s).selection.is_some() || status(s).pending_in_ms.is_some() {
+                    command(s, Op::ClearSelection);
+                } else {
+                    back(s, tx)
+                }
             }
         }
-        _ => return false,
+        _ => return transport_keys::on_key(s, event, tx),
     }
     true
 }
 
+fn clip_row(s: &State, index: usize) -> El {
+    let m = &s.snapshot.project.markers[s.edit.clips[index]];
+    let (start, end) = (m.start_ms, m.end_ms);
+    let active = m.id == status(s).marker_id;
+
+    col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(7.0)
+        .fill(if active {
+            c(CYAN).alpha(0.05)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border_sides([0.0, 0.0, 1.0, 0.0], c(LINE))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(7.0)
+                .child(el().w(3.0).h(14.0).fill(markers::marker_color(m)))
+                .child(
+                    label(markers::display_label(m), 12.0, INK)
+                        .truncate()
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(mono(format_time(end - start), 10.0, AMBER)),
+        )
+        .child(mono(markers::time_text(start, end), 10.0, MUTED))
+        .child(
+            row()
+                .gap(5.0)
+                .child(
+                    button(format!("append-{}", m.id), "+ Append", false, move |s| {
+                        insert(s, start, end, true)
+                    })
+                    .h(24.0),
+                )
+                .child(
+                    button(format!("place-{}", m.id), "At playhead", false, move |s| {
+                        insert(s, start, end, false)
+                    })
+                    .h(24.0),
+                ),
+        )
+}
+
 fn bin(s: &State, width: f32, height: f32) -> El {
-    let mut clips: Vec<_> = s
-        .snapshot
-        .project
-        .markers
-        .iter()
-        .filter(|m| !m.is_point())
-        .collect();
-    clips.sort_by_key(|m| m.start_ms);
-    let mut list = col()
+    let list = col()
+        .key("edit-bin")
         .w_full()
         .min_h(0.0)
         .grow(1.0)
-        .key("edit-bin")
-        .scroll(rune::ScrollSpec::default());
-    for m in &clips {
-        let (start, end) = (m.start_ms, m.end_ms);
-        let active = m.id == status(s).marker_id;
-        list = list.child(
+        .scroll(rune::ScrollSpec::default())
+        .child(
             col()
                 .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(7.0)
-                .fill(if active {
-                    c(CYAN).alpha(0.05)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border_sides([0.0, 0.0, 1.0, 0.0], c(LINE))
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(7.0)
-                        .child(el().w(3.0).h(14.0).fill(markers::marker_color(m)))
-                        .child(
-                            label(markers::display_label(m), 12.0, INK)
-                                .truncate()
-                                .min_w(0.0)
-                                .grow(1.0),
-                        )
-                        .child(mono(format_time(end - start), 10.0, AMBER)),
+                .key("edit-clip-rows")
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    s.edit.clips.len(),
+                    88.,
+                    |s: &State, i| {
+                        format!("bin-row-{}", s.snapshot.project.markers[s.edit.clips[i]].id).into()
+                    },
+                    clip_row,
                 )
-                .child(mono(markers::time_text(start, end), 10.0, MUTED))
-                .child(
-                    row()
-                        .gap(5.0)
-                        .child(
-                            button(format!("append-{}", m.id), "+ Append", false, move |s| {
-                                insert(s, start, end, true)
-                            })
-                            .h(24.0),
-                        )
-                        .child(
-                            button(format!("place-{}", m.id), "At playhead", false, move |s| {
-                                insert(s, start, end, false)
-                            })
-                            .h(24.0),
-                        ),
-                ),
+                .virtual_rows_version(s.snapshot.project_revision)
+                .virtual_overscan(1., 0.5),
         );
-    }
     col()
         .w(width)
         .h(height)
         .fill(c(PANEL))
         .border_sides([0.0, 1.0, 0.0, 0.0], c(LINE))
-        .child(section("SOURCE CLIPS", &format!("{:02}", clips.len())))
+        .child(section(
+            "SOURCE CLIPS",
+            &format!("{:02}", s.edit.clips.len()),
+        ))
         .child(
             row()
                 .px(12.0)
@@ -385,13 +506,19 @@ fn monitor(s: &State, width: f32, height: f32) -> El {
                 .center_y()
                 .gap(7.0)
                 .fill(c(PANEL))
-                .child(mono(format_time(e.position_ms), 16.0, CYAN).key("edit-time"))
+                .child(
+                    mono("00:00:00.000", 16.0, CYAN)
+                        .w(120.)
+                        .live_text(&s.edit.live.time)
+                        .key("edit-time"),
+                )
                 .child(mono(
                     format!("/ {}", format_time(e.duration_ms)),
                     10.0,
                     MUTED,
                 ))
                 .child(el().grow(1.0))
+                .child(mono(format!("{}x", e.rate), 11., MUTED).key("edit-rate"))
                 .child(button("edit-start", "|<", false, |s| seek(s, 0)).label("Go to start"))
                 .child(action_button(
                     "edit-play",
@@ -412,13 +539,41 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
     let right = (width * 0.20).clamp(288.0, 342.0);
     let e = status(s);
     let error = s.error.as_ref().or(s.snapshot.recovery.error.as_ref());
-    let hint = error.map(String::as_str).unwrap_or(
-        "Drag a segment to move it. The top track supplies video. All active tracks mix audio.",
-    );
-    let shortcuts =
-        "SPACE play   S split   DEL lift   SHIFT+DEL ripple   Arrows 10 ms   ESC source";
+    let selection_hint = if let Some(range) = e.selection {
+        Some(format!(
+            "In {}   Out {}   Enter adds a Moment. Esc clears.",
+            format_time(range.start_ms),
+            format_time(range.end_ms)
+        ))
+    } else {
+        e.pending_in_ms
+            .map(|at| format!("In {}   O sets Out. Esc clears.", format_time(at)))
+    };
+    let hint = error
+        .map(String::as_str)
+        .or(selection_hint.as_deref())
+        .or(s.edit.notice)
+        .unwrap_or(
+            "Drag a segment to move it. The top track supplies video. All active tracks mix audio.",
+        );
+    let shortcuts = "SPACE/K play   J/L shuttle   Arrows frame   M mark   I/O range   S split   +/- zoom   ESC back";
     col()
         .key(FOCUS)
+        // Rune consumes Space on a focusable region before window shortcuts.
+        .on_key(|s: &mut State, event, tx| {
+            matches!(&event.key,Key::Text(key) if key==" ") && transport_keys::on_key(s, event, tx)
+        })
+        .on_key_up(transport_keys::on_key_up)
+        .on_window_focus(|s: &mut State, focused, _| {
+            if !focused {
+                transport_keys::release(s)
+            }
+        })
+        .on_focus_within_change(|s: &mut State, within, _| {
+            if !within && s.snapshot.editor.is_some() {
+                transport_keys::release(s)
+            }
+        })
         .focusable(true)
         .w_full()
         .h_full()
@@ -470,7 +625,17 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
             row()
                 .w_full()
                 .h(main_h)
-                .child(bin(s, left, main_h))
+                .child(rune::memo(
+                    "edit-bin-panel",
+                    (
+                        s.snapshot.project_revision,
+                        &e.marker_id,
+                        s.edit.track,
+                        left.to_bits(),
+                        main_h.to_bits(),
+                    ),
+                    || bin(s, left, main_h),
+                ))
                 .child(monitor(s, width - left - right, main_h))
                 .child(inspector::view(s, right, main_h)),
         )

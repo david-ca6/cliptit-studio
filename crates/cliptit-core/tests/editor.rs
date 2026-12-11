@@ -126,3 +126,104 @@ fn edited_moment_requires_explicit_current_deletion_and_valid_parent() {
     assert!(!project.markers.iter().any(|m| m.id == CLIP));
     project.validate().unwrap();
 }
+
+#[test]
+fn editor_steps_stop_at_overlay_edges_and_reverse_stops_at_zero() {
+    let engine = Engine::demo();
+    open(&engine);
+    let source = engine.status().transport.position_ms;
+    action(&engine, json!({"op":"step_frame","direction":1}));
+    assert_eq!(engine.status().editor.unwrap().position_ms, 34);
+    action(&engine, json!({"op":"step_frame","direction":-1}));
+    assert_eq!(engine.status().editor.unwrap().position_ms, 0);
+    action(
+        &engine,
+        json!({"op":"apply","action":{"op":"insert","track":2,"start_ms":90000,"end_ms":90010,"at_ms":10}}),
+    );
+    for (direction, target) in [(1, 10), (1, 20), (-1, 10), (-1, 0)] {
+        action(&engine, json!({"op":"step_frame","direction":direction}));
+        assert_eq!(engine.status().editor.unwrap().position_ms, target);
+    }
+    for invalid in [
+        json!({"op":"step_frame","direction":0}),
+        json!({"op":"set_rate","rate":0}),
+        json!({"op":"set_rate","rate":-9}),
+    ] {
+        assert!(
+            engine
+                .execute_json(json!({"command":"editor","action":invalid}))
+                .is_err()
+        );
+    }
+    action(&engine, json!({"op":"seek","position_ms":10}));
+    action(&engine, json!({"op":"set_rate","rate":-8.0}));
+    action(&engine, json!({"op":"play"}));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let e = engine.status().editor.unwrap();
+    assert!(!e.playing);
+    assert_eq!(e.position_ms, 0);
+    assert_eq!(engine.status().transport.position_ms, source);
+}
+
+#[test]
+fn saving_a_sequence_range_preserves_overlays_and_curves_and_bookmarks_use_the_picture() {
+    let engine = Engine::demo();
+    let id = open(&engine);
+    for (offset, value) in [(0, 1.0), (4000, 3.0)] {
+        action(
+            &engine,
+            json!({"op":"apply","action":{"op":"set_key","id":id,"parameter":"zoom","offset_ms":offset,"value":value}}),
+        );
+    }
+    action(
+        &engine,
+        json!({"op":"apply","action":{"op":"insert","track":2,"start_ms":90000,"end_ms":92000,"at_ms":2000}}),
+    );
+    let original = engine.snapshot().sequence;
+    action(
+        &engine,
+        json!({"op":"save_moment","start_ms":2050,"end_ms":2050,"label":"bookmark"}),
+    );
+    assert_eq!(
+        engine.snapshot().project.markers.last().unwrap().start_ms,
+        90050
+    );
+    action(
+        &engine,
+        json!({"op":"save_moment","start_ms":1000,"end_ms":3000,"label":"cut"}),
+    );
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.sequence, original);
+    let marker = snapshot.project.markers.last().unwrap();
+    let cut = &snapshot.project.sequences[&marker.id];
+    assert_eq!(cut.duration_ms(), 2000);
+    assert_eq!(cut.segments.len(), 2);
+    let base = &cut.segments[0];
+    assert_eq!((base.start_ms, base.end_ms), (338400, 340400));
+    assert_eq!(base.zoom_keys[0].value, 1.5);
+    assert_eq!(base.zoom_keys[1].value, 2.5);
+    assert_eq!(cut.segments[1].at_ms, 1000);
+    assert_eq!(cut.segments[1].end_ms, 91000);
+    snapshot.project.validate().unwrap();
+}
+
+#[test]
+fn native_preview_waits_for_the_current_play_request_only() {
+    let engine = Engine::demo();
+    open(&engine);
+    action(&engine, json!({"op":"attach_preview"}));
+    action(&engine, json!({"op":"play"}));
+    let first = engine.status().editor.unwrap().waiting_for_preview.unwrap();
+    action(&engine, json!({"op":"seek","position_ms":500}));
+    action(&engine, json!({"op":"play"}));
+    let second = engine.status().editor.unwrap().waiting_for_preview.unwrap();
+    action(&engine, json!({"op":"preview_ready","play_id":first}));
+    let e = engine.status().editor.unwrap();
+    assert_eq!(e.waiting_for_preview, Some(second));
+    assert_eq!(e.position_ms, 500);
+    action(&engine, json!({"op":"preview_ready","play_id":second}));
+    assert_eq!(engine.status().editor.unwrap().waiting_for_preview, None);
+    action(&engine, json!({"op":"pause"}));
+    action(&engine, json!({"op":"preview_ready","play_id":second}));
+    assert!(!engine.status().editor.unwrap().playing);
+}

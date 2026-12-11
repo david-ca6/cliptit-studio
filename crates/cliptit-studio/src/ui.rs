@@ -641,10 +641,18 @@ impl State {
         true
     }
     fn refresh(&mut self) {
+        let revision = self.snapshot.project_revision;
         let version = self.snapshot.editor.as_ref().map(|e| e.version);
         self.engine.refresh_snapshot(&mut self.snapshot);
         if version != self.snapshot.editor.as_ref().map(|e| e.version) {
             editor::reconcile(self);
+        }
+        if self.snapshot.editor.is_some()
+            && (revision != self.snapshot.project_revision
+                || version.is_none()
+                || self.edit.needs_index())
+        {
+            editor::index_clips(self);
         }
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
@@ -789,9 +797,21 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         markers::close(s);
         s.last_follow_key.clear();
     }
+    let hold_wait = transport_keys::tick(s, std::time::Instant::now());
+    if s.snapshot.editor.is_some() {
+        if s.snapshot.project.media_path.is_some()
+            && s.snapshot
+                .editor
+                .as_ref()
+                .is_some_and(|e| !e.preview_attached)
+        {
+            editor::command(s, cliptit_core::EditorCommand::AttachPreview);
+        }
+        changed |= editor::tick_display(s, previous_edit);
+    }
     if let (Some(editor), Some(sequence)) = (&s.snapshot.editor, &s.snapshot.sequence) {
-        changed |= previous_edit != Some((editor.position_ms, editor.playing));
         let previous = s.program.presentation();
+        s.program.set_rate(editor.rate);
         s.program.sync(
             sequence,
             editor.position_ms,
@@ -802,13 +822,22 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         );
         let presentation = s.program.presentation();
         changed |= previous != presentation;
-        tx.wake_after(std::time::Duration::from_millis(
-            if editor.playing || presentation.priming {
+        let wake = std::time::Duration::from_millis(
+            if editor.playing
+                || presentation.priming
+                || s.snapshot.transport.frame_step_pending != 0
+            {
                 16
             } else {
                 100
             },
-        ));
+        );
+        tx.wake_after(hold_wait.map_or(wake, |wait| wait.min(wake)));
+        if let Some(play_id) = editor.waiting_for_preview
+            && s.program.ready_to_start(editor.position_ms)
+        {
+            changed |= editor::command(s, cliptit_core::EditorCommand::PreviewReady { play_id });
+        }
     } else {
         if !s.timeline_focused_once {
             // Start with the timeline selected so transport shortcuts work at once.
@@ -817,7 +846,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
             }
         }
-        let hold_wait = transport_keys::tick(s, std::time::Instant::now());
+
         changed |= player::sync(s);
         changed |= s.thumbnails.sync(&s.snapshot, s.waker.as_ref());
         let wake = match s.thumbnails.wake_interval() {
@@ -2354,6 +2383,168 @@ mod tests {
             rt.state.player.as_ref().unwrap().source()
         ));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore = "controlled editor playback CPU benchmark"]
+    fn benchmark_editor_playback() {
+        for count in [3, 150] {
+            let mut project = Engine::demo().snapshot().project;
+            let mut clip = project.markers[0].clone();
+            project.markers.clear();
+            for i in 0..count {
+                clip.id = format!("moment-{i}");
+                clip.label = format!("Demo moment {i}");
+                clip.start_ms += 10;
+                project.markers.push(clip.clone());
+            }
+            let mut rt = runtime_with(Engine::new(project), 1480., 940.);
+            rt.state
+                .dispatch(json!({"command":"open_editor","marker_id":"moment-0"}));
+            for track in 1..3 {
+                rt.state.dispatch(json!({"command":"editor","action":{"op":"apply","action":{"op":"insert","track":track,"at_ms":0,"start_ms":1000*track,"end_ms":25000}}}));
+            }
+            rt.state
+                .dispatch(json!({"command":"editor","action":{"op":"play"}}));
+            rt.invalidate();
+            settle(&mut rt);
+            let mut samples = Vec::new();
+            for _ in 0..90 {
+                let start = std::time::Instant::now();
+                let cpu = rune::thread_cpu_mark().unwrap();
+                rt.frame(1. / 60.);
+                samples.push(rune::thread_cpu_since(cpu).unwrap() / 1_000_000.);
+                std::thread::sleep(
+                    Duration::from_secs_f64(1. / 60.).saturating_sub(start.elapsed()),
+                );
+            }
+            assert!(rt.state.snapshot.editor.as_ref().unwrap().position_ms >= 1400);
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "editor {count} moments, 3 tracks, 90 frames, UI thread CPU median {:.4} ms, p95 {:.4} ms",
+                samples[45], samples[85]
+            );
+        }
+    }
+
+    #[test]
+    fn editor_uses_source_transport_keys_without_moving_source() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        let source = transport(&rt).position_ms;
+        let e = |rt: &Runtime<State>| rt.state.snapshot.editor.clone().unwrap();
+        press(&mut rt, Key::Right);
+        release_key(&mut rt, Key::Right);
+        assert_eq!(e(&rt).position_ms, 34);
+        assert!(!rt.state.keys.hold_active());
+        press(&mut rt, Key::Left);
+        release_key(&mut rt, Key::Left);
+        assert_eq!(e(&rt).position_ms, 0);
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.016);
+        assert_eq!(e(&rt).position_ms, 5000);
+        press(&mut rt, Key::Left);
+        transport_keys::tick(
+            &mut rt.state,
+            std::time::Instant::now() + transport_keys::HOLD_DELAY,
+        );
+        assert!(e(&rt).playing);
+        assert_eq!(e(&rt).rate, -0.5);
+        release_key(&mut rt, Key::Left);
+        assert!(!e(&rt).playing);
+        assert_eq!(e(&rt).rate, 1.);
+        for (key, rate) in [
+            ("j", -1.),
+            ("j", -2.),
+            ("l", 1.),
+            ("l", 2.),
+            ("l", 4.),
+            ("l", 8.),
+        ] {
+            press(&mut rt, Key::Text(key.into()));
+            assert!(e(&rt).playing);
+            assert_eq!(e(&rt).rate, rate);
+        }
+        press(&mut rt, Key::Text("k".into()));
+        assert!(!e(&rt).playing);
+        assert_eq!(e(&rt).rate, 1.);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(e(&rt).playing);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!e(&rt).playing);
+        press(&mut rt, Key::End);
+        assert_eq!(e(&rt).position_ms, e(&rt).duration_ms);
+        press(&mut rt, Key::Home);
+        assert_eq!(e(&rt).position_ms, 0);
+        press(&mut rt, Key::Right);
+        transport_keys::tick(
+            &mut rt.state,
+            std::time::Instant::now() + transport_keys::HOLD_DELAY,
+        );
+        assert_eq!(e(&rt).rate, 0.5);
+        rt.window_focus(false);
+        rt.frame(0.016);
+        assert!(!e(&rt).playing);
+        assert_eq!(transport(&rt).position_ms, source);
+    }
+
+    #[test]
+    fn editor_marker_keys_use_sequence_time_and_escape_clears_before_leaving() {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        let count = rt.state.snapshot.project.markers.len();
+        press(&mut rt, Key::Text("m".into()));
+        assert!(rt.state.dialog == Some(Dialog::Marker));
+        press(&mut rt, Key::Text("j".into()));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.snapshot.project.markers[count].start_ms, 337400);
+        assert_eq!(rt.state.snapshot.project.markers[count].label, "j");
+        press(&mut rt, Key::Text("i".into()));
+        press(&mut rt, Key::Escape);
+        assert!(
+            rt.state
+                .snapshot
+                .editor
+                .as_ref()
+                .unwrap()
+                .pending_in_ms
+                .is_none()
+        );
+        press(&mut rt, Key::Text("i".into()));
+        assert!(element_disabled(&rt, "edit-zoom-out"));
+        press(&mut rt, Key::Text("+".into()));
+        assert!(!element_disabled(&rt, "edit-zoom-out"));
+        press(&mut rt, Key::Text("-".into()));
+        assert!(element_disabled(&rt, "edit-zoom-out"));
+        editor::seek(&mut rt.state, 3000);
+        press(&mut rt, Key::Text("o".into()));
+        press(&mut rt, Key::Enter);
+        let project = &rt.state.snapshot.project;
+        assert_eq!(project.markers.len(), count + 2);
+        assert_eq!(
+            project.sequences[&project.markers[count + 1].id].duration_ms(),
+            3000
+        );
+        press(&mut rt, Key::Text("i".into()));
+        editor::seek(&mut rt.state, 5000);
+        press(&mut rt, Key::Text("m".into()));
+        press(&mut rt, Key::Enter);
+        let project = &rt.state.snapshot.project;
+        assert_eq!(
+            project.sequences[&project.markers[count + 2].id].duration_ms(),
+            2000
+        );
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.snapshot.editor.is_none());
     }
 
     #[test]

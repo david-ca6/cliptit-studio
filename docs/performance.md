@@ -166,3 +166,39 @@ cargo build -p cliptit-studio
 - Marker edits reuse the source table, search results, and timeline analysis. The UI refreshes the marker list without copying the source arrays. The benchmark figures above predate this change.
 - **Sorted peak and chat invariants:** `visible_waveform_slice` and unindexed `chat_buckets_in_range` use `partition_point`, assuming validated projects enforce ordered waveform peaks and chat timestamps (`Project::validate` enforces both in `cliptit-core`). `ChatAnalyticsIndex::new` and full-VOD `chat_buckets` handle unsorted chat safely even on unvalidated projects.
 - **Color-to-label compression on dense views:** Pixel-column coalescing keeps the dominant (highest-confidence non-`Unknown`) class per column when zoomed out to 4 hours. Zooming in reveals fine-grained overlapping bands, and the gutter legend tooltip summarizes all visible classes and `Unknown` band counts.
+
+## Native clip editor playback
+
+On 2026-12-11, the macOS native debug build showed about 30 distinct pictures per second on a 30 fps test video with 150 Moments and three overlapping tracks. The same test at commit `02cb558` showed about 4. The result applies to this local synthetic fixture. Decoder startup, media format, hardware and cuts affect real VOD playback.
+
+The old sequence clock advanced while the player was starting. Once the player fell behind, a new seek repeatedly interrupted decoding. The native editor now starts the clock when the visible decoder advances, with a 1.2 second timeout. It measures that delay to start muted players ahead of cuts. A standby player can take over a discontinuous cut on the same track. The preview uses up to four players. Concurrent cuts, cuts from source time zero and short segments can still require a cold seek.
+
+### Native measurement
+
+The test used a 20 second local H.264 video at 1280 x 720, 30 fps, with AAC audio and keyframes four seconds apart. Three 12 second segments started together at source offsets 0, 3 and 6 seconds. All three tracks had nonzero gain. The top track supplied the picture.
+
+For both builds a temporary probe sampled the visible Rune player's `presented_time()` at each program sync. It counted changes in picture timestamp over sequence time 500 through 5500 ms. The interval excludes startup. Repeated samples of one frame count once. The signed lag is sequence time plus the visible track's source offset minus the timestamp of the picture. The UI redraw count alone cannot measure video playback.
+
+| 150 Moments | Before | After |
+| --- | ---: | ---: |
+| Distinct pictures in 5 seconds, including boundary samples | 20 | 151 |
+| Median picture lag | 231 ms | 10 ms |
+| 95th percentile interval between new pictures | 300 ms | 48 ms |
+| Longest observed interval | 300 ms | 50 ms |
+
+A second test placed four 1500 ms segments on one track at source offsets 1000, 13333, 5433 and 17400 ms. Median picture lag in the three segments after the cuts was 64, 29 and 9 ms. The test measures the picture only. It does not measure audio phase or guarantee frame-accurate cut playback.
+
+### UI CPU benchmark
+
+The editor now builds only visible rows in the clip list. Rune updates time and playhead position without rebuilding the workspace on each clock sample. The view updates when the displayed player, active controls, effect values or timeline window change.
+
+Run the following test to measure the UI thread without decoding media. Each sample covers a Rune frame in a 1480 x 940 window. The test collects 90 timed frames with three overlapping tracks.
+
+```sh
+cargo test --release -p cliptit-studio benchmark_editor_playback -- --ignored --nocapture
+```
+
+| Moments | Median CPU time before | Median after | P95 before | P95 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 1.492 ms | 0.468 ms | 2.890 ms | 2.272 ms |
+| 150 | 5.243 ms | 0.467 ms | 6.559 ms | 2.380 ms |

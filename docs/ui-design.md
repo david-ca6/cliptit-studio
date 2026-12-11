@@ -32,6 +32,8 @@ Double-click a clip or use Open to switch to a sequence. The project stores edit
 
 The bottom timeline has three linked audio/video tracks. Track 3 is on top. A segment shows its source In time, length, and audio waveform when available. Amber points indicate zoom keys. Cyan points indicate volume keys. Stacked audio plays together. A track gap reveals lower tracks. A gap on every track gives black and silence. At the exclusive end the paused monitor holds the last picture.
 
+Both timelines use the same shortcut handler. In the editor, the ruler shows In and Out in sequence time. Enter saves the selection as another Moment. The M key opens the label dialog. A point bookmark maps to the original time on the visible track. Each occurrence of that source frame has the same colored mark.
+
 The source clock and sequence clock are independent. Source playback stops when the editor opens. Returning to Source restores the review workspace. No action changes transcript word times.
 
 ## Top bar

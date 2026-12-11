@@ -60,6 +60,66 @@ pub(super) fn wrap(timeline: El) -> El {
         .child(timeline)
 }
 
+// The same gesture state machine drives either clock. Only the command
+// target differs, so held keys, repeats and shuttle speeds cannot diverge.
+#[derive(Clone, Copy)]
+struct Clock {
+    playing: bool,
+    position_ms: u64,
+    duration_ms: u64,
+    rate: f64,
+}
+
+fn clock(s: &State) -> Clock {
+    if let Some(e) = &s.snapshot.editor {
+        Clock {
+            playing: e.playing,
+            position_ms: e.position_ms,
+            duration_ms: e.duration_ms,
+            rate: e.rate,
+        }
+    } else {
+        let t = &s.snapshot.transport;
+        Clock {
+            playing: t.playing,
+            position_ms: t.position_ms,
+            duration_ms: s.snapshot.project.duration_ms,
+            rate: t.rate,
+        }
+    }
+}
+
+fn set_rate(s: &mut State, rate: f64) {
+    if s.snapshot.editor.is_some() {
+        editor::command(s, cliptit_core::EditorCommand::SetRate { rate });
+    } else {
+        s.dispatch(json!({"command":"set_rate","rate":rate}));
+    }
+}
+
+fn play(s: &mut State, playing: bool) {
+    if s.snapshot.editor.is_some() {
+        editor::command(
+            s,
+            if playing {
+                cliptit_core::EditorCommand::Play
+            } else {
+                cliptit_core::EditorCommand::Pause
+            },
+        );
+    } else {
+        s.dispatch(json!({"command":if playing {"play"}else{"pause"}}));
+    }
+}
+
+fn jump(s: &mut State, at: u64) {
+    if s.snapshot.editor.is_some() {
+        editor::seek(s, at);
+    } else {
+        s.seek(at);
+    }
+}
+
 fn letter(event: &KeyEvent, wanted: char) -> bool {
     matches!(&event.key, Key::Text(value) if value.len() == 1 && value.eq_ignore_ascii_case(&wanted.to_string()))
 }
@@ -83,6 +143,7 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return false;
     }
+    let editing = s.snapshot.editor.is_some();
     let repeat = tx.key_repeat();
     match &event.key {
         Key::Left | Key::Right => {
@@ -93,12 +154,15 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             };
             if event.mods.shift {
                 release(s);
-                let position = s.snapshot.transport.position_ms;
-                s.seek(if direction < 0 {
-                    position.saturating_sub(SHIFT_JUMP_MS)
-                } else {
-                    position.saturating_add(SHIFT_JUMP_MS)
-                });
+                let position = clock(s).position_ms;
+                jump(
+                    s,
+                    if direction < 0 {
+                        position.saturating_sub(SHIFT_JUMP_MS)
+                    } else {
+                        position.saturating_add(SHIFT_JUMP_MS)
+                    },
+                );
             } else if !repeat {
                 press_arrow(s, direction, Instant::now());
             }
@@ -131,21 +195,37 @@ pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ if letter(event, 'i') => {
             if !repeat {
-                s.set_in();
+                if editing {
+                    editor::command(s, cliptit_core::EditorCommand::SetIn);
+                } else {
+                    s.set_in();
+                }
             }
         }
         _ if letter(event, 'o') => {
             if !repeat {
-                s.mark_range();
+                if editing {
+                    editor::command(s, cliptit_core::EditorCommand::SetOut);
+                } else {
+                    s.mark_range();
+                }
             }
         }
-        Key::Enter if s.snapshot.selection.is_some() => {
+        Key::Enter if editing && s.snapshot.editor.as_ref().unwrap().selection.is_some() => {
+            if !repeat {
+                editor::save_selection(s);
+            }
+        }
+        Key::Enter if !editing && s.snapshot.selection.is_some() => {
             if !repeat {
                 s.save_clip(tx);
             }
         }
-        Key::Home => s.seek(0),
-        Key::End => s.seek(s.snapshot.project.duration_ms),
+        Key::Home => jump(s, 0),
+        Key::End => jump(s, clock(s).duration_ms),
+        Key::Text(value) if editing && matches!(value.as_str(), "+" | "=" | "-") => {
+            editor::zoom(s, value != "-")
+        }
         Key::Text(value) if value == "+" || value == "=" => timeline::zoom(s, 0.5),
         Key::Text(value) if value == "-" => timeline::zoom(s, 2.0),
         _ => return false,
@@ -170,10 +250,14 @@ pub(super) fn on_key_up(s: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
 pub(super) fn press_arrow(s: &mut State, direction: i8, now: Instant) {
     release(s);
     end_shuttle(s);
-    if s.snapshot.project.duration_ms == 0 {
+    if clock(s).duration_ms == 0 {
         return;
     }
-    s.dispatch(json!({"command":"step_frames","frames":direction}));
+    if s.snapshot.editor.is_some() {
+        editor::command(s, cliptit_core::EditorCommand::StepFrame { direction });
+    } else {
+        s.dispatch(json!({"command":"step_frames","frames":direction}));
+    }
     s.keys.hold = Some(Hold {
         direction,
         pressed_at: now,
@@ -194,8 +278,8 @@ pub(super) fn tick(s: &mut State, now: Instant) -> Option<Duration> {
     }
     remember_rate(s);
     let rate = HOLD_RATE * f64::from(hold.direction);
-    s.dispatch(json!({"command":"set_rate","rate":rate}));
-    s.dispatch(json!({"command":"play"}));
+    set_rate(s, rate);
+    play(s, true);
     s.keys.hold = Some(Hold {
         playing: true,
         ..hold
@@ -210,14 +294,14 @@ pub(super) fn release(s: &mut State) {
         return;
     };
     if hold.playing {
-        s.dispatch(json!({"command":"pause"}));
+        play(s, false);
         end_shuttle(s);
     }
 }
 
 fn remember_rate(s: &mut State) {
     if s.keys.restore_rate.is_none() {
-        let rate = s.snapshot.transport.rate;
+        let rate = clock(s).rate;
         s.keys.restore_rate = Some(if rate > 0.0 { rate } else { 1.0 });
     }
 }
@@ -225,33 +309,33 @@ fn remember_rate(s: &mut State) {
 /// Put back the rate from before a shuttle or hold.
 fn end_shuttle(s: &mut State) {
     if let Some(rate) = s.keys.restore_rate.take()
-        && (s.snapshot.transport.rate - rate).abs() > f64::EPSILON
+        && (clock(s).rate - rate).abs() > f64::EPSILON
     {
-        s.dispatch(json!({"command":"set_rate","rate":rate}));
+        set_rate(s, rate);
     }
 }
 
 /// Space and K: pause, or play forward at the normal rate.
 pub(super) fn toggle_play(s: &mut State) {
-    let was_playing = s.snapshot.transport.playing;
+    let was_playing = clock(s).playing;
     release(s);
     if was_playing {
-        s.dispatch(json!({"command":"pause"}));
+        play(s, false);
         end_shuttle(s);
         return;
     }
     end_shuttle(s);
-    if s.snapshot.transport.rate < 0.0 {
-        s.dispatch(json!({"command":"set_rate","rate":1.0}));
+    if clock(s).rate < 0.0 {
+        set_rate(s, 1.0);
     }
-    s.dispatch(json!({"command":"play"}));
+    play(s, true);
 }
 
 /// An explicit rate choice overrides the rate remembered by a shuttle.
 pub(super) fn cycle_rate(s: &mut State) {
     release(s);
     s.keys.restore_rate = None;
-    let rate = s.snapshot.transport.rate;
+    let rate = clock(s).rate;
     let next = if !(1.0..2.0).contains(&rate) {
         1.0
     } else if rate < 1.5 {
@@ -259,15 +343,15 @@ pub(super) fn cycle_rate(s: &mut State) {
     } else {
         2.0
     };
-    s.dispatch(json!({"command":"set_rate","rate":next}));
+    set_rate(s, next);
 }
 
 /// J (`direction` -1) and L (1): play in that direction, or step to the next
 /// speed when already playing that way.
 pub(super) fn shuttle(s: &mut State, direction: i8) {
     release(s);
-    let transport = &s.snapshot.transport;
-    if s.snapshot.project.duration_ms == 0 || (direction < 0 && transport.position_ms == 0) {
+    let transport = clock(s);
+    if clock(s).duration_ms == 0 || (direction < 0 && transport.position_ms == 0) {
         return;
     }
     let same_way = transport.playing && transport.rate * f64::from(direction) > 0.0;
@@ -281,8 +365,8 @@ pub(super) fn shuttle(s: &mut State, direction: i8) {
         SHUTTLE_SPEEDS[0]
     };
     remember_rate(s);
-    s.dispatch(json!({"command":"set_rate","rate":speed * f64::from(direction)}));
-    if !s.snapshot.transport.playing {
-        s.dispatch(json!({"command":"play"}));
+    set_rate(s, speed * f64::from(direction));
+    if !clock(s).playing {
+        play(s, true);
     }
 }

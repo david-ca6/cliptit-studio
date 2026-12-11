@@ -252,6 +252,15 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
                         keyed,
                         at.is_some(),
                         move |s| {
+                            // Playback can advance without rebuilding this button.
+                            let Some(segment) = selected(s).filter(|x| x.id == id) else {
+                                return;
+                            };
+                            let Some(local) = offset(s, segment) else {
+                                return;
+                            };
+                            let value = segment.value(p, local);
+                            let keyed = keys(segment, p).iter().any(|k| k.offset_ms == local);
                             let id = id.clone();
                             let action = if keyed {
                                 Edit::RemoveKey {

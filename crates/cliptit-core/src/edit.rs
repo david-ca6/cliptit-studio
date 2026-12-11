@@ -375,6 +375,48 @@ impl Sequence {
             .unwrap_or(0)
     }
 
+    /// Resolve the visible source at a sequence time. At Out and on a reverse
+    /// step, use the picture just before the boundary and its exclusive end.
+    pub(crate) fn source_at(&self, at: u64, reverse: bool) -> Option<u64> {
+        let sample = if reverse || at == self.duration_ms() {
+            at.saturating_sub(1)
+        } else {
+            at
+        };
+        self.segments
+            .iter()
+            .filter(|x| (x.at_ms..x.timeline_end_ms()).contains(&sample))
+            .max_by_key(|x| x.track)
+            .map(|x| x.start_ms + (at - x.at_ms))
+    }
+
+    /// Copy a selection into its own sequence, retaining all overlapping
+    /// lanes and interpolating both parameter curves at the cut points.
+    pub(crate) fn extract(&self, start: u64, end: u64) -> Result<Self, CoreError> {
+        let mut segments = Vec::new();
+        for x in &self.segments {
+            if x.at_ms >= end || x.timeline_end_ms() <= start {
+                continue;
+            }
+            let mut part = x.clone();
+            if part.at_ms < start {
+                part = part.split(start - part.at_ms)?;
+            }
+            if part.timeline_end_ms() > end {
+                part.split(end - part.at_ms)?;
+            }
+            part.at_ms -= start;
+            part.id = random_id()?;
+            segments.push(part);
+        }
+        let result = Self {
+            segments,
+            levels: self.levels,
+        };
+        result.validate(MAX_TIMELINE_MS)?;
+        Ok(result)
+    }
+
     /// Apply one action atomically. On error the sequence does not change.
     pub fn apply(&mut self, action: EditAction, duration_ms: u64) -> Result<(), CoreError> {
         *self = self.edited(action, duration_ms)?;

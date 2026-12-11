@@ -103,7 +103,7 @@ A marker is a point when `start_ms == end_ms` and a range otherwise. New `label`
 
 ### Clip editor
 
-Open a range marker. The editor pauses the source transport and starts its own sequence clock at zero. Opening an untouched clip does not change the project. Use `get_state` to read the active `sequence` and segment IDs. Both state and status include `editor` with the marker ID, version, playhead, duration, playing flag and undo/redo availability. These fields are null when closed.
+Open a range marker. The editor pauses the source transport and starts its own sequence clock at zero. Opening an untouched clip does not change the project. Use `get_state` to read the active `sequence` and segment IDs. Both state and status include `editor` with the marker ID, version, playhead, duration, playing flag, signed rate, pending_in_ms, selection and undo/redo availability. These fields are null when closed.
 
 Send each example separately. Replace IDs and version values with those returned by your session.
 
@@ -116,12 +116,26 @@ Send each example separately. Replace IDs and version values with those returned
 {"command":"editor","action":{"op":"apply","action":{"op":"set_key","id":"segment-id","parameter":"zoom","offset_ms":500,"value":1.5}}}
 {"command":"editor","action":{"op":"play"}}
 {"command":"editor","action":{"op":"pause"}}
+{"command":"editor","action":{"op":"set_rate","rate":-2.0}}
+{"command":"editor","action":{"op":"step_frame","direction":1}}
+{"command":"editor","action":{"op":"seek","position_ms":500}}
+{"command":"editor","action":{"op":"set_in"}}
+{"command":"editor","action":{"op":"seek","position_ms":2500}}
+{"command":"editor","action":{"op":"set_out"}}
+{"command":"editor","action":{"op":"save_moment","start_ms":500,"end_ms":2500,"label":"Reaction"}}
+{"command":"editor","action":{"op":"clear_selection"}}
 {"command":"editor","action":{"op":"undo"}}
 {"command":"editor","action":{"op":"redo"}}
 {"command":"editor","action":{"op":"close"}}
 ```
 
-Use `expected_generation` on open and `expected_version` on editor commands to reject stale actions. Each open, edit, undo and redo changes the editor version. Seeking and editing pause sequence playback. Play at the end restarts at zero. Closing leaves edits in the project and clears session history. Save the project to write them to disk.
+A native preview host sends `attach_preview` once per session. On forward play it waits for the first decoder advance, then sends `preview_ready` with the `play_id` from `editor.waiting_for_preview`. The clock starts automatically after 1.2 seconds if no frame arrives. A late signal cannot restart a paused or replaced sequence. Headless clients do not need these commands.
+
+Editor transport uses sequence milliseconds. `set_rate` accepts magnitudes from 0.1 to 8 in either direction. `step_frame` takes a direction of -1 or 1. It pauses and uses the same frame index as the source timeline, with the nearest visible cut as a limit. A gap uses nominal timing. The source playhead stays in place.
+
+`set_in`, `set_out` and `clear_selection` change the session only. Send the selection bounds to `save_moment` to create an independent sequence with all intersecting tracks and interpolated keyframes. The marker bounds span its source media. Equal bounds add a source bookmark on the top visible segment. A gap has no source picture to bookmark. Saving clears the selection. The new Moment belongs to the project and stays separate from the open sequence's undo history.
+
+Use `expected_generation` on open and `expected_version` on editor commands to reject stale actions. Each open, edit, undo and redo changes the editor version. Seeking and editing pause sequence playback. Forward play at the end restarts at zero. Reverse play stops at zero. Closing leaves edits in the project and clears session history. Save the project to write them to disk.
 
 | Apply operation | Fields | Effect |
 | --- | --- | --- |

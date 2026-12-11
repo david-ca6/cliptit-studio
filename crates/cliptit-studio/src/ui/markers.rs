@@ -22,6 +22,7 @@ pub(super) const MARKER_COLORS: [(Option<&str>, &str); 7] = [
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarkerDraft {
     pub(super) project_generation: u64,
+    pub(super) editor_version: Option<u64>,
     pub(super) id: Option<String>,
     pub(super) start_ms: u64,
     pub(super) end_ms: u64,
@@ -64,12 +65,18 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         s.notice = "Load a source before adding markers".into();
         return;
     }
-    let now = s
-        .snapshot
-        .transport
-        .position_ms
-        .min(s.snapshot.project.duration_ms);
-    let (start_ms, end_ms) = match s.snapshot.pending_in_ms {
+    let (now, pending, editor_version) = match &s.snapshot.editor {
+        Some(e) => (e.position_ms, e.pending_in_ms, Some(e.version)),
+        None => (
+            s.snapshot
+                .transport
+                .position_ms
+                .min(s.snapshot.project.duration_ms),
+            s.snapshot.pending_in_ms,
+            None,
+        ),
+    };
+    let (start_ms, end_ms) = match pending {
         Some(start) => (start.min(now), start.max(now)),
         None => (now, now),
     };
@@ -77,6 +84,7 @@ pub(super) fn open_new(s: &mut State, tx: &mut Tx) {
         s,
         MarkerDraft {
             project_generation: s.snapshot.project_generation,
+            editor_version,
             id: None,
             start_ms,
             end_ms,
@@ -94,6 +102,7 @@ pub(super) fn open_edit(s: &mut State, id: &str, tx: &mut Tx) {
     };
     let draft = MarkerDraft {
         project_generation: s.snapshot.project_generation,
+        editor_version: None,
         id: Some(marker.id.clone()),
         start_ms: marker.start_ms,
         end_ms: marker.end_ms,
@@ -123,6 +132,20 @@ pub(super) fn commit(s: &mut State) {
     let Some(draft) = s.marker_draft.clone() else {
         return;
     };
+    if let Some(version) = draft.editor_version {
+        if s.try_dispatch(json!({"command":"editor","expected_version":version,
+            "action":{"op":"save_moment","start_ms":draft.start_ms,"end_ms":draft.end_ms,
+            "label":s.marker_text.text.trim(),"color":draft.color}}))
+        {
+            s.edit.notice = Some(if draft.start_ms == draft.end_ms {
+                "Added a source bookmark"
+            } else {
+                "Added selection to Moments"
+            });
+            close(s);
+        }
+        return;
+    }
     let unchanged_label = draft.id.as_ref().is_some_and(|id| {
         s.snapshot
             .project

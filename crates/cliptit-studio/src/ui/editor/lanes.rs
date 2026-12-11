@@ -41,7 +41,7 @@ impl Window {
     }
 }
 
-fn zoom(s: &mut State, span: u64) {
+pub(super) fn zoom(s: &mut State, span: u64) {
     let e = status(s);
     let length = span.min(e.duration_ms.max(1));
     s.edit.start = e
@@ -161,6 +161,17 @@ fn waveform(s: &State, x: &Segment, from: u64, to: u64, width: f32) -> Shape {
                 }
             }
         }
+    }
+    for marker in project
+        .markers
+        .iter()
+        .filter(|m| m.is_point() && (start..end).contains(&m.start_ms))
+    {
+        let px = (marker.start_ms - start) as f32 / (end - start) as f32 * width;
+        let accent = markers::marker_color(marker);
+        shape = shape
+            .rect([px, 0., 1., 55.], accent)
+            .rect([px, 0., 5., 5.], accent);
     }
     for (keys, y, accent) in [(&x.zoom_keys, 18.0, AMBER), (&x.volume_keys, 51.0, CYAN)] {
         for key in keys {
@@ -364,6 +375,15 @@ fn lane(s: &State, w: Window, track: usize) -> El {
         .child(body)
 }
 
+pub(super) fn update_head(s: &mut State) -> bool {
+    let w = Window::new(s, s.edit.live.width.get());
+    let changed = s.edit.start != w.start;
+    s.edit.start = w.start;
+    let x = w.x(status(s).position_ms).min((w.width - 1.).max(0.));
+    s.edit.live.head.set([x, 0.]);
+    changed
+}
+
 pub(super) fn view(s: &State, width: f32) -> El {
     let w = Window::new(s, width - GUTTER);
     let mut ruler = el()
@@ -379,6 +399,21 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 tx.instant();
             }
         });
+    let e = status(s);
+    if let Some(range) = e.selection {
+        let x = w.x(range.start_ms).max(0.);
+        let end = w.x(range.end_ms).min(w.width);
+        if end > x {
+            ruler = ruler.child(
+                el().absolute(x, 0.)
+                    .size(end - x, RULER)
+                    .fill(c(AMBER).alpha(0.22))
+                    .border_sides([0., 1., 2., 1.], c(AMBER)),
+            );
+        }
+    } else if let Some(at) = e.pending_in_ms {
+        ruler = ruler.child(el().absolute(w.x(at), 0.).size(2., RULER).fill(c(AMBER)));
+    }
     let ticks = (w.width / 110.0).floor().max(1.0) as usize;
     for i in 0..ticks {
         let x = i as f32 / ticks as f32 * w.width;
@@ -386,7 +421,11 @@ pub(super) fn view(s: &State, width: f32) -> El {
             .child(el().absolute(x, 16.0).size(1.0, 10.0).fill(c(LINE)))
             .child(mono(format_time(w.at(x)), 10.0, MUTED).absolute(x + 6.0, 5.0));
     }
-    let x = (GUTTER + w.x(status(s).position_ms)).min(width - 1.0);
+    s.edit.live.width.set(w.width);
+    s.edit
+        .live
+        .head
+        .set([w.x(status(s).position_ms).min(w.width - 1.), 0.]);
     col()
         .w_full()
         .h(HEIGHT)
@@ -403,6 +442,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
             (
                 status(s).version,
                 s.snapshot.source_revision,
+                s.snapshot.project_revision,
                 s.edit.track,
                 &s.edit.selected,
                 &s.edit.drag,
@@ -418,14 +458,17 @@ pub(super) fn view(s: &State, width: f32) -> El {
             },
         ))
         .child(
-            el().absolute(x, TOOLS)
+            el().absolute(GUTTER, TOOLS)
+                .live_offset(&s.edit.live.head)
+                .key("edit-playhead")
                 .w(1.0)
                 .h(HEIGHT - TOOLS)
                 .fill(c(CYAN))
                 .frame_motion(rune::Anim::INSTANT),
         )
         .child(
-            el().absolute(x - 4.0, TOOLS)
+            el().absolute(GUTTER - 4.0, TOOLS)
+                .live_offset(&s.edit.live.head)
                 .w(9.0)
                 .h(6.0)
                 .fill(c(CYAN))

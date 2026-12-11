@@ -256,4 +256,18 @@ fn api_edits_a_multitrack_sequence_and_returns_its_clock() {
         state["project"]["sequences"]["demo-marker-duck"]
     );
     assert_eq!(state["sequence"], json!(engine.snapshot().sequence));
+    post(json!({"command":"editor","action":{"op":"set_in"}}));
+    post(json!({"command":"editor","action":{"op":"step_frame","direction":1}}));
+    post(json!({"command":"editor","action":{"op":"set_out"}}));
+    post(json!({"command":"editor","action":{"op":"set_rate","rate":-2.0}}));
+    let result = post(json!({"command":"get_state"}));
+    assert_eq!(result["editor"]["rate"], -2.);
+    assert_eq!(
+        result["editor"]["selection"],
+        json!({"start_ms":1100,"end_ms":1134})
+    );
+    post(json!({"command":"editor","action":{"op":"save_moment","start_ms":1100,"end_ms":1134}}));
+    let result = post(json!({"command":"get_state"}));
+    assert!(result["editor"]["selection"].is_null());
+    assert_eq!(result["project"]["sequences"].as_object().unwrap().len(), 2);
 }
