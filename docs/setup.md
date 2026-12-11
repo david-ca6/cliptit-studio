@@ -170,3 +170,13 @@ process must wait or retry after the first installation finishes. The lock file
 stays in place so a running lock cannot become detached from its path.
 Windows installer process-tree cleanup is not validated; use the manual setup
 steps on Windows. Automated cancellation is validated on macOS and Linux.
+
+An environment is recreated only when the directory contains CliptIt's own
+creation marker. An old install-attempt record in the parent directory does
+not authorize replacement of a directory created later by the user. A timed-out
+or failed-to-start interpreter probe leaves the existing environment intact.
+
+Installation and the final setup check have separate outcomes. A completed
+install remains complete if the final check fails or is cancelled. The dialog
+clears the previous readiness report and offers a recheck. Scripts can inspect
+`install.status` and `setup_check.status` separately.

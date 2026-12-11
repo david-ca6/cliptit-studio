@@ -7,7 +7,7 @@
 use crate::{
     CoreError, Engine, ErrorCode, HelperConfig,
     jobs::terminate_helper,
-    persistence::{atomic_json, read_json},
+    persistence::{atomic_json, atomic_json_bounded, read_json},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ use std::{
 };
 
 const STATE_FILE: &str = "environment.json";
+const VENV_MARKER: &str = ".cliptit-created.json";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -134,6 +135,7 @@ impl HelperConfig {
                 }
             }
         }
+        dirs.retain(|dir| std::env::join_paths([dir]).is_ok());
         let path = std::env::join_paths(dirs)
             .map_err(|error| CoreError::validation(format!("Invalid tool search path: {error}")))?;
         command.env("PATH", path);
@@ -187,7 +189,10 @@ pub(crate) fn default_search_dirs() -> Vec<PathBuf> {
     }
     let mut unique = Vec::new();
     for dir in dirs {
-        if !dir.as_os_str().is_empty() && !unique.contains(&dir) {
+        if !dir.as_os_str().is_empty()
+            && std::env::join_paths([&dir]).is_ok()
+            && !unique.contains(&dir)
+        {
             unique.push(dir);
         }
     }
@@ -298,16 +303,20 @@ pub(crate) fn installer_status(config: &HelperConfig, report: &Value) -> Value {
     };
     json!({
         "groups": DependencyFeature::ALL.map(DependencyFeature::as_str),
-        "selected_python": config.python_program,
+        "selected_python": config.python_program.to_string_lossy(),
         "python_supported": supported,
         "environment": {
-            "path": venv_dir(config),
-            "python": python,
+            "path": venv_dir(config).to_string_lossy(),
+            "python": python.to_string_lossy(),
             "exists": python.is_file(),
             "active": config.python_program == python,
         },
-        "python312": python312,
-        "package_managers": {"uv": uv, "brew": brew, "winget": winget},
+        "python312": python312.as_ref().map(|path| path.to_string_lossy()),
+        "package_managers": {
+            "uv": uv.as_ref().map(|path| path.to_string_lossy()),
+            "brew": brew.as_ref().map(|path| path.to_string_lossy()),
+            "winget": winget.as_ref().map(|path| path.to_string_lossy()),
+        },
         "recommendation": recommendation,
     })
 }
@@ -389,8 +398,8 @@ impl Installer<'_> {
         json!({
             "feature": feature.as_str(),
             "status": status,
-            "environment": venv_dir(&self.config),
-            "selected_python": self.engine.lock().helper_config.python_program,
+            "environment": venv_dir(&self.config).to_string_lossy(),
+            "selected_python": self.engine.lock().helper_config.python_program.to_string_lossy(),
             "steps": self.steps,
             "notes": self.notes,
             "manual_steps": self.manual_steps,
@@ -512,7 +521,7 @@ impl Installer<'_> {
         if record {
             self.steps.push(json!({
                 "action": action,
-                "program": program,
+                "program": program.to_string_lossy(),
                 "args": args.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
                 "status": outcome,
                 "exit_code": status.as_ref().ok().and_then(|status| status.code()),
@@ -592,8 +601,7 @@ impl Installer<'_> {
                 .map(|line| line.trim().to_string())
                 .filter(|line| !line.is_empty())),
             Ok(_) => Ok(None),
-            Err(error) if self.stopped() => Err(error),
-            Err(_) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -629,11 +637,43 @@ impl Installer<'_> {
             } else {
                 path
             };
-            if self
-                .probe(&path, &prefix)?
-                .is_some_and(|version| is_supported_python(&version))
-            {
-                return Ok(Some((path, prefix)));
+            match self.probe(&path, &prefix) {
+                Ok(Some(version)) if is_supported_python(&version) => {
+                    return Ok(Some((path, prefix)));
+                }
+                Err(error) if self.stopped() => return Err(error),
+                _ => {}
+            }
+        }
+        if let Some(uv) = self.find("uv") {
+            let args = [
+                "python",
+                "find",
+                "--system",
+                "--no-python-downloads",
+                "3.12",
+            ]
+            .map(OsString::from);
+            match self.run("Find Python 3.12", &uv, &args, PROBE_TIMEOUT, false) {
+                Ok(output) if output.success => {
+                    if let Some(path) = output
+                        .stdout_head
+                        .lines()
+                        .next()
+                        .filter(|line| !line.trim().is_empty())
+                    {
+                        let path = environment_interpreter(PathBuf::from(path.trim()));
+                        match self.probe(&path, &[]) {
+                            Ok(Some(version)) if is_supported_python(&version) => {
+                                return Ok(Some((path, vec![])));
+                            }
+                            Err(error) if self.stopped() => return Err(error),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(error) if self.stopped() => return Err(error),
+                _ => {}
             }
         }
         Ok(None)
@@ -679,6 +719,12 @@ impl Installer<'_> {
                     .push("Reused the managed Python 3.12 environment.".into());
                 return Ok(python);
             }
+            let created_here = read_json(&venv.join(VENV_MARKER), 1024)
+                .is_ok_and(|marker| marker["format_version"] == 1);
+            if !created_here {
+                return Err(self.with_details(CoreError::new(ErrorCode::Conflict,
+                    "The existing environment is not usable, and its directory was not created by CliptIt. It was left unchanged. Move it aside or select another CLIPTIT_PYTHON_ENV directory."), feature, "failed"));
+            }
             self.notes.push(
                 "Recreated the managed environment because it was incomplete or used another Python version.".into(),
             );
@@ -695,8 +741,19 @@ impl Installer<'_> {
                 },
             )?;
         }
+        let base = self.base_python()?;
+        let uv = if base.is_none() {
+            self.find("uv")
+        } else {
+            None
+        };
+        if base.is_none() && uv.is_none() {
+            return Err(self.python_missing(feature));
+        }
+        fs::create_dir(&venv)?;
+        atomic_json(&venv.join(VENV_MARKER), &json!({"format_version":1}))?;
         let venv_arg = venv.clone().into_os_string();
-        if let Some((base, prefix)) = self.base_python()? {
+        if let Some((base, prefix)) = base {
             let mut args: Vec<OsString> = prefix.iter().map(OsString::from).collect();
             args.extend([OsString::from("-m"), "venv".into(), venv_arg]);
             self.run_required(
@@ -706,11 +763,12 @@ impl Installer<'_> {
                 args,
                 CREATE_TIMEOUT,
             )?;
-        } else if let Some(uv) = self.find("uv") {
+        } else if let Some(uv) = uv {
             // uv also finds Python builds it installed. It must not fetch one here.
             let args = [
                 "venv",
                 "--seed",
+                "--allow-existing",
                 "--no-python-downloads",
                 "--python",
                 "3.12",
@@ -865,6 +923,14 @@ impl Installer<'_> {
                 "Install Python 3.12 from https://www.python.org/downloads/ or your package manager, then install the \"python\" group.".into(),
             );
         }
+        if self.base_python()?.is_none()
+            && !self
+                .manual_steps
+                .iter()
+                .any(|step| step.contains("Python 3.12"))
+        {
+            self.manual_steps.push("Python 3.12 is still unavailable. Check the package manager installation, then install the Python group.".into());
+        }
         Ok(())
     }
 
@@ -872,14 +938,27 @@ impl Installer<'_> {
         let root = self.config.managed_env_dir.clone();
         let mut state = load_state(&root).unwrap_or_default();
         state.format_version = 1;
+        let version = self
+            .probe(&python, &[])?
+            .filter(|version| is_supported_python(version))
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::JobFailed,
+                    "Python 3.12 could not be verified. The previous selection was kept.",
+                )
+            })?;
         state.selected = true;
-        state.python_version = self.probe(&python, &[])?;
+        state.python_version = Some(version);
         if let Some(extra) = feature.extra()
             && !state.features.iter().any(|known| known == extra)
         {
             state.features.push(extra.into());
         }
-        atomic_json(&root.join(STATE_FILE), &state)?;
+        let write = atomic_json_bounded(&root.join(STATE_FILE), &state, 64 * 1024);
+        if write.as_ref().map_or_else(|error| error.replaced, |_| true) {
+            self.engine.lock().helper_config.python_program = python.clone();
+        }
+        write.map_err(|error| error.error)?;
         if std::env::var_os("CLIPTIT_PYTHON").is_some() {
             self.notes.push(
                 "CLIPTIT_PYTHON is set. It overrides the managed environment in later runs.".into(),
@@ -970,7 +1049,9 @@ impl Engine {
         match feature {
             DependencyFeature::Tools => installer.install_tools(feature)?,
             _ => {
-                let python = installer.ensure_environment(feature)?;
+                let python = installer
+                    .ensure_environment(feature)
+                    .map_err(|error| installer.with_details(error, feature, "failed"))?;
                 if let Some(extra) = feature.extra() {
                     installer.install_extra(feature, &python, extra)?;
                 }
@@ -985,14 +1066,25 @@ impl Engine {
             "incomplete"
         };
         let summary = installer.summary(feature, status);
-        let mut report = self.check_setup_cancellable(cancel).map_err(|mut error| {
-            error.message = format!(
-                "Installation finished, but the setup check failed: {}",
-                error.message
-            );
-            error.details = Some(summary.clone());
-            error
-        })?;
+        let mut report = match self.check_setup_cancellable(cancel) {
+            Ok(mut report) => {
+                report["setup_check"] = json!({"status":"succeeded"});
+                report
+            }
+            Err(error) => {
+                let status = if error
+                    .details
+                    .as_ref()
+                    .is_some_and(|details| details["status"] == "cancelled")
+                    || cancel.load(Ordering::Acquire)
+                {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                json!({"format_version":1,"features":{},"setup_check":{"status":status,"error":error}})
+            }
+        };
         report["install"] = summary;
         Ok(report)
     }
@@ -1028,6 +1120,139 @@ mod tests {
         next.unlock().unwrap();
         drop((next, inherited));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_optional_path_entry_cannot_invalidate_inherited_entries() {
+        let config = HelperConfig {
+            search_dirs: vec![PathBuf::from(if cfg!(windows) {
+                "C:\\user;local"
+            } else {
+                "/tmp/user:local"
+            })],
+            ..HelperConfig::default()
+        };
+        let mut command = Command::new("unused");
+        config.configure_search_path(&mut command).unwrap();
+        let path = command
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        let dirs: Vec<_> = std::env::split_paths(path).collect();
+        assert!(!dirs.contains(&config.search_dirs[0]));
+        if let Some(inherited) = std::env::var_os("PATH") {
+            assert!(std::env::split_paths(&inherited).all(|dir| dirs.contains(&dir)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_displayable_in_reports_and_step_diagnostics() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = std::env::temp_dir().join(OsString::from_vec(
+            format!("cliptit-nonutf-{}-", crate::model::random_id().unwrap())
+                .into_bytes()
+                .into_iter()
+                .chain([0xff])
+                .collect(),
+        ));
+        let program = root.join("python");
+        let config = HelperConfig {
+            managed_env_dir: root.clone(),
+            python_program: program.clone(),
+            ..HelperConfig::default()
+        };
+        let engine = Engine::new(crate::Project::default()).with_helper_config(config.clone());
+        let cancel = AtomicBool::new(false);
+        let installer = Installer {
+            engine: &engine,
+            cancel: &cancel,
+            config: config.clone(),
+            steps: vec![],
+            notes: vec![],
+            manual_steps: vec![],
+        };
+        let facts = installer_status(&config, &json!({}));
+        assert!(
+            facts["environment"]["path"]
+                .as_str()
+                .unwrap()
+                .contains('\u{fffd}')
+        );
+        assert!(
+            installer.summary(DependencyFeature::Python, "complete")["selected_python"].is_string()
+        );
+        // APFS rejects these filenames. Linux also exercises the actual step.
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut installer = installer;
+            fs::create_dir(&root).unwrap();
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            installer
+                .run("test", &program, &[], PROBE_TIMEOUT, true)
+                .unwrap();
+            assert!(
+                installer.summary(DependencyFeature::Python, "complete")["steps"][0]["program"]
+                    .as_str()
+                    .unwrap()
+                    .contains('\u{fffd}')
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selection_matches_visible_state_after_atomic_write_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        for after_rename in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "cliptit-select-{}",
+                crate::model::random_id().unwrap()
+            ));
+            fs::create_dir(&root).unwrap();
+            let program = root.join("python");
+            fs::write(&program, "#!/bin/sh\necho 3.12.11\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            if !after_rename {
+                fs::create_dir(root.join(STATE_FILE)).unwrap();
+            }
+            let config = HelperConfig {
+                managed_env_dir: root.clone(),
+                python_program: "old-python".into(),
+                ..HelperConfig::default()
+            };
+            let engine = Engine::new(crate::Project::default()).with_helper_config(config.clone());
+            let cancel = AtomicBool::new(false);
+            let mut installer = Installer {
+                engine: &engine,
+                cancel: &cancel,
+                config,
+                steps: vec![],
+                notes: vec![],
+                manual_steps: vec![],
+            };
+            crate::persistence::fail_directory_sync(after_rename);
+            let result = installer.select(program.clone(), DependencyFeature::Python);
+            crate::persistence::fail_directory_sync(false);
+            assert!(result.is_err());
+            assert_eq!(
+                engine.lock().helper_config.python_program,
+                if after_rename {
+                    program
+                } else {
+                    PathBuf::from("old-python")
+                }
+            );
+            if after_rename {
+                assert!(load_state(&root).unwrap().selected);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

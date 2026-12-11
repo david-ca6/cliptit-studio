@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HelperConfig {
     pub python_program: PathBuf,
     pub script_path: PathBuf,
@@ -749,7 +749,10 @@ impl Engine {
             duration_ms,
             cancel,
         };
-        self.register_job(&execution)?;
+        if let Err(error) = self.register_job(&execution) {
+            let _ = fs::remove_dir_all(&output_dir);
+            return Err(error);
+        }
         let engine = self.clone();
         let thread_result = thread::Builder::new()
             .name(format!("cliptit-job-{id}"))
@@ -814,6 +817,12 @@ impl Engine {
                 return Err(CoreError::new(
                     ErrorCode::Conflict,
                     "Wait for the dependency installation to finish before starting a job.",
+                ));
+            }
+            if state.helper_config != execution.config {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The helper environment changed while this job was prepared. Retry the job.",
                 ));
             }
             if replaces_project {
@@ -1471,6 +1480,17 @@ mod replacement_commit_tests {
         assert!(engine.lock().controls.is_empty());
         assert!(engine.snapshot().jobs.is_empty());
         engine.lock().install_active = false;
+    }
+
+    #[test]
+    fn registration_refuses_a_helper_changed_after_preparation() {
+        let engine = engine();
+        let job = execution(&engine, "old-helper", HelperOperation::Waveform, false);
+        engine.lock().helper_config.python_program = "new-python".into();
+        let error = engine.register_job(&job).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("helper environment changed"));
+        assert!(engine.snapshot().jobs.is_empty());
     }
 
     #[test]
