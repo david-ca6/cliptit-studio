@@ -611,7 +611,8 @@ class FfmpegSmokeTests(unittest.TestCase):
             subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                             "-itsoffset", "0.016", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=60:d=2",
                             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
-                            "-map", "1:a", "-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-map", "1:a", "-map", "0:v", "-fps_mode:v", "passthrough",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
                             "-c:a", "aac", "-aac_coder", "fast", str(source)], check=True)
             metadata = helper.probe_metadata(source)
             videos = [stream for stream in metadata["streams"] if stream["codec_type"] == "video"]
