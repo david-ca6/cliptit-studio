@@ -153,6 +153,12 @@ fn handle_priming(s: &mut State, player: &Player) -> bool {
         return false;
     };
     if s.snapshot.transport.playing {
+        // Priming advances the decoder while muted. Restore the requested source
+        // time before exposing that decoder to normal playback and clock sync.
+        let target = s.snapshot.transport.position_ms;
+        player.seek(target as f64 / 1000.0);
+        s.preview.last_seek_revision = s.snapshot.transport.seek_revision;
+        s.preview.pending_seek = Some(target);
         s.preview.prime = Prime::Idle;
         player.set_muted(false);
         return false;
@@ -207,11 +213,17 @@ fn seek_landed(player: &Player, target_ms: u64, rate: f64, playing: bool) -> boo
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         .map(|duration| target_ms.min((duration * 1000.0).round() as u64))
         .unwrap_or(target_ms);
+    seek_position_reached(player_ms, effective_target, rate, playing)
+}
+
+fn seek_position_reached(player_ms: u64, target_ms: u64, rate: f64, playing: bool) -> bool {
     let tolerance = (150.0 * rate.max(1.0)).round() as u64;
-    if player_ms.abs_diff(effective_target) <= tolerance {
+    if player_ms.abs_diff(target_ms) <= tolerance {
         return true;
     }
-    playing && player_ms >= effective_target && player_ms - effective_target <= tolerance.max(500)
+    // The caller waits for Rune to complete the seek. Playback may then advance
+    // arbitrarily far before the UI polls again (for example during a window drag).
+    playing && player_ms >= target_ms
 }
 
 fn sync_transport(s: &mut State, player: &Player) {
@@ -324,6 +336,39 @@ pub(super) fn format_preview_error(media_path: Option<&str>, raw_error: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_during_priming_restores_the_source_seek_before_clock_sync() {
+        let mut state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: PathBuf::from("unused-preview-prime-settings.json"),
+            startup_error: None,
+        });
+        state.snapshot.transport.position_ms = 12_345;
+        state.snapshot.transport.seek_revision = 7;
+        state.snapshot.transport.playing = true;
+        state.preview.last_seek_revision = 6;
+        state.preview.prime = Prime::Active {
+            started_at: Instant::now(),
+            ready_at: None,
+        };
+        let player = Player::file("unused-preview-prime.mp4");
+        assert!(!handle_priming(&mut state, &player));
+        assert!(!state.preview.is_priming());
+        assert_eq!(state.preview.pending_seek, Some(12_345));
+        assert_eq!(state.preview.last_seek_revision, 7);
+        assert_eq!(state.snapshot.transport.position_ms, 12_345);
+    }
+
+    #[test]
+    fn completed_playing_seek_can_advance_during_a_long_poll_gap() {
+        assert!(seek_position_reached(13_000, 10_000, 1.0, true));
+        assert!(seek_position_reached(20_000, 10_000, 4.0, true));
+        assert!(!seek_position_reached(9_000, 10_000, 1.0, true));
+        assert!(!seek_position_reached(13_000, 10_000, 1.0, false));
+        assert!(seek_position_reached(10_100, 10_000, 1.0, false));
+    }
 
     #[test]
     fn preview_error_diagnoses_missing_empty_and_unsupported_files() {
