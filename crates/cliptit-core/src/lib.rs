@@ -4,6 +4,7 @@ mod api;
 mod demo;
 mod engine;
 mod error;
+mod install;
 mod jobs;
 mod model;
 mod persistence;
@@ -16,6 +17,7 @@ pub use engine::{
     Transport,
 };
 pub use error::{CoreError, ErrorCode};
+pub use install::DependencyFeature;
 pub use jobs::{
     ChatResult, HelperConfig, HelperOperation, Job, JobPhase, JobProgress, JobRequest, JobStatus,
 };

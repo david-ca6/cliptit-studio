@@ -4,6 +4,46 @@ The app processes recordings locally. It does not install missing dependencies
 or fetch weights at startup. Run only the installation and model commands you
 need. No step below uploads a recording.
 
+## Install dependencies from the app
+
+Open **Settings > Check local setup**, then choose an install group. The
+dialog shows the result and lists any manual steps that remain.
+
+Each install is one explicit action for one group. Nothing installs at startup,
+and no group downloads model weights or touches recordings.
+
+| Group | Action |
+| --- | --- |
+| `tools` | Install missing FFmpeg/ffprobe and Python 3.12 with uv, Homebrew, or winget. |
+| `python` | Create the managed Python 3.12 environment. |
+| `downloads` | Install `helpers[downloads]` (yt-dlp, chat-downloader). |
+| `yamnet`, `parakeet`, `cohere` | Install that large optional ML extra. |
+
+Package groups install into a managed environment at `python/venv` beside the
+settings file (`CLIPTIT_PYTHON_ENV` selects another root). The installer
+creates it with an installed Python 3.12, or with `uv venv
+--no-python-downloads`, and then runs `pip install` for the selected extra. A
+successful install selects that environment for this run and for later runs.
+Launcher symlinks are followed to a Python installation before environment
+creation. Version-family directory links stay intact for patch upgrades. This
+prevents a uv-managed launcher from giving `venv` the wrong standard-library
+path. The installer checks pip before reuse and repairs missing pip with bundled
+`ensurepip`, without deleting installed packages.
+`CLIPTIT_PYTHON` still overrides it. The installer replaces only a directory
+that it created. If Python 3.12, uv, Homebrew, and winget are all absent, the
+error gives the manual step. On Linux without Homebrew, install FFmpeg with the
+system package manager; the app does not run `sudo`.
+
+Scripts use `{"command":"install_dependencies","feature":"downloads"}`. The
+result is the refreshed setup report with an `install` summary: each step's
+arguments, exit code, and the last 16 KiB of output, plus `manual_steps`. A
+step can run for up to one hour. Cancellation and app exit stop the running
+step and its process group. Installs refuse to start beside running jobs.
+The setup report's `installer` section shows the managed environment, the
+package managers found, and a recommended next step.
+The installer, setup check, and media helpers share the tool search path. This
+includes standard Homebrew and uv directories when the GUI launcher omits them.
+
 ## Build and check the helper environment
 
 Install Rust through rustup, CMake, a C/C++ toolchain, FFmpeg, ffprobe, and
@@ -124,3 +164,19 @@ checks remain separate acceptance work. See [validation.md](validation.md).
 
 ELI5 TL;DR: Check the tools first. Download a model only when you choose to.
 Give the app its local model path, run analysis, and save the results.
+
+Installers hold an OS file lock for the managed environment. A second app
+process must wait or retry after the first installation finishes. The lock file
+stays in place so a running lock cannot become detached from its path.
+Windows installer process-tree cleanup is not validated; use the manual setup
+steps on Windows. Automated cancellation is validated on macOS and Linux.
+
+An environment is recreated only when the directory contains CliptIt's own
+creation marker. An old install-attempt record in the parent directory does
+not authorize replacement of a directory created later by the user. A timed-out
+or failed-to-start interpreter probe leaves the existing environment intact.
+
+Installation and the final setup check have separate outcomes. A completed
+install remains complete if the final check fails or is cancelled. The dialog
+clears the previous readiness report and offers a recheck. Scripts can inspect
+`install.status` and `setup_check.status` separately.

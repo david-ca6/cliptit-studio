@@ -34,6 +34,9 @@ pub enum Command {
     GetStatus,
     GetCommands,
     CheckSetup,
+    InstallDependencies {
+        feature: crate::DependencyFeature,
+    },
     NewProject {
         #[serde(default)]
         title: Option<String>,
@@ -262,6 +265,8 @@ pub(crate) struct State {
     pub jobs: Vec<Job>,
     pub controls: HashMap<String, Arc<AtomicBool>>,
     pub jobs_shutdown: bool,
+    /// True while `install_dependencies` runs. Jobs wait for it.
+    pub install_active: bool,
     pub helper_config: HelperConfig,
     pub generation: u64,
     pub revision: u64,
@@ -474,6 +479,7 @@ impl Engine {
             jobs: Vec::new(),
             controls: HashMap::new(),
             jobs_shutdown: false,
+            install_active: false,
             helper_config: HelperConfig::default(),
             generation: 0,
             revision: 0,
@@ -564,6 +570,7 @@ impl Engine {
             Command::GetStatus => Ok(serde_json::to_value(self.status())?),
             Command::GetCommands => Ok(Self::command_discovery()),
             Command::CheckSetup => self.check_setup(),
+            Command::InstallDependencies { feature } => self.install_dependencies(feature.as_str()),
             Command::LoadProject {
                 path,
                 discard_unsaved,
@@ -862,6 +869,11 @@ impl Engine {
                 "check_setup",
                 "Check the selected local tools and Python packages without loading models",
                 json!({"command":"check_setup"}),
+            ),
+            (
+                "install_dependencies",
+                "Explicitly install one dependency group: tools (FFmpeg and Python 3.12 through uv, Homebrew, or winget), python (managed Python 3.12 environment), downloads, yamnet, parakeet, or cohere (packages in that environment). Downloads packages, never model weights or recordings. Returns the refreshed check_setup report with an install summary",
+                json!({"command":"install_dependencies","feature":"downloads"}),
             ),
             (
                 "get_state",

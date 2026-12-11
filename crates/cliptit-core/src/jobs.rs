@@ -21,12 +21,17 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HelperConfig {
     pub python_program: PathBuf,
     pub script_path: PathBuf,
     pub native_asr_program: PathBuf,
     pub work_dir: PathBuf,
+    /// Root of the managed Python environment that `install_dependencies`
+    /// creates. The installer only replaces a directory that it created.
+    pub managed_env_dir: PathBuf,
+    /// Directories searched for Python, FFmpeg, and package managers.
+    pub search_dirs: Vec<PathBuf>,
 }
 
 impl Default for HelperConfig {
@@ -51,6 +56,11 @@ impl Default for HelperConfig {
                 .parent()
                 .expect("Default settings has a parent directory")
                 .join("jobs"),
+            managed_env_dir: crate::default_settings_path()
+                .parent()
+                .expect("Default settings has a parent directory")
+                .join("python"),
+            search_dirs: crate::install::default_search_dirs(),
         }
     }
 }
@@ -650,6 +660,12 @@ impl Engine {
                     "The application is shutting down",
                 ));
             }
+            if state.install_active {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "Wait for the dependency installation to finish before starting a job.",
+                ));
+            }
             if replaces_project {
                 state.unsaved_work_guard(request.discard_unsaved)?;
             }
@@ -733,7 +749,10 @@ impl Engine {
             duration_ms,
             cancel,
         };
-        self.register_job(&execution)?;
+        if let Err(error) = self.register_job(&execution) {
+            let _ = fs::remove_dir_all(&output_dir);
+            return Err(error);
+        }
         let engine = self.clone();
         let thread_result = thread::Builder::new()
             .name(format!("cliptit-job-{id}"))
@@ -790,6 +809,20 @@ impl Engine {
                 return Err(CoreError::new(
                     ErrorCode::Conflict,
                     "The active source changed before the job could start",
+                ));
+            }
+            // Installation can start while this job writes its request file.
+            // Check again under the same lock that registers the job.
+            if state.install_active {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "Wait for the dependency installation to finish before starting a job.",
+                ));
+            }
+            if state.helper_config != execution.config {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The helper environment changed while this job was prepared. Retry the job.",
                 ));
             }
             if replaces_project {
@@ -885,6 +918,9 @@ impl Engine {
                 .arg(artifact_path);
             process
         };
+        config
+            .configure_search_path(&mut process)
+            .map_err(|error| (error, String::new()))?;
         process
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1061,9 +1097,11 @@ impl Engine {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if self.lock().controls.is_empty() {
+            let state = self.lock();
+            if state.controls.is_empty() && !state.install_active {
                 return true;
             }
+            drop(state);
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -1430,6 +1468,29 @@ mod replacement_commit_tests {
             .unwrap();
         assert_eq!(engine.snapshot().project.title, "replacement");
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn registration_refuses_an_install_started_during_job_preparation() {
+        let engine = engine();
+        let job = execution(&engine, "pending", HelperOperation::Waveform, false);
+        engine.lock().install_active = true;
+        let error = engine.register_job(&job).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(engine.lock().controls.is_empty());
+        assert!(engine.snapshot().jobs.is_empty());
+        engine.lock().install_active = false;
+    }
+
+    #[test]
+    fn registration_refuses_a_helper_changed_after_preparation() {
+        let engine = engine();
+        let job = execution(&engine, "old-helper", HelperOperation::Waveform, false);
+        engine.lock().helper_config.python_program = "new-python".into();
+        let error = engine.register_job(&job).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("helper environment changed"));
+        assert!(engine.snapshot().jobs.is_empty());
     }
 
     #[test]

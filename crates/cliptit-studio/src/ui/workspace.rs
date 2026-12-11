@@ -145,21 +145,28 @@ fn monitor_guides(width: f32, height: f32) -> El {
 fn inspector_heading(title: &str, detail: String, color: &str) -> El {
     row()
         .w_full()
+        .gap(6.0)
         .center_y()
         .justify_between()
-        .child(label(title, 9.0, MUTED).font(TextStyle::new(9.0, 650.0).tracking(1.2)))
-        .child(mono(detail, 8.0, color))
+        .child(
+            label(title, 9.0, MUTED)
+                .font(TextStyle::new(9.0, 650.0).tracking(1.2))
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(mono(detail, 8.0, color).truncate())
 }
 
 fn source_metric(name: &str, value: String) -> El {
     row()
         .w_full()
-        .h(25.0)
+        .min_h(25.0)
+        .gap(6.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], c("#232a32"))
-        .child(label(name, 9.0, MUTED))
-        .child(mono(value, 10.0, INK))
+        .child(label(name, 9.0, MUTED).truncate().min_w(0.0))
+        .child(mono(value, 10.0, INK).truncate())
 }
 
 pub(super) fn topbar(s: &State, width: f32) -> El {
@@ -184,9 +191,16 @@ pub(super) fn topbar(s: &State, width: f32) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(label("PROJECT", 8.0, QUIET).font(TextStyle::new(8.0, 600.0).tracking(1.2)))
-                .child(label(s.snapshot.project.title.clone(), 11.0, INK).truncate()),
+                .child(
+                    label(s.snapshot.project.title.clone(), 11.0, INK)
+                        .key("topbar-project-title")
+                        .help_when_truncated(s.snapshot.project.title.clone())
+                        .truncate()
+                        .w_full(),
+                ),
         )
         .child(if s.snapshot.project.is_demo {
             badge("SYNTHETIC DEMO", AMBER)
@@ -241,6 +255,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
         .w_full()
         .h(36.0)
         .px(16.0)
+        .gap(8.0)
         .center_y()
         .fill(c(HEADER_BG))
         .child(
@@ -248,18 +263,20 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                 .radius(1.0)
                 .fill(c(if s.player.is_some() { CYAN } else { QUIET })),
         )
-        .child(el().w(8.0))
         .child(label("SOURCE MONITOR", 10.0, INK).font(TextStyle::new(10.0, 600.0).tracking(1.2)))
-        .child(el().grow(1.0))
-        .child(mono(
-            monitor_detail,
-            9.0,
-            if s.snapshot.project.is_demo && s.player.is_none() {
-                AMBER
-            } else {
-                MUTED
-            },
-        ));
+        .child(el().grow(1.0).min_w(0.0))
+        .child(
+            mono(
+                monitor_detail,
+                9.0,
+                if s.snapshot.project.is_demo && s.player.is_none() {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            )
+            .truncate(),
+        );
     let mut screen = el()
         .key("video-viewer")
         .w_full()
@@ -303,7 +320,10 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                             CYAN
                         },
                     )
-                    .font(TextStyle::new(9.0, 550.0).mono().tracking(1.0)),
+                    .font(TextStyle::new(9.0, 550.0).mono().tracking(1.0))
+                    .wrap_anywhere()
+                    .w((width - 40.0).max(1.0))
+                    .align(rune::Align::Center),
                 )
                 .child(el().h(10.0))
                 .child(
@@ -317,6 +337,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                         INK,
                     )
                     .font(TextStyle::new(22.0, 520.0))
+                    .wrap_anywhere()
                     .w((width - 40.0).max(1.0))
                     .align(rune::Align::Center),
                 )
@@ -331,6 +352,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                         12.0,
                         MUTED,
                     )
+                    .wrap_anywhere()
                     .w((width - 40.0).max(1.0))
                     .align(rune::Align::Center),
                 )
@@ -368,6 +390,7 @@ pub(super) fn viewer(s: &State, width: f32, height: f32) -> El {
                 .child(el().w(6.0))
                 .child(
                     col()
+                        .min_w(0.0)
                         .gap(3.0)
                         .child(
                             label("PLAYHEAD", 8.0, QUIET)
@@ -423,6 +446,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
     let p = &s.snapshot.project;
     let mut source = col()
         .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .child(inspector_heading(
             "SOURCE",
@@ -433,8 +457,12 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
             },
             if p.media_path.is_some() { CYAN } else { QUIET },
         ))
-        .child(label("Source overview", 15.0, INK).font(TextStyle::new(15.0, 560.0)))
-        .child(label("Evidence on the source timeline.", 10.0, MUTED));
+        .child(wrapped_label("Source overview", 15.0, INK).font(TextStyle::new(15.0, 560.0)))
+        .child(wrapped_label(
+            "Evidence on the source timeline.",
+            10.0,
+            MUTED,
+        ));
     for (name, value) in [
         ("DURATION", format_time(p.duration_ms)),
         ("TRANSCRIPT", format!("{} passages", p.transcript.len())),
@@ -449,6 +477,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
 
     let mut markers = col()
         .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .child(inspector_heading(
             "CLIP CANDIDATES",
@@ -460,7 +489,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                 .disabled(p.duration_ms == 0),
         );
     if let Some(start) = s.marker_in {
-        markers = markers.child(mono(
+        markers = markers.child(wrapped_mono(
             format!("IN {} / PRESS O TO CLOSE", format_time(start)),
             8.0,
             AMBER,
@@ -468,9 +497,11 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
     } else if p.markers.is_empty() {
         markers = markers.child(
             col()
+                .w_full()
+                .min_w(0.0)
                 .gap(4.0)
-                .child(label("I / O marks a source range.", 10.0, MUTED))
-                .child(label("M marks the next 15 seconds.", 10.0, MUTED)),
+                .child(wrapped_label("I / O marks a source range.", 10.0, MUTED))
+                .child(wrapped_label("M marks the next 15 seconds.", 10.0, MUTED)),
         );
     }
     for marker in &p.markers {
@@ -485,14 +516,24 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(4.0)
                         .on_press(move |s: &mut State| s.seek(at))
-                        .child(label(marker.label.clone(), 11.0, INK).truncate())
-                        .child(mono(
-                            format!("{} - {}", format_time(at), format_time(marker.end_ms)),
-                            9.0,
-                            AMBER,
-                        )),
+                        .child(
+                            label(marker.label.clone(), 11.0, INK)
+                                .key(format!("marker-label-{id}"))
+                                .truncate()
+                                .w_full(),
+                        )
+                        .child(
+                            mono(
+                                format!("{} - {}", format_time(at), format_time(marker.end_ms)),
+                                9.0,
+                                AMBER,
+                            )
+                            .truncate()
+                            .w_full(),
+                        ),
                 )
                 .child(button(format!("delete-{id}"), "x", false, move |s| {
                     s.dispatch(json!({"command":"delete_marker","id":id}))
@@ -511,7 +552,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
             )
         })
         .count();
-    let mut jobs = col().w_full().gap(10.0).child(inspector_heading(
+    let mut jobs = col().w_full().min_w(0.0).gap(10.0).child(inspector_heading(
         "JOBS",
         if active_jobs == 0 {
             "IDLE".into()
@@ -521,7 +562,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
         if active_jobs == 0 { QUIET } else { CYAN },
     ));
     if s.snapshot.jobs.is_empty() {
-        jobs = jobs.child(label("No source jobs have run.", 10.0, MUTED));
+        jobs = jobs.child(wrapped_label("No source jobs have run.", 10.0, MUTED));
     }
     for job in s.snapshot.jobs.iter().rev().take(4) {
         let info = serde_json::to_value(job).unwrap_or_default();
@@ -555,13 +596,20 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
             .unwrap_or_else(|| detail.clone());
         let mut item = col()
             .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .child(
                 row()
                     .w_full()
+                    .gap(6.0)
                     .center_y()
                     .justify_between()
-                    .child(label(info["operation"].as_str().unwrap_or("Job"), 10.0, INK).truncate())
+                    .child(
+                        label(info["operation"].as_str().unwrap_or("Job"), 10.0, INK)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
                     .child(mono(
                         info["status"]
                             .as_str()
@@ -571,11 +619,14 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
                         status_color,
                     )),
             )
-            .child(label(
-                message.clone(),
-                10.0,
-                if job.error.is_some() { ERROR } else { MUTED },
-            ));
+            .child(
+                wrapped_label(
+                    message.clone(),
+                    10.0,
+                    if job.error.is_some() { ERROR } else { MUTED },
+                )
+                .key(format!("job-message-{id}")),
+            );
         if (job.error.is_some()
             || matches!(
                 job.status,
@@ -584,7 +635,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
             && !detail.is_empty()
             && message != detail
         {
-            item = item.child(label(detail, 10.0, MUTED));
+            item = item.child(wrapped_label(detail, 10.0, MUTED).key(format!("job-detail-{id}")));
         }
         if matches!(
             job.status,
@@ -602,6 +653,7 @@ pub(super) fn inspector(s: &State, width: f32, height: f32) -> El {
 
     let body = col()
         .w_full()
+        .min_w(0.0)
         .gap(18.0)
         .padding(14.0)
         .child(source)
