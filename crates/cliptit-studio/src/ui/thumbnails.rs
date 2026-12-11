@@ -1,0 +1,1286 @@
+use cliptit_core::Snapshot;
+use rune::{Pixels, Waker};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+pub(super) const STRIP_HEIGHT: f32 = 46.0;
+pub(super) const TILE_HEIGHT: f32 = 40.0;
+const TILE_TARGET_WIDTH: f32 = 72.0;
+
+pub(super) const THUMB_PX_W: u32 = 144;
+pub(super) const THUMB_PX_H: u32 = 80;
+const THUMB_RGBA_BYTES: usize = (THUMB_PX_W as usize) * (THUMB_PX_H as usize) * 4;
+
+const MAX_VISIBLE_SLOTS: usize = 48;
+const MAX_CACHED_FRAMES: usize = 256;
+const MAX_FAILED_TIMESTAMPS: usize = 256;
+const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(80);
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+const LOD_STEPS_MS: &[u64] = &[
+    100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000,
+    1_200_000, 3_600_000,
+];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SourceIdentity {
+    pub media_path: String,
+    pub file_len: u64,
+    pub modified_nanos: u128,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StripStatus {
+    NoMedia { is_demo: bool },
+    Unavailable(String),
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ThumbnailSlot {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub sample_ms: u64,
+    pub left_px: f32,
+    pub width_px: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ViewportRequestKey {
+    start_ms: u64,
+    end_ms: u64,
+    step_ms: u64,
+    width_px: u32,
+}
+
+struct CachedFrame {
+    pixels: Pixels,
+    last_used: u64,
+}
+
+#[derive(Clone)]
+struct DecodeBatch {
+    generation: u64,
+    source: SourceIdentity,
+    timestamps_ms: Vec<u64>,
+    waker: Option<Waker>,
+}
+
+#[derive(Debug)]
+enum DecodeResult {
+    Frame {
+        source: SourceIdentity,
+        time_ms: u64,
+        rgba: Arc<[u8]>,
+    },
+    Failed {
+        source: SourceIdentity,
+        time_ms: u64,
+    },
+    Unavailable {
+        source: SourceIdentity,
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum FrameOutcome {
+    Frame(Arc<[u8]>),
+    NoVideoTrack,
+    MissingFfmpeg,
+    Failed,
+}
+
+type FrameExtractor =
+    Arc<dyn Fn(&str, u64, u64, &dyn Fn() -> bool) -> Option<FrameOutcome> + Send + Sync>;
+
+struct ThumbnailWorker {
+    latest_generation: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    tx: Option<Sender<DecodeBatch>>,
+    rx: Receiver<DecodeResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ThumbnailWorker {
+    fn spawn(extractor: FrameExtractor) -> Self {
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (req_tx, req_rx) = mpsc::channel::<DecodeBatch>();
+        let (res_tx, res_rx) = mpsc::channel::<DecodeResult>();
+
+        let gen_flag = latest_generation.clone();
+        let stop_flag = shutdown.clone();
+        let handle = thread::Builder::new()
+            .name("cliptit-thumbnails".into())
+            .spawn(move || {
+                worker_loop(req_rx, res_tx, gen_flag, stop_flag, extractor);
+            })
+            .ok();
+
+        Self {
+            latest_generation,
+            shutdown,
+            tx: Some(req_tx),
+            rx: res_rx,
+            handle,
+        }
+    }
+
+    fn cancel_in_flight(&self) -> u64 {
+        self.latest_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn submit(&self, mut batch: DecodeBatch) -> u64 {
+        let generation = self.latest_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        batch.generation = generation;
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(batch);
+        }
+        generation
+    }
+
+    fn try_recv(&self) -> Result<DecodeResult, TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for ThumbnailWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.latest_generation.fetch_add(1, Ordering::AcqRel);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(
+    req_rx: Receiver<DecodeBatch>,
+    res_tx: Sender<DecodeResult>,
+    latest_generation: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    extractor: FrameExtractor,
+) {
+    while let Ok(mut batch) = req_rx.recv() {
+        // Drain queued stale batches so we always decode only the latest viewport.
+        while let Ok(newer) = req_rx.try_recv() {
+            batch = newer;
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let generation = batch.generation;
+        if latest_generation.load(Ordering::Acquire) != generation {
+            continue;
+        }
+        let cancelled = || {
+            shutdown.load(Ordering::Acquire)
+                || latest_generation.load(Ordering::Acquire) != generation
+        };
+
+        let mut extracted_any = false;
+        let mut consecutive_failures = 0usize;
+        for &time_ms in &batch.timestamps_ms {
+            if cancelled() {
+                break;
+            }
+            let Some(outcome) = extractor(
+                &batch.source.media_path,
+                time_ms,
+                batch.source.duration_ms,
+                &cancelled,
+            ) else {
+                break;
+            };
+            if cancelled() {
+                break;
+            }
+            match outcome {
+                FrameOutcome::Frame(rgba) => {
+                    extracted_any = true;
+                    consecutive_failures = 0;
+                    if res_tx
+                        .send(DecodeResult::Frame {
+                            source: batch.source.clone(),
+                            time_ms,
+                            rgba,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if let Some(waker) = &batch.waker {
+                        waker();
+                    }
+                }
+                FrameOutcome::MissingFfmpeg => {
+                    let _ = res_tx.send(DecodeResult::Unavailable {
+                        source: batch.source.clone(),
+                        reason:
+                            "FFmpeg is required for video thumbnails. Open Setup to install tools."
+                                .into(),
+                    });
+                    if let Some(waker) = &batch.waker {
+                        waker();
+                    }
+                    break;
+                }
+                FrameOutcome::NoVideoTrack => {
+                    let _ = res_tx.send(DecodeResult::Unavailable {
+                        source: batch.source.clone(),
+                        reason: "This source has no decodable video stream for thumbnails.".into(),
+                    });
+                    if let Some(waker) = &batch.waker {
+                        waker();
+                    }
+                    break;
+                }
+                FrameOutcome::Failed => {
+                    consecutive_failures += 1;
+                    let _ = res_tx.send(DecodeResult::Failed {
+                        source: batch.source.clone(),
+                        time_ms,
+                    });
+                    if let Some(waker) = &batch.waker {
+                        waker();
+                    }
+                    // If the first three probes all fail without producing a single frame,
+                    // stop hammering the decoder and surface an honest unavailable status.
+                    if !extracted_any && consecutive_failures >= 3 {
+                        let _ = res_tx.send(DecodeResult::Unavailable {
+                            source: batch.source.clone(),
+                            reason: "Video thumbnails could not be decoded from this media file."
+                                .into(),
+                        });
+                        if let Some(waker) = &batch.waker {
+                            waker();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plan source-aligned NLE thumbnail slots across half-open `[start_ms, end_ms)`.
+///
+/// Uses a quantized LOD step ladder aligned to `0 ms` so panning reuses cached tiles and
+/// zooming shares timestamps across adjacent LOD levels. Always bounded to `<= MAX_VISIBLE_SLOTS`.
+pub(super) fn plan_slots(
+    duration_ms: u64,
+    start_ms: u64,
+    end_ms: u64,
+    graph_w: f32,
+) -> (u64, Vec<ThumbnailSlot>) {
+    if duration_ms == 0 || start_ms >= end_ms || graph_w <= 1.0 {
+        return (0, Vec::new());
+    }
+    let clamped_end = end_ms.min(duration_ms);
+    if start_ms >= clamped_end {
+        return (0, Vec::new());
+    }
+    let span_ms = end_ms - start_ms;
+    let step_ms = select_lod_step_ms(span_ms, graph_w);
+    if step_ms == 0 {
+        return (0, Vec::new());
+    }
+
+    let first_idx = start_ms / step_ms;
+    let last_idx = clamped_end.saturating_sub(1) / step_ms;
+    let span_f = span_ms as f64;
+    let width_f = graph_w as f64;
+
+    let mut slots =
+        Vec::with_capacity((last_idx - first_idx + 1).min(MAX_VISIBLE_SLOTS as u64) as usize);
+    for idx in first_idx..=last_idx {
+        if slots.len() >= MAX_VISIBLE_SLOTS {
+            break;
+        }
+        let slot_start = idx.saturating_mul(step_ms);
+        if slot_start >= duration_ms {
+            break;
+        }
+        let slot_end = idx
+            .saturating_add(1)
+            .saturating_mul(step_ms)
+            .min(duration_ms);
+        if slot_end <= slot_start {
+            continue;
+        }
+        let left_px = ((slot_start as f64 - start_ms as f64) / span_f * width_f) as f32;
+        let right_px = ((slot_end as f64 - start_ms as f64) / span_f * width_f) as f32;
+        let width_px = (right_px - left_px).max(1.0);
+        let sample_ms = slot_start.min(duration_ms.saturating_sub(1));
+        slots.push(ThumbnailSlot {
+            start_ms: slot_start,
+            end_ms: slot_end,
+            sample_ms,
+            left_px,
+            width_px,
+        });
+    }
+    (step_ms, slots)
+}
+
+fn select_lod_step_ms(span_ms: u64, graph_w: f32) -> u64 {
+    let span_ms = span_ms.max(1);
+    let raw_step = (span_ms as f64) * (TILE_TARGET_WIDTH as f64 / graph_w.max(1.0) as f64);
+    // Reserve one slot for partial left/right edge alignment when grid does not divide start_ms.
+    let cap_slots = (MAX_VISIBLE_SLOTS - 1).max(1) as u64;
+    let min_step_for_cap = span_ms.div_ceil(cap_slots).max(1);
+    let target = raw_step.max(min_step_for_cap as f64);
+
+    for &step in LOD_STEPS_MS {
+        if (step as f64) >= target * 0.85 && span_ms.div_ceil(step) < MAX_VISIBLE_SLOTS as u64 {
+            return step;
+        }
+    }
+    let coarse_unit = 600_000_u64;
+    let multiples = ((target / coarse_unit as f64).ceil() as u64).max(1);
+    multiples.saturating_mul(coarse_unit).max(min_step_for_cap)
+}
+
+/// Asynchronous local video thumbnail strip state owned per window inside `State`.
+pub(crate) struct ThumbnailStrip {
+    source_project_id: String,
+    source_path: Option<String>,
+    source_duration_ms: u64,
+    source_is_demo: bool,
+    source: Option<SourceIdentity>,
+    status: StripStatus,
+    frames: HashMap<u64, CachedFrame>,
+    failed: HashSet<u64>,
+    access_clock: u64,
+    visual_revision: u64,
+    observed_graph_w: Cell<f32>,
+    last_viewport: Option<ViewportRequestKey>,
+    pending_dispatch: Option<(ViewportRequestKey, Instant)>,
+    worker: Option<ThumbnailWorker>,
+    extractor: FrameExtractor,
+    ffmpeg_checked: bool,
+    ffmpeg_path: Option<PathBuf>,
+    debounce: Duration,
+}
+
+impl ThumbnailStrip {
+    pub(crate) fn new(snapshot: &Snapshot) -> Self {
+        let mut strip = Self::with_extractor(Arc::new(default_ffmpeg_extractor), VIEWPORT_DEBOUNCE);
+        strip.source_project_id = snapshot.project.id.clone();
+        strip.source_path = snapshot.project.media_path.clone();
+        strip.source_duration_ms = snapshot.project.duration_ms;
+        strip.source_is_demo = snapshot.project.is_demo;
+        strip.status = match snapshot.project.media_path.as_deref() {
+            None => StripStatus::NoMedia {
+                is_demo: snapshot.project.is_demo,
+            },
+            Some(_) if snapshot.project.duration_ms == 0 => {
+                StripStatus::Unavailable("Media duration is zero.".into())
+            }
+            Some(path_str) => match inspect_media_file(path_str) {
+                Ok((file_len, modified_nanos)) => {
+                    strip.source = Some(SourceIdentity {
+                        media_path: path_str.to_string(),
+                        file_len,
+                        modified_nanos,
+                        duration_ms: snapshot.project.duration_ms,
+                    });
+                    StripStatus::Active
+                }
+                Err(reason) => StripStatus::Unavailable(reason),
+            },
+        };
+        strip
+    }
+
+    fn with_extractor(extractor: FrameExtractor, debounce: Duration) -> Self {
+        Self {
+            source_project_id: String::new(),
+            source_path: None,
+            source_duration_ms: 0,
+            source_is_demo: false,
+            source: None,
+            status: StripStatus::NoMedia { is_demo: false },
+            frames: HashMap::new(),
+            failed: HashSet::new(),
+            access_clock: 0,
+            visual_revision: 0,
+            observed_graph_w: Cell::new(1320.0),
+            last_viewport: None,
+            pending_dispatch: None,
+            worker: None,
+            extractor,
+            ffmpeg_checked: false,
+            ffmpeg_path: None,
+            debounce,
+        }
+    }
+
+    /// Record the timeline graph width seen during view build.
+    pub(super) fn observe_graph_width(&self, graph_w: f32) {
+        if graph_w.is_finite() && graph_w >= 1.0 {
+            self.observed_graph_w.set(graph_w);
+        }
+    }
+
+    pub(super) fn status(&self) -> &StripStatus {
+        &self.status
+    }
+
+    pub(super) fn visual_revision(&self) -> u64 {
+        self.visual_revision
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.status == StripStatus::Active
+            && (self.pending_dispatch.is_some()
+                || (self.worker.is_some() && self.frames.is_empty() && self.failed.is_empty()))
+    }
+
+    /// Look up cached pixels for a planned slot.
+    ///
+    /// Returns the exact sample frame when decoded, or the nearest cached frame strictly inside
+    /// the slot's own `[start_ms, end_ms)` source window (preserving source-time accuracy while
+    /// zooming out). Never fabricates or reuses frames from outside the slot window.
+    pub(super) fn pixels_for_slot(&self, slot: &ThumbnailSlot) -> Option<&Pixels> {
+        if let Some(entry) = self.frames.get(&slot.sample_ms) {
+            return Some(&entry.pixels);
+        }
+        // Fallback only to frames strictly inside this slot's own time window.
+        let mut best: Option<(u64, &Pixels)> = None;
+        for (&time_ms, entry) in &self.frames {
+            if time_ms >= slot.start_ms && time_ms < slot.end_ms {
+                let dist = time_ms.abs_diff(slot.sample_ms);
+                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    best = Some((dist, &entry.pixels));
+                }
+            }
+        }
+        best.map(|(_, pixels)| pixels)
+    }
+
+    /// Immediately clear cached frames and update status when source identity changes,
+    /// without spawning worker threads. Keeps the very next frame free of stale thumbnails.
+    pub(crate) fn reset_if_source_changed(&mut self, snapshot: &Snapshot) -> bool {
+        let path_changed = self.source_project_id != snapshot.project.id
+            || self.source_path != snapshot.project.media_path
+            || self.source_duration_ms != snapshot.project.duration_ms
+            || self.source_is_demo != snapshot.project.is_demo;
+        if path_changed {
+            self.reset_for_source(snapshot)
+        } else {
+            false
+        }
+    }
+
+    /// Synchronize source identity, drain finished background frames, and schedule missing visible
+    /// tiles without blocking the UI thread. Returns true when rendered visuals changed.
+    pub(crate) fn sync(&mut self, snapshot: &Snapshot, waker: Option<&Waker>) -> bool {
+        let mut changed = self.reset_if_source_changed(snapshot);
+
+        changed |= self.drain_worker();
+
+        if self.status != StripStatus::Active {
+            return changed;
+        }
+        let Some(source) = self.source.clone() else {
+            return changed;
+        };
+
+        let graph_w = self.observed_graph_w.get().max(1.0);
+        let start_ms = snapshot.timeline.start_ms;
+        let end_ms = snapshot.timeline.end_ms.max(start_ms + 1);
+        let (step_ms, slots) = plan_slots(snapshot.project.duration_ms, start_ms, end_ms, graph_w);
+        if slots.is_empty() {
+            return changed;
+        }
+
+        let viewport_key = ViewportRequestKey {
+            start_ms,
+            end_ms,
+            step_ms,
+            width_px: graph_w.round() as u32,
+        };
+        let viewport_changed = self.last_viewport != Some(viewport_key);
+        let first_for_source = self.last_viewport.is_none();
+
+        if viewport_changed {
+            self.last_viewport = Some(viewport_key);
+            if first_for_source || self.debounce.is_zero() {
+                self.pending_dispatch = None;
+                self.dispatch_missing(&source, &slots, waker);
+            } else {
+                // Cancel stale zoom/pan decode work immediately and debounce new spawn slightly.
+                if let Some(worker) = &self.worker {
+                    worker.cancel_in_flight();
+                }
+                self.pending_dispatch = Some((viewport_key, Instant::now() + self.debounce));
+            }
+        } else if let Some((pending_key, deadline)) = self.pending_dispatch
+            && pending_key == viewport_key
+            && Instant::now() >= deadline
+        {
+            self.pending_dispatch = None;
+            self.dispatch_missing(&source, &slots, waker);
+        }
+
+        changed
+    }
+
+    /// Suggested poll wake interval while thumbnails are debouncing or decoding.
+    pub(crate) fn wake_interval(&self) -> Option<Duration> {
+        if let Some((_, deadline)) = self.pending_dispatch {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            return Some(remaining.max(Duration::from_millis(16)));
+        }
+        None
+    }
+
+    /// Stop the background extractor and join its worker thread immediately on shutdown.
+    pub(crate) fn shutdown(&mut self) {
+        self.pending_dispatch = None;
+        self.worker = None;
+    }
+
+    fn reset_for_source(&mut self, snapshot: &Snapshot) -> bool {
+        self.source_project_id = snapshot.project.id.clone();
+        self.source_path = snapshot.project.media_path.clone();
+        self.source_duration_ms = snapshot.project.duration_ms;
+        self.source_is_demo = snapshot.project.is_demo;
+        self.last_viewport = None;
+        self.pending_dispatch = None;
+        self.frames.clear();
+        self.failed.clear();
+        self.access_clock = 0;
+
+        if let Some(worker) = &self.worker {
+            worker.cancel_in_flight();
+        }
+
+        let Some(path_str) = snapshot.project.media_path.as_deref() else {
+            self.source = None;
+            self.status = StripStatus::NoMedia {
+                is_demo: snapshot.project.is_demo,
+            };
+            self.visual_revision = self.visual_revision.wrapping_add(1);
+            return true;
+        };
+
+        if snapshot.project.duration_ms == 0 {
+            self.source = None;
+            self.status = StripStatus::Unavailable("Media duration is zero.".into());
+            self.visual_revision = self.visual_revision.wrapping_add(1);
+            return true;
+        }
+
+        match inspect_media_file(path_str) {
+            Ok((file_len, modified_nanos)) => {
+                self.source = Some(SourceIdentity {
+                    media_path: path_str.to_string(),
+                    file_len,
+                    modified_nanos,
+                    duration_ms: snapshot.project.duration_ms,
+                });
+                self.status = StripStatus::Active;
+            }
+            Err(reason) => {
+                self.source = None;
+                self.status = StripStatus::Unavailable(reason);
+            }
+        }
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+        true
+    }
+
+    fn dispatch_missing(
+        &mut self,
+        source: &SourceIdentity,
+        slots: &[ThumbnailSlot],
+        waker: Option<&Waker>,
+    ) {
+        let mut missing: Vec<u64> = Vec::new();
+        let mut seen = HashSet::new();
+        for slot in slots {
+            let ts = slot.sample_ms;
+            if seen.insert(ts) && !self.frames.contains_key(&ts) && !self.failed.contains(&ts) {
+                missing.push(ts);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let worker = self
+            .worker
+            .get_or_insert_with(|| ThumbnailWorker::spawn(self.extractor.clone()));
+        worker.submit(DecodeBatch {
+            generation: 0,
+            source: source.clone(),
+            timestamps_ms: missing,
+            waker: waker.cloned(),
+        });
+    }
+
+    fn drain_worker(&mut self) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let mut results = Vec::new();
+        while let Ok(item) = worker.try_recv() {
+            results.push(item);
+        }
+        if results.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for result in results {
+            match result {
+                DecodeResult::Frame {
+                    source,
+                    time_ms,
+                    rgba,
+                } => {
+                    if self.source.as_ref() != Some(&source) {
+                        continue;
+                    }
+                    if rgba.len() != THUMB_RGBA_BYTES {
+                        continue;
+                    }
+                    let pixels = Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, rgba);
+                    self.insert_frame(time_ms, pixels);
+                    changed = true;
+                }
+                DecodeResult::Failed { source, time_ms } => {
+                    if self.source.as_ref() != Some(&source) {
+                        continue;
+                    }
+                    if self.failed.len() < MAX_FAILED_TIMESTAMPS {
+                        self.failed.insert(time_ms);
+                    }
+                }
+                DecodeResult::Unavailable { source, reason } => {
+                    if self.source.as_ref() != Some(&source) {
+                        continue;
+                    }
+                    if self.frames.is_empty() {
+                        self.status = StripStatus::Unavailable(reason);
+                        self.visual_revision = self.visual_revision.wrapping_add(1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn insert_frame(&mut self, time_ms: u64, pixels: Pixels) {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let clock = self.access_clock;
+        if !self.frames.contains_key(&time_ms)
+            && self.frames.len() >= MAX_CACHED_FRAMES
+            && let Some((&oldest_ts, _)) =
+                self.frames.iter().min_by_key(|(_, entry)| entry.last_used)
+        {
+            self.frames.remove(&oldest_ts);
+        }
+        self.frames.insert(
+            time_ms,
+            CachedFrame {
+                pixels,
+                last_used: clock,
+            },
+        );
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_frame(&mut self, time_ms: u64, rgba: Vec<u8>) {
+        self.status = StripStatus::Active;
+        let pixels = Pixels::from_rgba(THUMB_PX_W, THUMB_PX_H, rgba);
+        self.insert_frame(time_ms, pixels);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_unavailable(&mut self, reason: impl Into<String>) {
+        self.status = StripStatus::Unavailable(reason.into());
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    #[allow(dead_code)]
+    fn resolve_ffmpeg_cached(&mut self) -> Option<&Path> {
+        if !self.ffmpeg_checked {
+            self.ffmpeg_checked = true;
+            self.ffmpeg_path = find_ffmpeg();
+        }
+        self.ffmpeg_path.as_deref()
+    }
+}
+
+fn inspect_media_file(path_str: &str) -> Result<(u64, u128), String> {
+    let path = Path::new(path_str);
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(path_str);
+    match std::fs::metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "Video thumbnails unavailable: {name} was not found."
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "Video thumbnails unavailable: permission denied reading {name}."
+        )),
+        Err(err) => Err(format!(
+            "Video thumbnails unavailable: could not access {name} ({err})."
+        )),
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "Video thumbnails unavailable: {name} is not a regular media file."
+        )),
+        Ok(meta) if meta.len() == 0 => Err(format!(
+            "Video thumbnails unavailable: {name} is empty (0 bytes)."
+        )),
+        Ok(meta) => {
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|dur| dur.as_nanos())
+                .unwrap_or(0);
+            Ok((meta.len(), modified_nanos))
+        }
+    }
+}
+
+/// Locate FFmpeg in PATH plus standard package-manager locations for macOS/Linux/Windows GUI launches.
+fn find_ffmpeg() -> Option<PathBuf> {
+    let binary = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    #[cfg(not(windows))]
+    {
+        for extra in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            dirs.push(PathBuf::from(extra));
+        }
+    }
+    for dir in dirs {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn default_ffmpeg_extractor(
+    media_path: &str,
+    time_ms: u64,
+    duration_ms: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<FrameOutcome> {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return Some(FrameOutcome::MissingFfmpeg);
+    };
+    let clamped_ms = time_ms.min(duration_ms.saturating_sub(1));
+    match run_ffmpeg_frame(&ffmpeg, media_path, clamped_ms, cancelled)? {
+        FrameOutcome::Frame(rgba) => Some(FrameOutcome::Frame(rgba)),
+        FrameOutcome::NoVideoTrack => Some(FrameOutcome::NoVideoTrack),
+        FrameOutcome::MissingFfmpeg => Some(FrameOutcome::MissingFfmpeg),
+        FrameOutcome::Failed if clamped_ms > 0 => {
+            // Near EOF or inside a trailing audio-only tail, step back 1s once before giving up.
+            let fallback_ms = clamped_ms.saturating_sub(1_000);
+            run_ffmpeg_frame(&ffmpeg, media_path, fallback_ms, cancelled)
+        }
+        FrameOutcome::Failed => Some(FrameOutcome::Failed),
+    }
+}
+
+fn run_ffmpeg_frame(
+    ffmpeg: &Path,
+    media_path: &str,
+    time_ms: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<FrameOutcome> {
+    if cancelled() {
+        return None;
+    }
+    let seek_arg = format!("{:.3}", time_ms as f64 / 1_000.0);
+    let filter_arg = format!(
+        "scale={THUMB_PX_W}:{THUMB_PX_H}:force_original_aspect_ratio=increase,crop={THUMB_PX_W}:{THUMB_PX_H}"
+    );
+    let args: [OsString; 19] = [
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("error"),
+        OsString::from("-nostdin"),
+        OsString::from("-ss"),
+        OsString::from(seek_arg),
+        OsString::from("-i"),
+        OsString::from(media_path),
+        OsString::from("-an"),
+        OsString::from("-sn"),
+        OsString::from("-dn"),
+        OsString::from("-frames:v"),
+        OsString::from("1"),
+        OsString::from("-vf"),
+        OsString::from(filter_arg),
+        OsString::from("-f"),
+        OsString::from("rawvideo"),
+        OsString::from("-pix_fmt"),
+        OsString::from("rgba"),
+    ];
+
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(args)
+        .arg("pipe:1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(FrameOutcome::MissingFfmpeg);
+        }
+        Err(_) => return Some(FrameOutcome::Failed),
+    };
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    // Drain stdout and stderr concurrently so FFmpeg can never deadlock on a full pipe,
+    // while the current thread polls cancellation and timeout and kills the child on demand.
+    let mut out_bytes = Vec::with_capacity(THUMB_RGBA_BYTES);
+    let mut err_bytes = Vec::new();
+    let mut timed_out_or_cancelled = false;
+
+    let status = thread::scope(|scope| {
+        let out_handle = scope.spawn(|| {
+            let mut buf = Vec::with_capacity(THUMB_RGBA_BYTES);
+            if let Some(mut reader) = stdout.take() {
+                let mut limited = reader.by_ref().take((THUMB_RGBA_BYTES + 1) as u64);
+                let _ = limited.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stderr.take() {
+                let mut limited = reader.by_ref().take(8 * 1024);
+                let _ = limited.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + EXTRACT_TIMEOUT;
+        let exit = loop {
+            if cancelled() {
+                timed_out_or_cancelled = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out_or_cancelled = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(CANCEL_POLL_INTERVAL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        out_bytes = out_handle.join().unwrap_or_default();
+        err_bytes = err_handle.join().unwrap_or_default();
+        exit
+    });
+
+    if cancelled() {
+        return None;
+    }
+    if timed_out_or_cancelled {
+        return Some(FrameOutcome::Failed);
+    }
+
+    if out_bytes.len() == THUMB_RGBA_BYTES {
+        return Some(FrameOutcome::Frame(Arc::from(out_bytes)));
+    }
+
+    let stderr_text = String::from_utf8_lossy(&err_bytes).to_ascii_lowercase();
+    if stderr_text.contains("does not contain any stream")
+        || stderr_text.contains("matches no streams")
+        || stderr_text.contains("no video")
+    {
+        return Some(FrameOutcome::NoVideoTrack);
+    }
+
+    if status.is_some_and(|s| s.success()) && out_bytes.is_empty() && time_ms == 0 {
+        return Some(FrameOutcome::NoVideoTrack);
+    }
+
+    Some(FrameOutcome::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliptit_core::{Engine, Project};
+    use std::sync::atomic::AtomicUsize;
+
+    fn solid_rgba(r: u8, g: u8, b: u8) -> Arc<[u8]> {
+        let mut buf = vec![0u8; THUMB_RGBA_BYTES];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+        Arc::from(buf)
+    }
+
+    #[test]
+    fn plan_slots_bounds_density_and_aligns_to_source_grid() {
+        // 4-hour VOD at 1320px width.
+        let (step_4h, slots_4h) = plan_slots(14_400_000, 0, 14_400_000, 1320.0);
+        assert!(step_4h > 0);
+        assert!(!slots_4h.is_empty());
+        assert!(slots_4h.len() <= MAX_VISIBLE_SLOTS);
+        for slot in &slots_4h {
+            assert_eq!(slot.start_ms % step_4h, 0);
+            assert_eq!(slot.sample_ms, slot.start_ms);
+            assert!(slot.end_ms <= 14_400_000);
+            assert!(slot.width_px >= 1.0);
+        }
+
+        // Narrow 30s zoom on 4-hour VOD produces fine aligned slots with accurate positions.
+        let (step_30s, slots_30s) = plan_slots(14_400_000, 7_200_500, 7_230_500, 1320.0);
+        assert!(step_30s < step_4h);
+        assert!(slots_30s.len() <= MAX_VISIBLE_SLOTS);
+        assert!(slots_30s.first().unwrap().start_ms <= 7_200_500);
+        assert!(slots_30s.last().unwrap().end_ms >= 7_230_500);
+        // Panning by 200ms within the same grid keeps identical sample timestamps.
+        let (step_pan, slots_pan) = plan_slots(14_400_000, 7_200_700, 7_230_700, 1320.0);
+        assert_eq!(step_pan, step_30s);
+        let ts_a: Vec<u64> = slots_30s.iter().map(|s| s.sample_ms).collect();
+        let ts_b: Vec<u64> = slots_pan.iter().map(|s| s.sample_ms).collect();
+        assert_eq!(
+            ts_a, ts_b,
+            "small pan should reuse identical grid timestamps"
+        );
+    }
+
+    #[test]
+    fn strip_handles_missing_media_async_decode_lru_bound_and_stale_source_protection() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("source_a.mp4");
+        let file_b = dir.join("source_b.mp4");
+        std::fs::write(&file_a, b"dummy-a").unwrap();
+        std::fs::write(&file_b, b"dummy-b-longer").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let extractor: FrameExtractor = Arc::new(move |path, time_ms, _dur, cancelled| {
+            if cancelled() {
+                return None;
+            }
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let tag = if path.ends_with("source_a.mp4") {
+                40
+            } else {
+                200
+            };
+            let green = ((time_ms / 1_000) % 255) as u8;
+            Some(FrameOutcome::Frame(solid_rgba(tag, green, 120)))
+        });
+
+        let mut strip = ThumbnailStrip::with_extractor(extractor, Duration::ZERO);
+        strip.observe_graph_width(720.0);
+
+        // 1. Demo / no-media project stays cleanly in NoMedia and never invokes extractor.
+        let demo_snap = Engine::demo().snapshot();
+        assert!(strip.sync(&demo_snap, None));
+        assert_eq!(strip.status(), &StripStatus::NoMedia { is_demo: true });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 2. Real media path triggers async decode and populates frames.
+        let project_a = Project {
+            id: "proj-a".into(),
+            duration_ms: 60_000,
+            media_path: Some(file_a.to_string_lossy().into_owned()),
+            ..Project::default()
+        };
+        let snap_a = Engine::new(project_a).snapshot();
+        strip.sync(&snap_a, None);
+        assert_eq!(strip.status(), &StripStatus::Active);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (_, slots_a) = plan_slots(60_000, 0, 60_000, 720.0);
+        while strip.cached_frame_count() < slots_a.len() {
+            assert!(
+                Instant::now() < deadline,
+                "thumbnails did not finish decoding"
+            );
+            strip.sync(&snap_a, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(strip.pixels_for_slot(&slots_a[0]).is_some());
+
+        // 3. Switching to source B clears source A cache and rejects any stale frames.
+        let project_b = Project {
+            id: "proj-b".into(),
+            duration_ms: 120_000,
+            media_path: Some(file_b.to_string_lossy().into_owned()),
+            ..Project::default()
+        };
+        let snap_b = Engine::new(project_b).snapshot();
+        assert!(strip.sync(&snap_b, None));
+        assert_eq!(strip.cached_frame_count(), 0);
+        let (_, slots_b) = plan_slots(120_000, 0, 120_000, 720.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while strip.cached_frame_count() < slots_b.len() {
+            assert!(
+                Instant::now() < deadline,
+                "source B thumbnails did not finish"
+            );
+            strip.sync(&snap_b, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 4. LRU cap enforces MAX_CACHED_FRAMES bound.
+        for i in 0..(MAX_CACHED_FRAMES as u64 + 40) {
+            strip.insert_frame(
+                10_000_000 + i * 1_000,
+                Pixels::from_shared(THUMB_PX_W, THUMB_PX_H, solid_rgba(1, 2, 3)),
+            );
+        }
+        assert!(strip.cached_frame_count() <= MAX_CACHED_FRAMES);
+
+        // 5. Missing file surfaces clear unavailable message and never fakes frames.
+        let missing_project = Project {
+            id: "proj-missing".into(),
+            duration_ms: 30_000,
+            media_path: Some(
+                dir.join("does_not_exist.mp4")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Project::default()
+        };
+        let snap_missing = Engine::new(missing_project).snapshot();
+        assert!(strip.sync(&snap_missing, None));
+        match strip.status() {
+            StripStatus::Unavailable(msg) => assert!(msg.contains("not found"), "msg={msg}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(strip.cached_frame_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_zoom_cancels_in_flight_batch_and_decodes_latest_viewport() {
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-zoom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.mp4");
+        std::fs::write(&file, b"dummy-long-video").unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel::<u64>();
+        let gate_cancelled = Arc::new(AtomicBool::new(false));
+        let gate_cancelled_ref = gate_cancelled.clone();
+        let extractor: FrameExtractor = Arc::new(move |_path, time_ms, _dur, cancelled| {
+            if time_ms == 0 {
+                let _ = started_tx.send(time_ms);
+                // Block first frame until cancelled by a newer zoom viewport.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if cancelled() {
+                    gate_cancelled_ref.store(true, Ordering::Release);
+                    return None;
+                }
+            }
+            if cancelled() {
+                return None;
+            }
+            Some(FrameOutcome::Frame(solid_rgba(90, 140, 200)))
+        });
+
+        let engine = Engine::new(Project {
+            id: "zoom-proj".into(),
+            duration_ms: 600_000,
+            media_path: Some(file.to_string_lossy().into_owned()),
+            ..Project::default()
+        });
+        let mut strip = ThumbnailStrip::with_extractor(extractor, Duration::ZERO);
+        strip.observe_graph_width(720.0);
+
+        let initial_snap = engine.snapshot();
+        strip.sync(&initial_snap, None);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+
+        // Zoom to [300s, 330s) while the initial batch is still decoding t=0.
+        engine
+            .execute_json(serde_json::json!({
+                "command": "set_zoom",
+                "start_ms": 300_000,
+                "end_ms": 330_000
+            }))
+            .unwrap();
+        let zoomed_snap = engine.snapshot();
+        strip.sync(&zoomed_snap, None);
+
+        let (_, zoomed_slots) = plan_slots(600_000, 300_000, 330_000, 720.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while strip.pixels_for_slot(&zoomed_slots[0]).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "zoomed viewport slots did not decode"
+            );
+            strip.sync(&zoomed_snap, None);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            gate_cancelled.load(Ordering::Acquire),
+            "stale initial batch must be cancelled on zoom"
+        );
+        // Frame 0 from the cancelled full-range batch must never have been inserted.
+        assert!(!strip.frames.contains_key(&0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_ffmpeg_extracts_distinct_video_frames_when_installed() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "cliptit-thumb-ffmpeg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("clip.mp4");
+        // Generate a tiny 2-second test video with changing frame color/pattern via lavfi.
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=160x90:rate=10",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mp4)
+            .status()
+            .expect("spawn ffmpeg testsrc");
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let path = mp4.to_string_lossy().into_owned();
+        let f0 = default_ffmpeg_extractor(&path, 0, 2_000, &|| false).expect("frame 0");
+        let f1 = default_ffmpeg_extractor(&path, 1_500, 2_000, &|| false).expect("frame 1");
+        match (f0, f1) {
+            (FrameOutcome::Frame(a), FrameOutcome::Frame(b)) => {
+                assert_eq!(a.len(), THUMB_RGBA_BYTES);
+                assert_eq!(b.len(), THUMB_RGBA_BYTES);
+                assert_ne!(a, b, "frames at 0ms and 1500ms should differ");
+            }
+            (a, b) => panic!("expected two decoded frames, got {a:?} and {b:?}"),
+        }
+
+        // Audio-only file must report NoVideoTrack instead of faking images.
+        let wav = dir.join("audio_only.wav");
+        let audio_ok = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+            ])
+            .arg(&wav)
+            .status()
+            .is_ok_and(|s| s.success());
+        if audio_ok {
+            let outcome = default_ffmpeg_extractor(&wav.to_string_lossy(), 0, 1_000, &|| false)
+                .expect("audio outcome");
+            assert!(
+                matches!(outcome, FrameOutcome::NoVideoTrack | FrameOutcome::Failed),
+                "audio-only source must not produce video frame: {outcome:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

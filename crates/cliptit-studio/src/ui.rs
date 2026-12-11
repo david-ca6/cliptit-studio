@@ -372,6 +372,7 @@ struct State {
     source_filter: &'static str,
     source_table: source_table::SourceTable,
     timeline_index: timeline::TimelineIndex,
+    thumbnails: timeline::ThumbnailStrip,
     dialog: Option<Dialog>,
     input: TextEdit,
     model_path: TextEdit,
@@ -409,6 +410,7 @@ impl State {
         let snapshot = boot.engine.snapshot();
         let source_table = source_table::SourceTable::new(&snapshot);
         let timeline_index = timeline::TimelineIndex::new(&snapshot);
+        let thumbnails = timeline::ThumbnailStrip::new(&snapshot);
         let mut error = boot.startup_error;
         let recoverable = match boot.engine.recovery_entries() {
             Ok(entries) => entries
@@ -437,6 +439,7 @@ impl State {
             source_filter: "all",
             source_table,
             timeline_index,
+            thumbnails,
             dialog: None,
             input: TextEdit::new(""),
             model_path: TextEdit::new(""),
@@ -656,9 +659,26 @@ impl State {
             self.last_follow_key.clear();
         }
         self.timeline_index.sync(&self.snapshot);
+        self.thumbnails.reset_if_source_changed(&self.snapshot);
     }
     fn seek(&mut self, position_ms: u64) {
         self.dispatch(json!({"command":"seek", "position_ms":position_ms.min(self.snapshot.project.duration_ms)}));
+    }
+    /// Seek to a saved marker by stable ID via the shared core command layer.
+    fn seek_marker(&mut self, marker_id: &str) {
+        if let Some(marker) = self
+            .snapshot
+            .project
+            .markers
+            .iter()
+            .find(|marker| marker.id == marker_id)
+        {
+            self.seek(marker.start_ms);
+        }
+    }
+    /// Open the editor for a saved marker by stable ID.
+    fn edit_marker(&mut self, marker_id: &str, tx: &mut Tx) {
+        markers::open_edit(self, marker_id, tx);
     }
     fn toggle_api(&mut self) {
         if self.server.take().is_some() {
@@ -738,11 +758,15 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     let hold_wait = transport_keys::tick(s, std::time::Instant::now());
     changed |= player::sync(s);
-    tx.wake_after(hold_wait.map_or_else(
-        || player::wake_interval(s),
-        |wait| wait.min(player::wake_interval(s)),
-    ));
+    changed |= s.thumbnails.sync(&s.snapshot, s.waker.as_ref());
+    let wake = match s.thumbnails.wake_interval() {
+        Some(thumb_wake) => player::wake_interval(s).min(thumb_wake),
+        None => player::wake_interval(s),
+    };
+    tx.wake_after(hold_wait.map_or(wake, |wait| wait.min(wake)));
     changed |= sources::sync_search(s, tx);
+    s.timeline_index
+        .sync_search(&s.snapshot, &s.search.text, s.source_filter);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
             s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
@@ -842,7 +866,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let right = if width > 1300.0 { 236.0 } else { 208.0 };
     // Give source text about half the wide layout while preserving a usable monitor.
     let left = (width * 0.47).min(width - right - 480.0).max(360.0);
-    let main_h = (height - 52.0 - 310.0 - 26.0).max(250.0);
+    let main_h = (height - 52.0 - timeline::TIMELINE_HEIGHT - 26.0).max(250.0);
     let mut root = col()
         .key("workspace")
         .w_full()
@@ -957,6 +981,7 @@ fn on_quit(s: &mut State, _: &mut Tx) {
     // Cancel and join running setup workers so their helper groups stop with the app.
     s.setup_check = None;
     s.dependency_install = None;
+    s.thumbnails.shutdown();
     let result = if s.discard_on_quit {
         s.engine.discard_session_recovery()
     } else {
@@ -1236,7 +1261,7 @@ mod tests {
     #[test]
     fn timeline_scrub_and_api_seek_share_the_playhead() {
         let mut rt = runtime(1480.0, 940.0);
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         let expected = rt.state.snapshot.project.duration_ms / 2;
         assert!(
             rt.state
@@ -2401,7 +2426,7 @@ mod tests {
         // The editor still renders and takes timeline input while the check runs.
         click(&mut rt, "close-dialog");
         assert!(rt.state.dialog.is_none());
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         let middle = rt.state.snapshot.project.duration_ms / 2;
         assert!(
             rt.state
@@ -2955,7 +2980,7 @@ mod tests {
         // Closing the dialog keeps the editor responsive and does not reopen on completion.
         click(&mut rt, "close-dialog");
         assert!(rt.state.dialog.is_none());
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         wait_for_dependency_install(&mut rt);
         assert!(rt.state.dialog.is_none());
         assert!(rt.state.error.is_none());

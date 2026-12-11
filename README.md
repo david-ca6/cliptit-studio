@@ -26,17 +26,17 @@ The app does not install Python packages or model weights at startup. The core, 
 - Left: a shared timestamp column, transcript column, and chat column. Click a word or message to seek. Follow mode tracks the playhead; manual scrolling pauses it.
 - Center: native video preview and transport. Audio is enabled for attached media.
 - Right: source details, markers (edit text and color, or delete), and job progress/errors. This area reserves space for future editing controls.
-- Bottom: waveform with class-colored audio bands, message activity, unique-chatter engagement, and markers. Zoom and the navigator share one source-time viewport.
+- Bottom: markers, source video thumbnails, an audio waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one source-time viewport.
 
-Activity means messages per bucket. Engagement means distinct author IDs per bucket. Chat offset applies to text, search, and both graphs. Audio classes are model evidence, not a score for clip quality.
+Activity means messages per bucket. Search hits cover the full query and follow the chat offset and transcript word times. Audio events show class labels, confidence, and data provenance. Demo events are labeled as synthetic data. Video thumbnails use local FFmpeg extraction and show an unavailable state when no video can be read.
 
 Transport and marker keys work while the timeline is selected. The timeline is selected at startup; click it to select it again. Text fields and dialogs keep their own keys.
 
 | Key (timeline selected) | Action |
 | --- | --- |
 | Space or K | Play or pause. Play is forward at the normal rate |
-| J | Play in reverse. Press again for 2x, 4x, and 8x |
-| L | Play forward. Press again for 2x, 4x, and 8x |
+| J | Play in reverse. Press again to cycle 1x, 2x, 4x, and 8x |
+| L | Play forward. Press again to cycle 1x, 2x, 4x, and 8x |
 | Left / Right (tap) | Step one media frame back or forward |
 | Left / Right (hold) | Play in reverse or forward at 0.5x until release |
 | Shift + Left / Right | Seek 5 seconds |
