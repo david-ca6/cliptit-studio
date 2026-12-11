@@ -137,20 +137,19 @@ impl SubtitleTrack {
                 word.end_ms = word.end_ms.min(end) - start;
                 true
             });
-            if !part.words.is_empty() && part.words.len() != cue.words.len() {
-                // Reuse original separators, including no space between
-                // chunks of a long token. Overlapping words need not form
-                // one contiguous slice when clipping at the left edge.
-                part.text = if let Some(offsets) = locate(&cue.text, &cue.words) {
-                    let mut text = String::new();
-                    for i in retained {
-                        let from = if i == 0 { 0 } else { offsets[i - 1] };
-                        text.push_str(&cue.text[from..offsets[i]]);
-                    }
-                    text.trim().to_owned()
-                } else {
-                    join(&part.words)
-                };
+            // Only trim display text when we can identify its original
+            // word boundaries. Otherwise keep the validated text intact.
+            if !part.words.is_empty()
+                && part.words.len() != cue.words.len()
+                && let Some(offsets) = locate(&cue.text, &cue.words)
+            {
+                // Preserve original separators even across unbroken tokens.
+                let mut text = String::new();
+                for i in retained {
+                    let from = if i == 0 { 0 } else { offsets[i - 1] };
+                    text.push_str(&cue.text[from..offsets[i]]);
+                }
+                part.text = text.trim().to_owned();
             }
             cues.push(part);
         }
@@ -1165,6 +1164,31 @@ mod tests {
         let words = &track.cues[0].words;
         assert_eq!((words[0].start_ms, words[0].end_ms), (1_000, 1_200));
         assert_eq!(words[2].end_ms, 1_733);
+    }
+
+    #[test]
+    fn extracting_unaligned_words_keeps_the_valid_display_text() {
+        let mut seq = Sequence::new(0, 600).unwrap();
+        seq.subtitles.cues.push(SubtitleCue {
+            id: "corrected".into(),
+            text: "x".into(),
+            start_ms: 0,
+            end_ms: 600,
+            words: (0..6)
+                .map(|i| CaptionWord {
+                    text: "a".repeat(200),
+                    start_ms: i * 100,
+                    end_ms: (i + 1) * 100,
+                })
+                .collect(),
+        });
+        seq.validate(600).unwrap();
+        let clip = seq.extract(100, 600).unwrap();
+        let cue = &clip.subtitles.cues[0];
+        assert_eq!(cue.text, "x");
+        assert_eq!(cue.words.len(), 5);
+        assert_eq!((cue.words[0].start_ms, cue.words[4].end_ms), (0, 500));
+        clip.validate(600).unwrap();
     }
 
     #[test]
