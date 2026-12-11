@@ -1,4 +1,5 @@
 mod dialogs;
+mod player;
 mod source_table;
 mod sources;
 mod timeline;
@@ -19,7 +20,6 @@ use std::{
         mpsc::{self, TryRecvError},
     },
     thread,
-    time::Duration,
 };
 
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexSans.ttf");
@@ -359,9 +359,7 @@ struct State {
     settings_path: PathBuf,
     saved_settings: cliptit_core::Settings,
     player: Option<Player>,
-    player_path: Option<String>,
-    last_seek_revision: u64,
-    pending_seek: Option<u64>,
+    preview: player::Preview,
     waker: Option<Waker>,
     search: TextEdit,
     results: Vec<Value>,
@@ -415,9 +413,7 @@ impl State {
             server: boot.server,
             settings_path: boot.settings_path,
             player: None,
-            player_path: None,
-            last_seek_revision: u64::MAX,
-            pending_seek: None,
+            preview: player::Preview::default(),
             waker: None,
             search: TextEdit::new(""),
             results: Vec::new(),
@@ -698,11 +694,6 @@ fn setup(s: &mut State, wake: Waker) {
 }
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    tx.wake_after(Duration::from_millis(if s.snapshot.transport.playing {
-        33
-    } else {
-        120
-    }));
     let previous_revision = s.snapshot.revision;
     let previous_time = s.snapshot.transport.position_ms;
     s.refresh();
@@ -716,72 +707,8 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.searched.clear();
         s.last_follow_key.clear();
     }
-    if s.player_path != s.snapshot.project.media_path {
-        s.player_path = s.snapshot.project.media_path.clone();
-        s.player = s.player_path.as_ref().map(Player::file);
-        if let Some(player) = &s.player {
-            player.set_muted(false);
-            player.set_looping(false);
-        }
-        if let (Some(player), Some(wake)) = (&s.player, &s.waker) {
-            player.set_waker(wake.clone());
-        }
-        s.last_seek_revision = u64::MAX;
-        s.pending_seek = None;
-        changed = true;
-    }
-    let external_clock = s.player.is_some();
-    if s.snapshot.transport.external_clock != external_clock {
-        s.dispatch(json!({"command":"set_transport_clock","external":external_clock}));
-        changed = true;
-    }
-    if let Some(player) = &s.player {
-        if let PlayerState::Failed(error) = player.state() {
-            s.error = Some(format!("Video preview: {error}"));
-            if s.snapshot.transport.playing {
-                let _ = s.engine.execute_json(json!({"command":"pause"}));
-            }
-        } else {
-            let new_seek = s.last_seek_revision != s.snapshot.transport.seek_revision;
-            if new_seek {
-                let target = s.snapshot.transport.position_ms;
-                player.seek(target as f64 / 1000.0);
-                s.last_seek_revision = s.snapshot.transport.seek_revision;
-                s.pending_seek = Some(target);
-            }
-            if !new_seek
-                && !player.is_seeking()
-                && s.pending_seek.is_some_and(|target| {
-                    ((player.time().max(0.0) * 1000.0) as u64).abs_diff(target) <= 150
-                })
-            {
-                s.pending_seek = None;
-            }
-            player.set_rate(s.snapshot.transport.rate as f32);
-            let ended = matches!(player.state(), PlayerState::Ended)
-                && !new_seek
-                && s.pending_seek.is_none();
-            if ended && s.snapshot.transport.playing {
-                let _ = s.engine.execute_json(json!({"command":"pause"}));
-                let _=s.engine.execute_json(json!({"command":"sync_position","position_ms":s.snapshot.project.duration_ms,"seek_revision":s.snapshot.transport.seek_revision}));
-            }
-            if s.snapshot.transport.playing
-                && !player.is_playing()
-                && !ended
-                && s.pending_seek.is_none()
-            {
-                player.play();
-            }
-            if !s.snapshot.transport.playing && player.is_playing() {
-                player.pause();
-            }
-            if player.is_playing() && !player.is_seeking() && !new_seek && s.pending_seek.is_none()
-            {
-                let ms = (player.time().max(0.0) * 1000.0).round() as u64;
-                let _ = s.engine.execute_json(json!({"command":"sync_position", "position_ms":ms.min(s.snapshot.project.duration_ms),"seek_revision":s.snapshot.transport.seek_revision}));
-            }
-        }
-    }
+    changed |= player::sync(s);
+    tx.wake_after(player::wake_interval(s));
     changed |= sources::sync_search(s, tx);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
@@ -1048,6 +975,7 @@ mod tests {
     use super::*;
     use cliptit_core::{ChatMessage, Project, SearchSource, TranscriptSpan, Word};
     use rune::{Env, Mods, Runtime};
+    use std::time::Duration;
 
     fn runtime(width: f32, height: f32) -> Runtime<State> {
         runtime_with(Engine::demo(), width, height)
