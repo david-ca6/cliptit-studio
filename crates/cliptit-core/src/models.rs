@@ -326,10 +326,10 @@ fn shared_roots() -> Vec<(PathBuf, &'static str)> {
     let mut roots = Vec::new();
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    if let Some(home) = &home {
-        if cfg!(target_os = "macos") {
-            roots.push((home.join("Library/Application Support/hex/models"), "hex"));
-        }
+    if let Some(home) = &home
+        && cfg!(target_os = "macos")
+    {
+        roots.push((home.join("Library/Application Support/hex/models"), "hex"));
     }
     let hf_hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
@@ -1272,7 +1272,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0_u32; 64];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[index] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {
@@ -1357,7 +1357,7 @@ mod tests {
         bytes.extend(3_u32.to_le_bytes());
         bytes.extend(0_u64.to_le_bytes());
         bytes.extend(3_u64.to_le_bytes());
-        let mut string = |bytes: &mut Vec<u8>, text: &str| {
+        let string = |bytes: &mut Vec<u8>, text: &str| {
             bytes.extend((text.len() as u64).to_le_bytes());
             bytes.extend(text.as_bytes());
         };

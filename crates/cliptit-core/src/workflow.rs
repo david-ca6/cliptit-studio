@@ -955,7 +955,7 @@ impl Engine {
         self.update_preparation(id, |preparation| {
             preparation.stage_mut(PrepareStage::Media).job_id = Some(job_id.clone());
         });
-        let statuses = self.wait_for_jobs(&[job_id.clone()], cancel);
+        let statuses = self.wait_for_jobs(std::slice::from_ref(&job_id), cancel);
         let job = self
             .lock()
             .jobs
@@ -1067,6 +1067,7 @@ impl Engine {
                 self.set_stage(id, stage, StageStatus::Skipped, reason.clone());
                 continue;
             }
+            let mut not_reused: Option<String> = None;
             let mut request = JobRequest::new(stage.operation().expect("Analysis stage"));
             request.input_path = Some(guard.media_path.clone());
             match stage {
@@ -1083,6 +1084,9 @@ impl Engine {
                 let want = Want::analysis(guard, &request);
                 let mut reused = false;
                 for artifact in find_reusable(&work_dir, stage, &want) {
+                    if !self.guard_holds(guard) {
+                        break;
+                    }
                     match self.apply_reused_artifact(
                         &artifact,
                         stage.artifact_kind(),
@@ -1103,7 +1107,10 @@ impl Engine {
                             reused = true;
                             break;
                         }
-                        _ => continue,
+                        Ok(_) => {
+                            not_reused = Some("the earlier replay chat was empty".into());
+                        }
+                        Err(error) => not_reused = Some(error.message),
                     }
                 }
                 if reused {
@@ -1131,7 +1138,12 @@ impl Engine {
                         let state = preparation.stage_mut(stage);
                         state.status = StageStatus::Running;
                         state.job_id = Some(job_id.clone());
-                        state.message = "Running".into();
+                        state.message = match &not_reused {
+                            Some(reason) => {
+                                format!("Running; an earlier result was not reused: {reason}")
+                            }
+                            None => "Running".into(),
+                        };
                     });
                     running.push((stage, job_id));
                 }
@@ -1420,6 +1432,30 @@ fn media_unchanged_since(artifact: &Path, written: SystemTime) -> bool {
             .is_some_and(|time| time <= written)
 }
 
+/// The kind of a completed artifact, read from a small prefix. Helpers
+/// write `kind` before `data` or `error`. None for failed or unreadable files.
+fn artifact_head(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut prefix = Vec::with_capacity(1_024);
+    fs::File::open(path)
+        .ok()?
+        .take(1_024)
+        .read_to_end(&mut prefix)
+        .ok()?;
+    let text = String::from_utf8_lossy(&prefix);
+    let data = text.find("\"data\"")?;
+    if text.find("\"error\"").is_some_and(|error| error < data) {
+        return None;
+    }
+    let after = &text[text.find("\"kind\"")? + 6..];
+    let value = after
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(value[..value.find('"')?].to_string())
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -1501,11 +1537,13 @@ fn find_reusable(work_dir: &Path, stage: PrepareStage, want: &Want) -> Vec<PathB
             }
             _ => false,
         };
-        if matches {
+        // request.json has no operation. The artifact kind tells the stages
+        // apart when chat, waveform, and inference share the same media.
+        if matches && artifact_head(&artifact).as_deref() == Some(stage.artifact_kind()) {
             found.push((written, artifact));
         }
     }
-    found.sort_by(|left, right| right.0.cmp(&left.0));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     found.into_iter().take(3).map(|(_, path)| path).collect()
 }
 
@@ -1552,7 +1590,16 @@ mod tests {
             let dir = root.join(name);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("request.json"), request.to_string()).unwrap();
-            fs::write(dir.join("artifact.json"), b"{}").unwrap();
+            let kind = if name.starts_with("vod") {
+                "media"
+            } else {
+                "transcript"
+            };
+            fs::write(
+                dir.join("artifact.json"),
+                json!({"format_version":1,"kind":kind,"source_id":"old","data":{}}).to_string(),
+            )
+            .unwrap();
             dir.join("artifact.json")
         };
         let vod = job(
@@ -1574,6 +1621,25 @@ mod tests {
             "other-model",
             json!({"input_path":media_path,"duration_ms":5000,"model_path":"/elsewhere.gguf"}),
         );
+        // Chat, waveform, and failed jobs share the media but not the kind.
+        let chat = job(
+            "chat",
+            json!({"input_path":media_path,"duration_ms":5000,"model_path":model_path,"url":"https://twitch.tv/videos/1"}),
+        );
+        fs::write(
+            &chat,
+            br#"{"format_version":1,"kind":"chat","data":{"chat":[]}}"#,
+        )
+        .unwrap();
+        let failed = job(
+            "failed",
+            json!({"input_path":media_path,"duration_ms":5000,"model_path":model_path}),
+        );
+        fs::write(
+            &failed,
+            br#"{"format_version":1,"kind":"transcript","source_id":"old","error":{"code":"x"},"data":{}}"#,
+        )
+        .unwrap();
         job(
             "other-clock",
             json!({"input_path":media_path,"duration_ms":4000,"model_path":model_path}),

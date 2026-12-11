@@ -381,6 +381,10 @@ struct State {
     install_details: Option<Value>,
     import_action: &'static str,
     asr_model: &'static str,
+    /// ASR choice for Prepare stream. "auto" uses the saved or best local model.
+    prepare_asr: &'static str,
+    /// The user reviewed the listed downloads and licenses and agreed.
+    prepare_consent: bool,
     error: Option<String>,
     notice: String,
     last_follow_key: String,
@@ -435,8 +439,10 @@ impl State {
             dependency_install: None,
             setup_notice: None,
             install_details: None,
-            import_action: "Local media",
+            import_action: "Prepare stream",
             asr_model: "cohere-transcribe-2.0-nano",
+            prepare_asr: "auto",
+            prepare_consent: false,
             error,
             notice: "SOURCE WORKSPACE / All times are source-relative".into(),
             last_follow_key: String::new(),
@@ -623,6 +629,7 @@ impl State {
             self.snapshot.project_path = status.project_path;
             self.snapshot.dirty = status.dirty;
             self.snapshot.recovery = status.recovery;
+            self.snapshot.preparations = status.preparations;
         }
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
@@ -1101,11 +1108,73 @@ mod tests {
             time_ms,
         }
     }
+    /// Prepare stream stops at a one-time setup list. Download stays disabled
+    /// until the user agrees. No helper job runs and nothing downloads.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_stream_lists_missing_models_and_requires_explicit_consent() {
+        let dir = TempDir::new("prepare-setup");
+        std::fs::write(
+            dir.0.join("helper.py"),
+            "import json,sys\nif sys.argv[1]!='doctor': open(sys.argv[0]+'.ran','w').write('job'); sys.exit(3)\nready={'ready':True,'missing':[]}\nprint(json.dumps({'format_version':1,'python':{'version':'3.12.0'},'features':{k:ready for k in ['local_media','waveform','vod_download','replay_chat','native_transcription','yamnet']}}))\n",
+        )
+        .unwrap();
+        let engine = Engine::new(Project::default())
+            .with_helper_config(cliptit_core::HelperConfig {
+                script_path: dir.0.join("helper.py"),
+                work_dir: dir.0.join("jobs"),
+                ..cliptit_core::HelperConfig::default()
+            })
+            .with_model_config(cliptit_core::ModelConfig {
+                app_dir: Some(dir.0.join("app")),
+                extra_roots: Vec::new(),
+                skip_shared_roots: true,
+            });
+        let mut rt = runtime_with(engine, 1280.0, 900.0);
+        click(&mut rt, "import");
+        assert_eq!(rt.state.import_action, "Prepare stream");
+        rt.update(|s, _| s.input = TextEdit::new("https://www.twitch.tv/videos/2955073909"));
+        click(&mut rt, "run-import");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rt.find("prepare-setup").is_none() {
+            assert!(std::time::Instant::now() < deadline, "no setup list");
+            std::thread::sleep(Duration::from_millis(20));
+            rt.frame(0.016);
+        }
+        let setup = rt
+            .state
+            .snapshot
+            .preparations
+            .last()
+            .unwrap()
+            .setup
+            .clone()
+            .unwrap();
+        assert_eq!(
+            setup["model_downloads"][0]["id"],
+            "cohere-transcribe-2.0-nano"
+        );
+        assert_eq!(setup["model_downloads"][1]["id"], "yamnet-1");
+        assert!(element_disabled(&rt, "prepare-download"));
+        click(&mut rt, "prepare-consent");
+        assert!(rt.state.prepare_consent);
+        assert!(!element_disabled(&rt, "prepare-download"));
+        // Choosing another model withdraws the consent.
+        click(&mut rt, "prepare-model-parakeet-tdt-0.6b-v3");
+        assert!(!rt.state.prepare_consent);
+        assert!(element_disabled(&rt, "prepare-download"));
+        assert!(rt.find("prepare-stage-Transcript").is_some());
+        assert!(!dir.0.join("helper.py.ran").exists());
+        assert!(rt.state.snapshot.jobs.is_empty());
+    }
+
     #[test]
     fn inference_download_consent_defaults_off_and_resets_on_action_or_model_change() {
         let mut rt = runtime(1120.0, 760.0);
         click(&mut rt, "import");
         click(&mut rt, "action-Transcribe");
+        // The dialog opens on the taller Prepare stream panel. Let it resize.
+        settle(&mut rt);
         let dialog = rect(&rt, "dialog");
         assert!(
             dialog[1] >= 0.0 && dialog[1] + dialog[3] <= 760.0,

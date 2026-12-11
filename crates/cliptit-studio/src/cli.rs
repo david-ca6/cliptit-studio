@@ -11,11 +11,17 @@ Usage: cliptit-studio [OPTIONS]
   --api-port PORT        Select a loopback port (default: random)
   --headless             Run the command engine without a window
   --command JSON         Execute one API command and print JSON
-  --wait                 Wait for a one-shot start_job command to finish
+  --wait                 Wait for a one-shot start_job or prepare_source command
   --save PATH            Save the project after a successful batch command
   --settings PATH        Select a settings file
   --doctor               Report local tool and Python package setup as JSON
   --help                 Show this help
+
+Prepare one stream link (media, chat, waveform, transcript, classes, graphs):
+  cliptit-studio --command '{\"command\":\"prepare_source\",\"url\":\"https://www.twitch.tv/videos/ID\"}' --wait --save out.cliptit.json
+  Missing models stop with needs_setup and their sizes and licenses. Add
+  \"allow_model_download\":true and \"install_dependencies\":true to consent.
+  CLIPTIT_MODEL_DIRS adds local model folders to the search roots.
 
 With --scripting-api, stdout receives one JSON record with URL, port, and token.
 Logs go to stderr. API access requires Authorization: Bearer <token>.

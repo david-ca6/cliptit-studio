@@ -1,4 +1,5 @@
 use super::*;
+use cliptit_core::{PreparationStatus, PrepareStage, StageStatus};
 use rune::{Anim, ScrollSpec, text_input};
 
 const MODAL_MARGIN: f32 = 48.0;
@@ -124,6 +125,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
 fn import(s: &State) -> (El, El) {
     let mut actions = row().w_full().flex_wrap().gap(6.0);
     for action in [
+        "Prepare stream",
         "Local media",
         "YouTube / Twitch VOD",
         "Replay chat",
@@ -149,6 +151,7 @@ fn import(s: &State) -> (El, El) {
                         s.model_path = TextEdit::new("");
                         s.allow_model_download = false;
                     }
+                    s.prepare_consent = false;
                 }
                 s.import_action = action;
                 s.error = None;
@@ -156,6 +159,7 @@ fn import(s: &State) -> (El, El) {
         ));
     }
     let placeholder = match s.import_action {
+        "Prepare stream" => "https://www.twitch.tv/videos/... or YouTube VOD URL",
         "YouTube / Twitch VOD" | "Replay chat" => {
             "https://www.youtube.com/watch?v=... or Twitch VOD URL"
         }
@@ -188,7 +192,9 @@ fn import(s: &State) -> (El, El) {
         .child(actions)
         .child(wrapped_label("SOURCE URL OR FILE PATH", 10.0, MUTED))
         .child(input);
-    if s.import_action == "Transcribe" {
+    if s.import_action == "Prepare stream" {
+        content = prepare_panel(s, content);
+    } else if s.import_action == "Transcribe" {
         let mut models = row().w_full().flex_wrap().gap(6.0);
         for (name, model) in [
             ("Cohere 2 Nano", "cohere-transcribe-2.0-nano"),
@@ -317,21 +323,329 @@ fn import(s: &State) -> (El, El) {
             11.0,
             MUTED,
         ))
-        .child(button(
+        .child(action_button(
             "run-import",
-            if s.import_action == "Save project" {
-                "Save project"
-            } else {
-                "Run action"
+            match s.import_action {
+                "Save project" => "Save project",
+                "Prepare stream" => "Prepare",
+                _ => "Run action",
             },
             true,
+            !(s.import_action == "Prepare stream" && preparation_running(s)),
             run_action,
         ));
     (content, footer)
 }
 
+fn latest_preparation(s: &State) -> Option<&cliptit_core::Preparation> {
+    s.snapshot.preparations.last()
+}
+
+fn preparation_running(s: &State) -> bool {
+    latest_preparation(s)
+        .is_some_and(|preparation| preparation.status == PreparationStatus::Running)
+}
+
+fn megabytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{} MB", bytes.div_ceil(1_000_000))
+    }
+}
+
+/// Measured job progress for a stage, when its helper reports it.
+fn stage_progress(s: &State, stage: &cliptit_core::PreparationStageState) -> Option<String> {
+    let job = s
+        .snapshot
+        .jobs
+        .iter()
+        .find(|job| Some(&job.id) == stage.job_id.as_ref())?;
+    let progress = job.progress.as_ref()?;
+    match (progress.processed_ms, progress.duration_ms) {
+        (Some(done), Some(total)) if total > 0 => Some(format!(
+            "{:?} {}%",
+            progress.phase,
+            (done.min(total) * 100 / total)
+        )),
+        _ => progress
+            .messages
+            .map(|messages| format!("{messages} messages"))
+            .or_else(|| Some(format!("{:?}", progress.phase))),
+    }
+}
+
+fn stage_color(status: StageStatus) -> &'static str {
+    match status {
+        StageStatus::Succeeded | StageStatus::Reused => CYAN,
+        StageStatus::Warning | StageStatus::Skipped => AMBER,
+        StageStatus::Failed | StageStatus::Cancelled => ERROR_COLOR,
+        _ => MUTED,
+    }
+}
+
+fn status_word(status: StageStatus) -> &'static str {
+    match status {
+        StageStatus::Pending => "waiting",
+        StageStatus::Running => "running",
+        StageStatus::Succeeded => "ready",
+        StageStatus::Reused => "reused",
+        StageStatus::Warning => "warning",
+        StageStatus::Skipped => "skipped",
+        StageStatus::NotApplicable => "n/a",
+        StageStatus::Failed => "failed",
+        StageStatus::Cancelled => "cancelled",
+    }
+}
+
+/// One-link preparation: model choice, setup consent, and stage status.
+fn prepare_panel(s: &State, mut content: El) -> El {
+    let mut models = row().w_full().flex_wrap().gap(6.0);
+    for (name, model) in [
+        ("Auto (local)", "auto"),
+        ("Cohere 2 Nano", "cohere-transcribe-2.0-nano"),
+        ("Cohere 2", "cohere-transcribe-2.0"),
+        ("Parakeet v3", "parakeet-tdt-0.6b-v3"),
+    ] {
+        models = models.child(button(
+            format!("prepare-model-{model}"),
+            name,
+            s.prepare_asr == model,
+            move |s| {
+                s.prepare_asr = model;
+                s.prepare_consent = false;
+            },
+        ));
+    }
+    content = content
+        .child(wrapped_label("TRANSCRIPTION MODEL", 10.0, MUTED))
+        .child(models)
+        .child(
+            wrapped_label(
+                "One link prepares playable media, replay chat, a waveform, a word-timed transcript, YAMNet class bands, and chat activity and unique-author graphs. Transcripts run locally through the native GGUF helper. Results that already exist for this link, media, and model are reused. Nothing downloads without your consent below.",
+                12.0,
+                MUTED,
+            )
+            .key("import-help-text"),
+        );
+    let Some(preparation) = latest_preparation(s) else {
+        return content;
+    };
+    let source = preparation
+        .options
+        .url
+        .clone()
+        .or_else(|| preparation.options.input_path.clone())
+        .unwrap_or_default();
+    let mut stages = col().key("prepare-stages").w_full().min_w(0.0).gap(4.0);
+    for stage in &preparation.stages {
+        let mut detail = stage.message.clone();
+        if stage.status == StageStatus::Running
+            && let Some(progress) = stage_progress(s, stage)
+        {
+            detail = progress;
+        }
+        if stage.stage == PrepareStage::Setup
+            && let Some(download) = &preparation.download
+        {
+            detail = format!(
+                "{} {} of {}",
+                download.model_id,
+                megabytes(download.bytes),
+                megabytes(download.total_bytes)
+            );
+        }
+        stages = stages.child(
+            row()
+                .key(format!("prepare-stage-{:?}", stage.stage))
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row_label(stage.stage.label(), 11.0, INK)
+                        .w(210.0)
+                        .truncate(),
+                )
+                .child(mono(status_word(stage.status), 10.0, stage_color(stage.status)).w(70.0))
+                .child(
+                    label(detail.clone(), 10.0, MUTED)
+                        .help_when_truncated(detail)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    content = content
+        .child(divider())
+        .child(wrapped_label(
+            format!("PREPARATION / {:?} / {source}", preparation.status).to_uppercase(),
+            10.0,
+            MUTED,
+        ))
+        .child(wrapped_label(preparation.message.clone(), 12.0, INK).key("prepare-message"))
+        .child(stages);
+    if preparation.status == PreparationStatus::NeedsSetup
+        && let Some(setup) = &preparation.setup
+    {
+        content = content.child(setup_needs(s, &preparation.id, setup));
+    }
+    let id = preparation.id.clone();
+    let mut actions = row().w_full().gap(8.0).justify_end();
+    match preparation.status {
+        PreparationStatus::Running => {
+            actions = actions.child(button(
+                "prepare-cancel",
+                "Cancel preparation",
+                false,
+                move |s| {
+                    s.dispatch(json!({"command":"cancel_preparation","id":id}));
+                },
+            ));
+        }
+        PreparationStatus::Partial | PreparationStatus::Failed | PreparationStatus::Cancelled => {
+            actions = actions.child(button(
+                "prepare-retry",
+                "Retry unfinished stages",
+                false,
+                move |s| {
+                    s.dispatch(json!({"command":"retry_preparation","id":id}));
+                },
+            ));
+        }
+        _ => {}
+    }
+    content.child(actions)
+}
+
+/// Missing items with sizes and licenses, and the explicit consent control.
+fn setup_needs(s: &State, id: &str, setup: &Value) -> El {
+    let mut list = col()
+        .key("prepare-setup")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(wrapped_label("ONE-TIME SETUP", 10.0, AMBER));
+    let groups: Vec<&str> = setup["dependency_groups"]
+        .as_array()
+        .map(|groups| groups.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for group in &groups {
+        list = list.child(wrapped_label(
+            format!("Install dependency group \"{group}\" (packages only, no weights)"),
+            11.0,
+            INK,
+        ));
+    }
+    let downloads = setup["model_downloads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for model in &downloads {
+        let bytes = model["bytes"].as_u64().unwrap_or(0);
+        let size = if model["bytes_exact"] == true {
+            megabytes(bytes)
+        } else {
+            format!("about {}", megabytes(bytes))
+        };
+        list = list.child(wrapped_label(
+            format!(
+                "Download {} - {size} - license {} ({}) - from {}",
+                model["name"].as_str().unwrap_or_default(),
+                model["license"].as_str().unwrap_or_default(),
+                model["license_url"].as_str().unwrap_or_default(),
+                model["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split('/')
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            ),
+            11.0,
+            INK,
+        ));
+    }
+    for blocker in setup["blockers"].as_array().into_iter().flatten() {
+        list = list.child(wrapped_label(
+            blocker.as_str().unwrap_or_default(),
+            11.0,
+            ERROR_COLOR,
+        ));
+    }
+    let total = setup["download_bytes"].as_u64().unwrap_or(0);
+    let installable = !groups.is_empty() || !downloads.is_empty();
+    if installable {
+        list = list.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .justify_between()
+                .center_y()
+                .child(row_label(
+                    format!(
+                        "I agree to install these items{} and accept the licenses",
+                        if total > 0 {
+                            format!(" (download {})", megabytes(total))
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    11.0,
+                    MUTED,
+                ))
+                .child(button(
+                    "prepare-consent",
+                    if s.prepare_consent { "Agreed" } else { "Off" },
+                    s.prepare_consent,
+                    |s| s.prepare_consent = !s.prepare_consent,
+                )),
+        );
+    }
+    let consent_id = id.to_string();
+    let partial_id = id.to_string();
+    list.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .justify_end()
+            .child(button(
+                "prepare-partial",
+                "Continue without missing items",
+                false,
+                move |s| {
+                    s.dispatch(
+                        json!({"command":"retry_preparation","id":partial_id,"allow_partial":true}),
+                    );
+                },
+            ))
+            .child(action_button(
+                "prepare-download",
+                "Install and continue",
+                true,
+                installable && s.prepare_consent,
+                move |s| {
+                    s.prepare_consent = false;
+                    s.dispatch(json!({"command":"retry_preparation","id":consent_id,
+                        "allow_model_download":true,"install_dependencies":true}));
+                },
+            )),
+    )
+}
+
 fn run_action(s: &mut State) {
     let input = s.input.text.trim().to_string();
+    if s.import_action == "Prepare stream" {
+        s.prepare_consent = false;
+        let command = json!({"command":"prepare_source","url":input,"asr_model":s.prepare_asr});
+        if s.try_dispatch(command) {
+            s.notice = "Preparing the source. Stage status is in Import and analyze.".into();
+        } else if s.confirm.is_some() {
+            s.dialog = None;
+        }
+        return;
+    }
     let command = match s.import_action {
         "Open project" => json!({"command":"load_project","path":input}),
         "Save project" => {
@@ -483,7 +797,12 @@ pub(super) fn confirm(s: &State, confirm: &Confirm, width: f32, height: f32) -> 
                     false,
                     |s| {
                         if let Some(Confirm::Replace { command, .. }) = s.confirm.take() {
-                            s.dispatch(with_discard(command));
+                            let prepare = command["command"] == "prepare_source";
+                            if s.try_dispatch(with_discard(command)) && prepare {
+                                // Show the stage list of the preparation that just started.
+                                s.import_action = "Prepare stream";
+                                s.dialog = Some(Dialog::Import);
+                            }
                         }
                     },
                 ))
