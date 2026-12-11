@@ -376,26 +376,32 @@ fn build_fallback_plan(display_text: String, key: RasterKey) -> FallbackPlan {
     let max_safe_h = (h * MAX_SAFE_HEIGHT_RATIO).max(1.0);
 
     let base_font_pt = (key.size as f32) * ref_scale;
-    let min_font_pt = (base_font_pt * 0.35).max(8.0).min(base_font_pt);
+    // Estimate each paragraph separately. A long token wraps at glyph
+    // boundaries in Rune, including when there are no word separators.
     let mut fit_scale = 1.0_f32;
-
-    // Estimate wrapped line count conservatively for CJK/wide scripts so large
-    // font sizes shrink cleanly within the safe preview box.
-    let char_count = display_text.chars().filter(|&ch| ch != '\n').count().max(1) as f32;
-    let explicit_lines = display_text.lines().count().max(1) as f32;
-    for _ in 0..8 {
+    let mut display_text = display_text;
+    for _ in 0..10 {
         let font_pt = base_font_pt * fit_scale;
         let stroke_pt = ((key.inner_px as f32) + (key.outer_px as f32)) * ref_scale * fit_scale;
         let avail_w = (safe_w - 2.0 * stroke_pt).max(safe_w * 0.4);
-        let avg_char_w = (font_pt * 0.92).max(1.0);
-        let chars_per_line = (avail_w / avg_char_w).max(1.0);
-        let est_lines = (char_count / chars_per_line).ceil().max(explicit_lines);
+        let chars_per_line = (avail_w / (font_pt * 1.1).max(1.0)).floor().max(1.0);
+        let est_lines: f32 = display_text
+            .lines()
+            .map(|line| {
+                (line.chars().count() as f32 / chars_per_line)
+                    .ceil()
+                    .max(1.)
+            })
+            .sum();
         let est_h = est_lines * (font_pt * 1.22) + 2.0 * stroke_pt;
-        if est_h <= max_safe_h || font_pt <= min_font_pt + 0.01 {
+        if est_h <= max_safe_h {
             break;
         }
-        let ratio = (max_safe_h / est_h).sqrt().clamp(0.55, 0.9);
-        fit_scale = (fit_scale * ratio).max(min_font_pt / base_font_pt.max(1.0));
+        if fit_scale <= 0.36 && display_text.contains('\n') {
+            display_text = display_text.replace('\n', " ");
+            continue;
+        }
+        fit_scale *= (max_safe_h / est_h).sqrt().clamp(0.35, 0.9);
     }
 
     FallbackPlan {
@@ -429,7 +435,7 @@ fn build_fallback_overlay(
         text(plan.display_text.clone())
             .font(ts)
             .align(Align::Center)
-            .wrap()
+            .wrap_anywhere()
             .w(plan.safe_w)
     };
 
@@ -863,34 +869,38 @@ fn fit_layout(
             continue;
         }
 
-        let final_lines = if max_word_w > max_line_w {
-            wrap_paragraphs_balanced(paragraphs, primary, fallback, font_pt, max_line_w, true).0
-        } else {
-            lines
-        };
-
-        return FittedLayout {
-            lines: final_lines,
-            font_pt,
-            inner_pt,
-            outer_pt,
-            shadow_pt: base_shadow_pt * fit_scale,
-        };
+        break;
     }
 
     let font_pt = base_font_pt * fit_scale;
     let inner_pt = base_inner_pt * fit_scale;
     let outer_pt = base_outer_pt * fit_scale;
     let max_line_w = (safe_w - 2.0 * (inner_pt + outer_pt)).max(safe_w * 0.35);
-    let (lines, _) =
+    // Check the actual line count after breaking long words. Excessive
+    // manual breaks may not fit at the preferred minimum. Reflow those
+    // breaks for preview only, then scale the entire layout if necessary.
+    let (mut lines, _) =
         wrap_paragraphs_balanced(paragraphs, primary, fallback, font_pt, max_line_w, true);
-
+    let step = line_step_for_metrics(primary, font_pt, inner_pt, outer_pt);
+    let height = |count: usize| step * count as f32 + 2.0 * (inner_pt + outer_pt);
+    if height(lines.len()) > max_safe_h && paragraphs.len() > 1 {
+        lines = wrap_paragraphs_balanced(
+            &[paragraphs.join(" ")],
+            primary,
+            fallback,
+            font_pt,
+            max_line_w,
+            true,
+        )
+        .0;
+    }
+    let scale = (max_safe_h / height(lines.len()).max(1.)).min(1.);
     FittedLayout {
         lines,
-        font_pt,
-        inner_pt,
-        outer_pt,
-        shadow_pt: base_shadow_pt * fit_scale,
+        font_pt: font_pt * scale,
+        inner_pt: inner_pt * scale,
+        outer_pt: outer_pt * scale,
+        shadow_pt: base_shadow_pt * fit_scale * scale,
     }
 }
 
@@ -1847,6 +1857,53 @@ mod tests {
         rt_zero.frame(0.0);
         assert!(rect_for(&rt_zero, OVERLAY_KEY).is_some());
         assert!(rect_for(&rt_zero, BITMAP_KEY).is_none());
+    }
+
+    #[test]
+    fn two_hundred_lines_fit_the_frame_without_losing_words() {
+        let key = key_for(&comic_double_stroke_style(), 640, 360);
+        let paragraphs = vec!["WORD".to_owned(); 200];
+        let layout = fit_layout(&paragraphs, &fonts().bangers, &fonts().ibm_plex_sans, key);
+        let step = line_step_for_metrics(
+            &fonts().bangers,
+            layout.font_pt,
+            layout.inner_pt,
+            layout.outer_pt,
+        );
+        let height = layout.lines.len() as f32 * step + 2. * (layout.inner_pt + layout.outer_pt);
+        assert!(
+            height <= 360. * MAX_SAFE_HEIGHT_RATIO + 0.01,
+            "height={height}"
+        );
+        assert_eq!(layout.lines.join(" "), paragraphs.join(" "));
+        let CachedRender::Bitmap(bitmap) = build_caption(&paragraphs.join("\n"), key) else {
+            panic!("Expected a caption bitmap")
+        };
+        assert!(bitmap.logical_h <= 360.);
+    }
+
+    #[test]
+    fn long_unbroken_system_text_wraps_inside_the_picture() {
+        let token = format!("{}\u{3042}", "W".repeat(200));
+        let style = comic_double_stroke_style();
+        let key = key_for(&style, 640, 360);
+        let CachedRender::Fallback(plan) = build_caption(&token, key) else {
+            panic!("Expected system shaping")
+        };
+        assert_eq!(plan.display_text, token);
+        let mut rt = rune::Runtime::new(
+            (token, style, 640.0_f32, 360.0_f32),
+            |(caption, st, w, h), _| view(caption, st, *w, *h),
+            (640., 360.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        let [x, y, w, h] = rect_for(&rt, FALLBACK_KEY).unwrap();
+        assert!(h > plan.font_pt * 2., "expected multiple lines, got {h}");
+        assert!(
+            x >= 0. && y >= 0. && x + w <= 640. && y + h <= 360.,
+            "{x} {y} {w} {h}"
+        );
     }
 
     #[test]

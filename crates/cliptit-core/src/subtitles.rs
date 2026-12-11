@@ -12,7 +12,7 @@ use crate::edit::{Sequence, TRACKS};
 use crate::error::{CoreError, ErrorCode};
 use crate::model::{TranscriptSpan, random_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Maximum number of cues in one subtitle track.
 pub const MAX_SUBTITLE_CUES: usize = 20_000;
@@ -215,8 +215,11 @@ impl SubtitleTrack {
                     }));
                 };
                 let (first, second) = (index.min(other), index.max(other));
-                let second = next.cues.remove(second);
+                let mut second = next.cues.remove(second);
                 let first = &mut next.cues[first];
+                // Estimate each untimed side within its own bounds before joining.
+                first.ensure_words();
+                second.ensure_words();
                 first.text = format!(
                     "{}{}{}",
                     first.text,
@@ -336,12 +339,16 @@ impl SubtitleCue {
         Ok(())
     }
 
-    /// Keep the first `after_word` words here and return the rest as a new
-    /// cue. Both parts keep their exact text.
-    fn split(&mut self, after_word: usize) -> Result<SubtitleCue, CoreError> {
+    fn ensure_words(&mut self) {
         if self.words.is_empty() {
             self.words = synthesize(&tokens(&self.text), self.start_ms, self.end_ms);
         }
+    }
+
+    /// Keep the first `after_word` words here and return the rest as a new
+    /// cue. Both parts keep their exact text.
+    fn split(&mut self, after_word: usize) -> Result<SubtitleCue, CoreError> {
+        self.ensure_words();
         let count = self.words.len();
         if after_word == 0 || after_word >= count {
             return Err(CoreError::validation(if count < 2 {
@@ -443,6 +450,8 @@ impl SubtitleCue {
 /// One transcript word on the source timeline, borrowed from the transcript.
 #[derive(Clone, Copy)]
 struct SourceWord<'a> {
+    span: usize,
+    ordinal: usize,
     text: &'a str,
     start: u64,
     end: u64,
@@ -457,6 +466,7 @@ impl SourceWord<'_> {
 /// One word mapped onto the sequence timeline.
 #[derive(Clone, Copy)]
 struct Mapped<'a> {
+    ordinal: usize,
     text: &'a str,
     start: u64,
     end: u64,
@@ -526,12 +536,13 @@ fn generate(
         }
         mapped.clear();
         mapped.extend(words[first..last].iter().map(|word| Mapped {
+            ordinal: word.ordinal,
             text: word.text,
             start: at + (word.start.max(source_in) - source_in),
             end: at + (word.end.min(source_out) - source_in),
             segment: index,
         }));
-        mapped.sort_by_key(|word| word.start);
+        mapped.sort_unstable_by_key(|word| (word.start, word.ordinal));
         let mut current: Vec<Mapped> = Vec::new();
         let mut chars = 0;
         let mut last_end = 0;
@@ -620,36 +631,73 @@ fn generate(
 /// overlapping transcript chunks are removed.
 fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
     let mut words = Vec::new();
-    for span in transcript {
+    for (span_idx, span) in transcript.iter().enumerate() {
         let before = words.len();
         for word in &span.words {
-            spread(&tokens(&word.text), word.start_ms, word.end_ms, &mut words);
+            spread(
+                &tokens(&word.text),
+                word.start_ms,
+                word.end_ms,
+                span_idx,
+                &mut words,
+            );
         }
         if words.len() == before {
-            spread(&tokens(&span.text), span.start_ms, span.end_ms, &mut words);
+            spread(
+                &tokens(&span.text),
+                span.start_ms,
+                span.end_ms,
+                span_idx,
+                &mut words,
+            );
         }
     }
     words.sort_by_key(|word| (word.mid(), word.start, word.end));
     let mut previous = None;
-    let mut seen = HashSet::new();
+    // The stable sort keeps transcript order for each exact time pair.
+    // Retain the maximum repetition count across overlapping spans, so
+    // a repeated utterance in one span survives an overlapping ASR chunk.
+    let mut counts = HashMap::new();
     words.retain(|word| {
         let times = (word.start, word.end);
         if previous != Some(times) {
-            seen.clear();
+            counts.clear();
             previous = Some(times);
         }
-        seen.insert(word.text)
+        let (span, count, kept) = counts
+            .entry(word.text)
+            .or_insert((word.span, 0usize, 0usize));
+        if *span != word.span {
+            *span = word.span;
+            *count = 0;
+        }
+        *count += 1;
+        if *count <= *kept {
+            return false;
+        }
+        *kept = *count;
+        true
     });
     words
 }
 
-fn spread<'a>(tokens: &[&'a str], start: u64, end: u64, out: &mut Vec<SourceWord<'a>>) {
+fn spread<'a>(
+    tokens: &[&'a str],
+    start: u64,
+    end: u64,
+    span: usize,
+    out: &mut Vec<SourceWord<'a>>,
+) {
     let end = end.max(start);
-    out.extend(
-        weights(tokens, start, end)
-            .zip(tokens)
-            .map(|((start, end), text)| SourceWord { text, start, end }),
-    );
+    for ((start, end), text) in weights(tokens, start, end).zip(tokens) {
+        out.push(SourceWord {
+            text,
+            start,
+            end,
+            span,
+            ordinal: out.len(),
+        });
+    }
 }
 
 /// Even retiming by character count over a range.
@@ -1015,6 +1063,64 @@ mod tests {
             )
             .unwrap();
         assert_eq!(texts(&track), ["today"]);
+    }
+
+    #[test]
+    fn overlapping_chunks_keep_repetitions_with_identical_timestamps() {
+        let no = word("no", 1000, 1000);
+        let spans = [
+            span(vec![no.clone(), no.clone()]),
+            span(vec![no.clone()]),
+            span(vec![no.clone(), no]),
+        ];
+        let track = generated(&Sequence::new(0, 2000).unwrap(), &spans, 7);
+        assert_eq!(texts(&track), ["no no"]);
+        assert_eq!(track.cues[0].words.len(), 2);
+    }
+
+    #[test]
+    fn same_start_preserves_transcript_order_after_midpoint_lookup() {
+        let spans = [span(vec![
+            word("first", 1000, 1500),
+            word("second", 1000, 1200),
+        ])];
+        let track = generated(&Sequence::new(0, 2000).unwrap(), &spans, 7);
+        assert_eq!(texts(&track), ["first second"]);
+        assert_eq!(track.cues[0].words[0].end_ms, 1500);
+    }
+
+    #[test]
+    fn mixed_timing_merge_can_split_on_either_side() {
+        let sequence = Sequence::new(0, 3000).unwrap();
+        let original = generated(
+            &sequence,
+            &[span(vec![word("one", 100, 450), word("two", 1800, 2150)])],
+            1,
+        );
+        for untimed in 0..2 {
+            let mut track = original.clone();
+            track.cues[untimed].words.clear();
+            let id = track.cues[0].id.clone();
+            let merged = track
+                .edited(
+                    SubtitleAction::Merge {
+                        id: id.clone(),
+                        next: true,
+                    },
+                    &sequence,
+                    &[],
+                )
+                .unwrap();
+            let words = &merged.cues[0].words;
+            assert_eq!(words.len(), 2);
+            assert_eq!(words[1 - untimed], original.cues[1 - untimed].words[0]);
+            assert_eq!(words[untimed].end_ms, original.cues[untimed].end_ms);
+            let split = merged
+                .edited(SubtitleAction::Split { id, after_word: 1 }, &sequence, &[])
+                .unwrap();
+            assert_eq!(texts(&split), ["one", "two"]);
+            assert_eq!(split.cues[1].start_ms, 1800);
+        }
     }
 
     #[test]
