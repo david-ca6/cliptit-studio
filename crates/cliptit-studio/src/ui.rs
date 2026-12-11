@@ -1400,7 +1400,7 @@ mod tests {
             press(&mut rt, Key::Text("l".into()));
             rates.push(transport(&rt).rate);
         }
-        assert_eq!(rates, [1.0, 2.0, 4.0, 8.0, 8.0]);
+        assert_eq!(rates, [1.0, 2.0, 4.0, 8.0, 1.0]);
         assert!(transport(&rt).playing);
         press(&mut rt, Key::Text("j".into()));
         assert_eq!(transport(&rt).rate, -1.0);

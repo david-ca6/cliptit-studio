@@ -239,7 +239,7 @@ pub(super) fn shuttle(s: &mut State, direction: i8) {
         SHUTTLE_SPEEDS
             .into_iter()
             .find(|speed| *speed > current + 1e-9)
-            .unwrap_or(SHUTTLE_SPEEDS[SHUTTLE_SPEEDS.len() - 1])
+            .unwrap_or(SHUTTLE_SPEEDS[0])
     } else {
         SHUTTLE_SPEEDS[0]
     };
