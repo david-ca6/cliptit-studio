@@ -1,7 +1,7 @@
 use crate::{
     ChatBucket, CoreError, ErrorCode, HelperConfig, Job, JobRequest, Marker, Project,
     RecoveryStatus, Settings, TimeRange, adjusted_chat_time, chat_buckets,
-    model::{random_id, validate_range},
+    model::{random_id, validate_marker_fields, validate_range},
     recovery::Recovery,
 };
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,15 @@ pub enum Command {
     SetRate {
         rate: f64,
     },
+    /// Report the media frame rate that frame steps use. `null` restores the default.
+    SetFrameRate {
+        #[serde(default)]
+        frame_rate: Option<f64>,
+    },
+    /// Pause and move by whole media frames. Negative values step backward.
+    StepFrames {
+        frames: i64,
+    },
     SetZoom {
         start_ms: u64,
         end_ms: u64,
@@ -103,18 +112,40 @@ pub enum Command {
         end_ms: u64,
     },
     ClearSelection,
+    /// Omit `end_ms` (or repeat `start_ms`) for a point marker.
     AddMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         start_ms: u64,
-        end_ms: u64,
+        #[serde(default)]
+        end_ms: Option<u64>,
+        #[serde(default)]
         label: String,
+        #[serde(default)]
+        color: Option<String>,
     },
+    /// Omitted fields keep their value. `start_ms` alone moves the marker and keeps
+    /// its length. `"color": null` clears the color.
     UpdateMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         id: String,
-        start_ms: u64,
-        end_ms: u64,
-        label: String,
+        #[serde(default)]
+        start_ms: Option<u64>,
+        #[serde(default)]
+        end_ms: Option<u64>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "explicit_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        color: Option<Option<String>>,
     },
     DeleteMarker {
+        #[serde(default)]
+        expected_generation: Option<u64>,
         id: String,
     },
     Search {
@@ -237,6 +268,27 @@ pub struct Transport {
     pub seek_revision: u64,
     #[serde(default)]
     pub external_clock: bool,
+    /// Frames per second reported by the media decoder. `None` until known.
+    #[serde(default)]
+    pub frame_rate: Option<f64>,
+    /// Frames that `step_frames` still has to move. Not zero while the engine
+    /// reads decoded frame timestamps for the target.
+    #[serde(default)]
+    pub frame_step_pending: i64,
+    /// How the last completed `step_frames` found its target. `None` before the first step.
+    #[serde(default)]
+    pub frame_step_timing: Option<FrameStepTiming>,
+}
+
+/// The timing source of a frame step.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStepTiming {
+    /// Actual presentation timestamps of the video frames.
+    Decoded,
+    /// Constant spacing from `frame_rate` (30 fps when unknown). Variable
+    /// frame rate media can show the same picture after a nominal step.
+    Nominal,
 }
 
 impl Default for Transport {
@@ -247,6 +299,9 @@ impl Default for Transport {
             rate: 1.0,
             seek_revision: 0,
             external_clock: false,
+            frame_rate: None,
+            frame_step_pending: 0,
+            frame_step_timing: None,
         }
     }
 }
@@ -259,6 +314,9 @@ pub struct Timeline {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
+    /// Process-local project instance, advanced even when reloading the same ID.
+    #[serde(default)]
+    pub project_generation: u64,
     pub project: Project,
     pub transport: Transport,
     pub timeline: Timeline,
@@ -280,6 +338,8 @@ pub struct Snapshot {
 /// Lightweight polling data. The project arrays are cloned only by `snapshot`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EngineStatus {
+    #[serde(default)]
+    pub project_generation: u64,
     pub transport: Transport,
     pub timeline: Timeline,
     pub selection: Option<TimeRange>,
@@ -362,6 +422,7 @@ pub(crate) struct State {
     precise_position_ms: f64,
     chat_index: Vec<String>,
     transcript_index: Vec<String>,
+    pub(crate) frame_steps: crate::frame_timing::FrameSteps,
 }
 
 impl State {
@@ -372,9 +433,12 @@ impl State {
                 + now.duration_since(self.last_clock).as_secs_f64()
                     * 1_000.0
                     * self.transport.rate)
-                .min(self.project.duration_ms as f64);
+                .clamp(0.0, self.project.duration_ms as f64);
             self.transport.position_ms = self.precise_position_ms as u64;
-            if self.transport.position_ms >= self.project.duration_ms {
+            let reverse = self.transport.rate < 0.0;
+            if (!reverse && self.transport.position_ms >= self.project.duration_ms)
+                || (reverse && self.transport.position_ms == 0)
+            {
                 self.transport.playing = false;
             }
         }
@@ -399,6 +463,7 @@ impl State {
     fn snapshot(&mut self) -> Snapshot {
         self.refresh_transport();
         Snapshot {
+            project_generation: self.generation,
             project: self.project.clone(),
             transport: self.transport.clone(),
             timeline: self.timeline,
@@ -421,6 +486,7 @@ impl State {
     fn status(&mut self) -> EngineStatus {
         self.refresh_transport();
         EngineStatus {
+            project_generation: self.generation,
             transport: self.transport.clone(),
             timeline: self.timeline,
             selection: self.selection,
@@ -513,6 +579,7 @@ impl State {
         self.selection = None;
         self.project_path = path;
         self.generation = self.generation.wrapping_add(1);
+        crate::frame_timing::reset(self);
         self.rebuild_index();
         if let Some(recovery) = self.recovery.as_mut() {
             recovery.carried_artifacts.clear();
@@ -520,7 +587,22 @@ impl State {
         self.touch_project();
     }
 
-    fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
+    /// Start playback in the direction of the current rate. Forward playback at the end
+    /// restarts from zero. Reverse playback at zero stays paused.
+    fn start_playback(&mut self) -> Result<(), CoreError> {
+        crate::frame_timing::cancel_pending(self);
+        if self.transport.rate < 0.0 {
+            if self.transport.position_ms == 0 {
+                return Ok(());
+            }
+        } else if self.transport.position_ms == self.project.duration_ms {
+            self.set_position(0, true)?;
+        }
+        self.transport.playing = true;
+        Ok(())
+    }
+
+    pub(crate) fn set_position(&mut self, position_ms: u64, seek: bool) -> Result<(), CoreError> {
         if position_ms > self.project.duration_ms {
             return Err(CoreError::validation(
                 "position_ms exceeds the source duration",
@@ -582,6 +664,7 @@ impl Engine {
             precise_position_ms: 0.0,
             chat_index: Vec::new(),
             transcript_index: Vec::new(),
+            frame_steps: Default::default(),
         };
         state.rebuild_index();
         Ok(Self {
@@ -819,6 +902,27 @@ impl Engine {
     fn execute_locked(&self, command: Command) -> Result<Value, CoreError> {
         let mut state = self.lock();
         state.refresh_transport();
+        let expected_generation = match &command {
+            Command::AddMarker {
+                expected_generation,
+                ..
+            }
+            | Command::UpdateMarker {
+                expected_generation,
+                ..
+            }
+            | Command::DeleteMarker {
+                expected_generation,
+                ..
+            } => *expected_generation,
+            _ => None,
+        };
+        if expected_generation.is_some_and(|generation| generation != state.generation) {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                "The project was replaced. Open the marker editor again.",
+            ));
+        }
         match command {
             Command::NewProject {
                 title,
@@ -842,7 +946,10 @@ impl Engine {
                 state.mark_saved(revision);
                 return Ok(serde_json::to_value(state.snapshot())?);
             }
-            Command::Seek { position_ms } => state.set_position(position_ms, true)?,
+            Command::Seek { position_ms } => {
+                state.set_position(position_ms, true)?;
+                crate::frame_timing::cancel_pending(&mut state);
+            }
             Command::SyncPosition {
                 position_ms,
                 seek_revision,
@@ -862,30 +969,48 @@ impl Engine {
                 if state.project.duration_ms == 0 {
                     return Err(CoreError::validation("Load a source before playback"));
                 }
-                if state.transport.position_ms == state.project.duration_ms {
-                    state.set_position(0, true)?;
-                }
-                state.transport.playing = true;
+                state.start_playback()?;
             }
             Command::Pause => state.transport.playing = false,
             Command::TogglePlay => {
                 if state.project.duration_ms == 0 {
                     return Err(CoreError::validation("Load a source before playback"));
                 }
-                if !state.transport.playing
-                    && state.transport.position_ms == state.project.duration_ms
-                {
-                    state.set_position(0, true)?;
+                if state.transport.playing {
+                    state.transport.playing = false;
+                } else {
+                    state.start_playback()?;
                 }
-                state.transport.playing = !state.transport.playing;
             }
             Command::SetRate { rate } => {
-                if !rate.is_finite() || !(0.1..=8.0).contains(&rate) {
+                if !rate.is_finite() || !(0.1..=8.0).contains(&rate.abs()) {
                     return Err(CoreError::validation(
-                        "rate must be finite and between 0.1 and 8.0",
+                        "rate must be finite with magnitude between 0.1 and 8.0; negative rates play in reverse",
                     ));
                 }
                 state.transport.rate = rate;
+            }
+            Command::SetFrameRate { frame_rate } => {
+                if frame_rate.is_some_and(|fps| !fps.is_finite() || !(1.0..=1_000.0).contains(&fps))
+                {
+                    return Err(CoreError::validation(
+                        "frame_rate must be finite and between 1 and 1000, or null",
+                    ));
+                }
+                state.transport.frame_rate = frame_rate;
+            }
+            Command::StepFrames { frames } => {
+                if state.project.duration_ms == 0 {
+                    return Err(CoreError::validation(
+                        "Load a source before stepping frames",
+                    ));
+                }
+                if frames.unsigned_abs() > MAX_FRAME_STEP {
+                    return Err(CoreError::validation(format!(
+                        "frames must be between -{MAX_FRAME_STEP} and {MAX_FRAME_STEP}"
+                    )));
+                }
+                self.step_frames_locked(&mut state, frames)?;
             }
             Command::SetZoom { start_ms, end_ms } => {
                 validate_range(
@@ -931,13 +1056,24 @@ impl Engine {
                 start_ms,
                 end_ms,
                 label,
+                color,
+                ..
             } => {
-                validate_marker(start_ms, end_ms, &label, state.project.duration_ms)?;
+                let end_ms = end_ms.unwrap_or(start_ms);
+                let color = normalize_color(color);
+                validate_marker_fields(
+                    start_ms,
+                    end_ms,
+                    &label,
+                    color.as_deref(),
+                    state.project.duration_ms,
+                )?;
                 let marker = Marker {
                     id: random_id()?,
                     start_ms,
                     end_ms,
                     label,
+                    color,
                 };
                 state.project.markers.push(marker.clone());
                 state.touch_project();
@@ -948,8 +1084,10 @@ impl Engine {
                 start_ms,
                 end_ms,
                 label,
+                color,
+                ..
             } => {
-                validate_marker(start_ms, end_ms, &label, state.project.duration_ms)?;
+                let duration_ms = state.project.duration_ms;
                 let marker = state
                     .project
                     .markers
@@ -958,15 +1096,39 @@ impl Engine {
                     .ok_or_else(|| {
                         CoreError::new(ErrorCode::NotFound, format!("Marker not found: {id}"))
                     })?;
+                let (start_ms, end_ms) = match (start_ms, end_ms) {
+                    (Some(start), Some(end)) => (start, end),
+                    (Some(start), None) => (
+                        start,
+                        start
+                            .checked_add(marker.end_ms - marker.start_ms)
+                            .ok_or_else(|| CoreError::validation("Marker end overflows"))?,
+                    ),
+                    (None, Some(end)) => (marker.start_ms, end),
+                    (None, None) => (marker.start_ms, marker.end_ms),
+                };
+                let color = match color {
+                    Some(color) => normalize_color(color),
+                    None => marker.color.clone(),
+                };
+                validate_marker_fields(
+                    start_ms,
+                    end_ms,
+                    label.as_deref().unwrap_or(""),
+                    color.as_deref(),
+                    duration_ms,
+                )?;
+                let label = label.unwrap_or_else(|| marker.label.clone());
                 *marker = Marker {
                     id,
                     start_ms,
                     end_ms,
                     label,
+                    color,
                 };
                 state.touch_project();
             }
-            Command::DeleteMarker { id } => {
+            Command::DeleteMarker { id, .. } => {
                 let index = state
                     .project
                     .markers
@@ -1169,8 +1331,8 @@ impl Engine {
             ),
             (
                 "set_rate",
-                "Set playback rate from 0.1 to 8",
-                json!({"command":"set_rate","rate":1.5}),
+                "Set playback rate with magnitude 0.1 to 8; negative rates play in reverse",
+                json!({"command":"set_rate","rate":-0.5}),
             ),
             (
                 "set_zoom",
@@ -1193,14 +1355,24 @@ impl Engine {
                 json!({"command":"clear_selection"}),
             ),
             (
+                "set_frame_rate",
+                "Report the media frame rate used by frame steps; null restores the 30 fps default",
+                json!({"command":"set_frame_rate","frame_rate":29.97}),
+            ),
+            (
+                "step_frames",
+                "Pause and move by whole frames; negative steps go backward. Media steps use decoded frame timestamps through ffprobe; transport.frame_step_pending is not zero while they load, and transport.frame_step_timing reports decoded or nominal",
+                json!({"command":"step_frames","frames":-1}),
+            ),
+            (
                 "add_marker",
-                "Mark a source range",
-                json!({"command":"add_marker","start_ms":10000,"end_ms":12000,"label":"Good moment"}),
+                "Add a point marker (omit end_ms) or a range marker with an optional label and #RRGGBB color",
+                json!({"command":"add_marker","start_ms":10000,"end_ms":12000,"label":"Good moment","color":"#EEC780"}),
             ),
             (
                 "update_marker",
-                "Update a marked range",
-                json!({"command":"update_marker","id":"marker-id","start_ms":10000,"end_ms":13000,"label":"Good moment"}),
+                "Change a marker; omitted fields stay, start_ms alone keeps the length, and color null clears the color",
+                json!({"command":"update_marker","id":"marker-id","label":"Good moment","color":"#71DED5"}),
             ),
             (
                 "delete_marker",
@@ -1312,17 +1484,59 @@ impl Engine {
     }
 }
 
-fn validate_marker(
-    start_ms: u64,
-    end_ms: u64,
-    label: &str,
-    duration_ms: u64,
-) -> Result<(), CoreError> {
-    validate_range(start_ms, end_ms, duration_ms, "Marker")?;
-    if label.trim().is_empty() {
-        return Err(CoreError::validation("Marker label must not be empty"));
+/// Frame rate for frame steps when the decoder has not reported one.
+pub const DEFAULT_FRAME_RATE: f64 = 30.0;
+pub(crate) const MAX_FRAME_STEP: u64 = 1_000_000;
+
+/// Accept `#rrggbb` in either case and store it uppercase.
+fn normalize_color(color: Option<String>) -> Option<String> {
+    color.map(|color| {
+        if crate::is_hex_color(&color) {
+            color.to_ascii_uppercase()
+        } else {
+            color
+        }
+    })
+}
+
+/// Distinguish an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn explicit_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Index of the frame on screen at `position_ms`.
+fn frame_index(position_ms: u64, fps: f64) -> i64 {
+    // The epsilon keeps exact frame starts (40 ms at 25 fps) in their own frame.
+    (position_ms as f64 * fps / 1_000.0 + 1e-6).floor() as i64
+}
+
+/// The first integer millisecond that shows `frame`.
+fn frame_start_ms(frame: i64, fps: f64) -> u64 {
+    (frame as f64 * 1_000.0 / fps - 1e-6).ceil().max(0.0) as u64
+}
+
+/// The integer source time that shows the frame `frames` away from the one at
+/// `position_ms`, clamped to the source.
+pub fn step_frame_position(position_ms: u64, frames: i64, fps: f64, duration_ms: u64) -> u64 {
+    if frames == 0 {
+        return position_ms.min(duration_ms);
     }
-    Ok(())
+    let target = frame_index(position_ms, fps).saturating_add(frames);
+    let mut ms = if target <= 0 {
+        0
+    } else {
+        frame_start_ms(target, fps)
+    };
+    // Integer rounding must never leave the playhead in place.
+    if frames > 0 && ms <= position_ms {
+        ms = position_ms.saturating_add(1);
+    } else if frames < 0 && ms >= position_ms {
+        ms = position_ms.saturating_sub(1);
+    }
+    ms.min(duration_ms)
 }
 
 struct SearchCandidate<'a> {

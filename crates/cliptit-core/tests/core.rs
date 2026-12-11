@@ -785,9 +785,11 @@ fn selection_markers_and_zoom_share_validation() {
     let engine = Engine::new(small_project());
     let marker = engine
         .execute(Command::AddMarker {
+            expected_generation: None,
             start_ms: 2_000,
-            end_ms: 4_000,
+            end_ms: Some(4_000),
             label: "Reveal".into(),
+            color: None,
         })
         .unwrap();
     let id = marker["id"].as_str().unwrap().to_owned();
@@ -813,15 +815,22 @@ fn selection_markers_and_zoom_share_validation() {
     assert!(
         engine
             .execute(Command::UpdateMarker {
+                expected_generation: None,
                 id: id.clone(),
-                start_ms: 2_000,
-                end_ms: 12_000,
-                label: "Bad".into()
+                start_ms: Some(2_000),
+                end_ms: Some(12_000),
+                label: Some("Bad".into()),
+                color: None,
             })
             .is_err()
     );
     assert_eq!(engine.snapshot().project.markers[0].label, "Reveal");
-    engine.execute(Command::DeleteMarker { id }).unwrap();
+    engine
+        .execute(Command::DeleteMarker {
+            id,
+            expected_generation: None,
+        })
+        .unwrap();
     assert!(engine.snapshot().project.markers.is_empty());
     assert!(
         engine
@@ -831,6 +840,62 @@ fn selection_markers_and_zoom_share_validation() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn legacy_marker_labels_survive_loading_resaving_and_other_field_edits() {
+    let dir = TestDir::new();
+    for (index, label) in ["a\nb".to_owned(), "x".repeat(501)].into_iter().enumerate() {
+        let mut project = small_project();
+        project.markers = vec![cliptit_core::Marker {
+            id: "legacy".into(),
+            start_ms: 1,
+            end_ms: 2,
+            label: label.clone(),
+            color: None,
+        }];
+        let path = dir.path(&format!("legacy-{index}.json"));
+        project.save(&path).unwrap();
+        let engine = Engine::new(Project::load(&path).unwrap());
+        engine
+            .execute_json(json!({"command":"update_marker","id":"legacy","color":"#71DED5"}))
+            .unwrap();
+        let edited = engine.snapshot().project;
+        assert_eq!(edited.markers[0].label, label);
+        assert_eq!(edited.markers[0].color.as_deref(), Some("#71DED5"));
+        edited.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap(), edited);
+        assert!(
+            engine
+                .execute_json(json!({"command":"update_marker","id":"legacy","label":label}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn marker_commands_reject_a_replaced_project_instance_under_the_lock() {
+    let engine = Engine::demo();
+    let opened = engine.snapshot();
+    let marker_id = opened.project.markers[0].id.clone();
+    engine
+        .execute_json(
+            json!({"command":"import_project","project":opened.project,"discard_unsaved":true}),
+        )
+        .unwrap();
+    let reloaded = engine.snapshot();
+    assert_ne!(opened.project_generation, reloaded.project_generation);
+    for command in [
+        json!({"command":"add_marker","start_ms":1,"expected_generation":opened.project_generation}),
+        json!({"command":"update_marker","id":marker_id,"label":"Stale draft","expected_generation":opened.project_generation}),
+        json!({"command":"delete_marker","id":marker_id,"expected_generation":opened.project_generation}),
+    ] {
+        assert_eq!(
+            engine.execute_json(command).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(engine.snapshot().project, reloaded.project);
+    }
 }
 
 #[test]
@@ -1135,9 +1200,11 @@ fn lightweight_status_distinguishes_project_changes_from_transport_changes() {
     assert_eq!(after.project_revision, before.project_revision);
     engine
         .execute(Command::AddMarker {
+            expected_generation: None,
             start_ms: 100,
-            end_ms: 200,
+            end_ms: Some(200),
             label: "New".into(),
+            color: None,
         })
         .unwrap();
     assert!(engine.status().project_revision > after.project_revision);
@@ -1189,4 +1256,170 @@ pathlib.Path(a.output).write_text(json.dumps({'format_version':1,'kind':'transcr
         snapshot.project.transcript_provenance.unwrap().runtime,
         "fixture"
     );
+}
+
+#[test]
+fn markers_support_points_optional_labels_colors_and_partial_updates() {
+    let engine = Engine::new(small_project());
+    // Old command shape still works.
+    let range = engine
+        .execute_json(json!({"command":"add_marker","start_ms":1000,"end_ms":2000,"label":"Old"}))
+        .unwrap();
+    assert!(range.get("color").is_none());
+    // A point marker with no label and a lowercase color.
+    let point = engine
+        .execute_json(json!({"command":"add_marker","start_ms":5000,"color":"#a1b2c3"}))
+        .unwrap();
+    assert_eq!(point["start_ms"], 5000);
+    assert_eq!(point["end_ms"], 5000);
+    assert_eq!(point["label"], "");
+    assert_eq!(point["color"], "#A1B2C3");
+    let id = point["id"].as_str().unwrap().to_owned();
+    // A point at the source end is valid.
+    engine
+        .execute_json(json!({"command":"add_marker","start_ms":10000}))
+        .unwrap();
+    for bad in [
+        json!({"command":"add_marker","start_ms":3000,"end_ms":2000}),
+        json!({"command":"add_marker","start_ms":10001}),
+        json!({"command":"add_marker","start_ms":1,"color":"amber"}),
+        json!({"command":"add_marker","start_ms":1,"color":"#12345"}),
+        json!({"command":"add_marker","start_ms":1,"label":"a\nb"}),
+        json!({"command":"add_marker","start_ms":1,"label":"x".repeat(501)}),
+    ] {
+        assert!(engine.execute_json(bad.clone()).is_err(), "{bad}");
+    }
+    // Update only the label: time and color stay.
+    engine
+        .execute_json(json!({"command":"update_marker","id":id,"label":"Laugh"}))
+        .unwrap();
+    let marker = |engine: &Engine| {
+        engine
+            .snapshot()
+            .project
+            .markers
+            .into_iter()
+            .find(|marker| marker.id == id)
+            .unwrap()
+    };
+    let current = marker(&engine);
+    assert_eq!((current.start_ms, current.end_ms), (5000, 5000));
+    assert_eq!(current.color.as_deref(), Some("#A1B2C3"));
+    assert!(current.is_point());
+    // Move by start alone keeps the length (zero for a point).
+    engine
+        .execute_json(json!({"command":"update_marker","id":id,"start_ms":6000}))
+        .unwrap();
+    assert_eq!(
+        (marker(&engine).start_ms, marker(&engine).end_ms),
+        (6000, 6000)
+    );
+    // Extend to a range, then clear the color with an explicit null.
+    engine
+        .execute_json(json!({"command":"update_marker","id":id,"end_ms":7000,"color":null}))
+        .unwrap();
+    let current = marker(&engine);
+    assert_eq!((current.start_ms, current.end_ms), (6000, 7000));
+    assert_eq!(current.color, None);
+    assert_eq!(current.label, "Laugh");
+    assert!(
+        engine
+            .execute_json(json!({"command":"update_marker","id":id,"color":"red"}))
+            .is_err()
+    );
+    // Old project files without color or label still load, and points persist.
+    let mut stored = serde_json::to_value(engine.snapshot().project).unwrap();
+    stored["markers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("label");
+    let project: Project = serde_json::from_value(stored).unwrap();
+    project.validate().unwrap();
+    assert_eq!(project.markers[0].label, "");
+    let bad: Result<Project, _> = serde_json::from_value({
+        let mut value = serde_json::to_value(&project).unwrap();
+        value["markers"][0]["color"] = json!("blue");
+        value
+    });
+    assert!(bad.unwrap().validate().is_err());
+}
+
+#[test]
+fn reverse_rates_and_frame_steps_use_integer_source_time() {
+    let engine = Engine::new(small_project());
+    assert!(engine.execute(Command::SetRate { rate: -0.05 }).is_err());
+    assert!(engine.execute(Command::SetRate { rate: -9.0 }).is_err());
+    engine.execute(Command::SetRate { rate: -0.5 }).unwrap();
+    // Reverse play at zero stays paused.
+    engine.execute(Command::Play).unwrap();
+    assert!(!engine.status().transport.playing);
+    engine
+        .execute(Command::Seek { position_ms: 5_000 })
+        .unwrap();
+    engine.execute(Command::Play).unwrap();
+    assert!(engine.status().transport.playing);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let position = engine.status().transport.position_ms;
+    assert!(position < 5_000 && position > 4_000, "{position}");
+    engine.execute(Command::Pause).unwrap();
+
+    // Default 30 fps: frame 150 starts at 5000 ms.
+    engine
+        .execute(Command::Seek { position_ms: 5_000 })
+        .unwrap();
+    engine.execute(Command::StepFrames { frames: 1 }).unwrap();
+    assert_eq!(engine.status().transport.position_ms, 5_034);
+    engine.execute(Command::StepFrames { frames: -1 }).unwrap();
+    assert_eq!(engine.status().transport.position_ms, 5_000);
+    engine.execute(Command::StepFrames { frames: -1 }).unwrap();
+    assert_eq!(engine.status().transport.position_ms, 4_967);
+    // Media frame rate from the decoder.
+    engine
+        .execute_json(json!({"command":"set_frame_rate","frame_rate":25.0}))
+        .unwrap();
+    engine
+        .execute(Command::Seek { position_ms: 1_000 })
+        .unwrap();
+    engine.execute(Command::StepFrames { frames: 1 }).unwrap();
+    assert_eq!(engine.status().transport.position_ms, 1_040);
+    engine.execute(Command::StepFrames { frames: -2 }).unwrap();
+    assert_eq!(engine.status().transport.position_ms, 960);
+    // Steps clamp to the source and pause playback.
+    engine.execute(Command::Play).unwrap();
+    engine
+        .execute(Command::StepFrames { frames: -1_000 })
+        .unwrap();
+    let status = engine.status();
+    assert_eq!(status.transport.position_ms, 0);
+    assert!(!status.transport.playing);
+    engine
+        .execute(Command::StepFrames { frames: 1_000 })
+        .unwrap();
+    assert_eq!(engine.status().transport.position_ms, 10_000);
+    assert!(
+        engine
+            .execute_json(json!({"command":"set_frame_rate","frame_rate":0}))
+            .is_err()
+    );
+    engine
+        .execute_json(json!({"command":"set_frame_rate","frame_rate":null}))
+        .unwrap();
+    assert_eq!(engine.status().transport.frame_rate, None);
+}
+
+#[test]
+fn frame_step_math_handles_drop_frame_rates() {
+    let fps = 30_000.0 / 1_001.0;
+    let mut position = 0;
+    for _ in 0..1_000 {
+        let next = cliptit_core::step_frame_position(position, 1, fps, u64::MAX);
+        assert!(next > position);
+        assert_eq!(
+            cliptit_core::step_frame_position(next, -1, fps, u64::MAX),
+            position
+        );
+        position = next;
+    }
+    // 1000 frames at 29.97 fps last 33366.67 ms.
+    assert_eq!(position, 33_367);
 }

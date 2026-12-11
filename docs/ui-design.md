@@ -2,7 +2,7 @@
 
 ## Direction
 
-The workspace is a dense native editing surface, not a dashboard. Graphite panels and thin separators define the structure. Cyan identifies transport, playback, and source activity. Amber identifies clip candidates and synthetic demo states. Red is reserved for errors.
+The workspace is a dense native editing surface, not a dashboard. Graphite panels and thin separators define the structure. Cyan identifies transport, playback, and source activity. Amber identifies uncolored markers and synthetic demo states. A marker can use its own color. Red is reserved for errors.
 
 The visual hierarchy uses small uppercase metadata, compact body text, and a small number of larger headings. The source monitor is the primary composition. The transcript, chat, timeline, and inspector support it.
 
@@ -25,7 +25,7 @@ The transport bar gives the current playhead the strongest text treatment. Durat
 The inspector uses three explicit sections:
 
 1. Source: media state, duration, transcript passages, chat messages, and audio event intervals.
-2. Clip candidates: the mark action, range hints, and existing markers.
+2. Markers: the add action, I/O range hints, and existing point and range markers with edit and delete actions. The marker editor is a small modal with optional text and a color row; Enter saves.
 3. Jobs: active job count, operation status, diagnostics, and errors.
 
 Job errors take priority over diagnostic output. Cancel actions appear only for queued or running jobs. Long inspector content remains scrollable.
@@ -37,7 +37,7 @@ The top bar uses a small native vector brand mark, a compact project label, and 
 ## Implementation constraints
 
 - Keep the existing Rune interfaces and shared core command layer.
-- Keep stable automation keys, including `video-viewer`, `viewer-import`, `play`, `seek-back`, `seek-forward`, `playback-rate`, `add-marker`, marker deletion keys, and job cancellation keys.
+- Keep stable automation keys, including `video-viewer`, `viewer-import`, `play`, `seek-back`, `seek-forward`, `playback-rate`, `add-marker`, `edit-marker-<id>`, marker deletion keys, `timeline-focus`, `marker-label-input`, `marker-save`, and job cancellation keys.
 - Use the existing IBM Plex Sans and mono font families. Do not add font dependencies.
 - Keep class colors paired with text labels in the timeline.
 - Do not add card grids, decorative dashboard metrics, fake video, or fake analysis.

@@ -25,19 +25,32 @@ The app does not install Python packages or model weights at startup. The core, 
 
 - Left: a shared timestamp column, transcript column, and chat column. Click a word or message to seek. Follow mode tracks the playhead; manual scrolling pauses it.
 - Center: native video preview and transport. Audio is enabled for attached media.
-- Right: source details, clip candidate ranges, and job progress/errors. This area reserves space for future editing controls.
-- Bottom: waveform with class-colored audio bands, message activity, unique-chatter engagement, and clip candidates. Zoom and the navigator share one source-time viewport.
+- Right: source details, markers (edit text and color, or delete), and job progress/errors. This area reserves space for future editing controls.
+- Bottom: markers, source video thumbnails, an audio waveform, labeled audio events, chat activity, and search hits. Zoom and the navigator share one source-time viewport.
 
-Activity means messages per bucket. Engagement means distinct author IDs per bucket. Chat offset applies to text, search, and both graphs. Audio classes are model evidence, not a score for clip quality.
+Activity means messages per bucket. Search hits cover the full query and follow the chat offset and transcript word times. Audio events show class labels, confidence, and data provenance. Demo events are labeled as synthetic data. Video thumbnails use local FFmpeg extraction and show an unavailable state when no video can be read.
 
-| Key | Action |
+Transport and marker keys work while the timeline is selected. The timeline is selected at startup; click it to select it again. Text fields and dialogs keep their own keys.
+
+| Key (timeline selected) | Action |
 | --- | --- |
-| Space | Play or pause |
-| Left / Right | Seek 5 seconds |
-| Shift + Left / Right | Seek 30 seconds |
-| I, then O | Mark a source range |
-| M | Mark the next 15 seconds |
+| Space or K | Play or pause. Play is forward at the normal rate |
+| J | Play in reverse. Press again to cycle 1x, 2x, 4x, and 8x |
+| L | Play forward. Press again to cycle 1x, 2x, 4x, and 8x |
+| Left / Right (tap) | Step one media frame back or forward |
+| Left / Right (hold) | Play in reverse or forward at 0.5x until release |
+| Shift + Left / Right | Seek 5 seconds |
+| Home / End | Go to the source start or end |
+| M | Add a marker at the playhead. Type optional text, pick an optional color, press Enter |
+| I, then O | Add a range marker from the in point to the playhead |
+| I, then M | Open the marker editor for that range |
 | + / - | Zoom the timeline |
+
+Frame steps use nearby video packet timestamps from local ffprobe, including variable frame rate media. The first step in an uncached area waits for a background scan. A scan reads past the window in decode order, so reordered B-frames are complete, and a media file replaced at the same path is scanned again. If timestamps are unavailable, steps use the decoder's nominal frame rate, or 30 fps when unknown. The API reports this fallback in `transport.frame_step_timing`. Reverse playback runs on the editor clock and moves the picture with exact seeks, because the native player does not decode backward.
+
+| Key (anywhere) | Action |
+| --- | --- |
+| Escape | Close a dialog |
 | Cmd/Ctrl + F | Search chat and transcript |
 | Cmd/Ctrl + O | Import or analyze a source |
 | Cmd/Ctrl + S | Save a project |

@@ -58,7 +58,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Dependencies | `install_dependencies` |
 | Project | `new_project`, `load_demo`, `load_project`, `save_project`, `import_project` |
 | Source | `import_media`, `import_artifact`, `start_job`, `cancel_job` |
-| Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate` |
+| Transport | `seek`, `sync_position`, `set_transport_clock`, `play`, `pause`, `toggle_play`, `set_rate`, `set_frame_rate`, `step_frames` |
 | Timeline | `set_zoom`, `zoom`, `select_range`, `clear_selection` |
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
@@ -69,9 +69,21 @@ Status and snapshots report `dirty` and `recovery`. Commands that replace the pr
 
 `install_dependencies` requires an explicit `feature`: `tools`, `python`, `downloads`, `yamnet`, `parakeet`, or `cohere`. For example, `{"command":"install_dependencies","feature":"downloads"}` installs the download packages in the managed Python 3.12 environment. The command blocks until installation ends and returns a refreshed setup report with an `install` summary. It refuses concurrent installs and running media jobs. It does not download model weights. See [local setup](setup.md) for prerequisites and manual steps.
 
-Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
+Transport, viewport, selection, settings, and marker update/delete commands return `EngineStatus`. Project replacement commands return a full `Snapshot`. `add_marker` returns the new marker, including its stable ID.
 
-`seek` advances `transport.seek_revision`. `sync_position` applies a decoded media position without a new seek request. Send its optional `seek_revision` field with the revision captured by the media player. A stale decoder update returns `conflict` and cannot overwrite a newer seek. Headless playback uses elapsed monotonic time, applies the selected rate, and stops at the source duration. The UI sets `set_transport_clock` with `external: true` when a media player attaches. In this mode, only decoder updates advance the position. This keeps buffering from advancing the editor clock. Detaching the player restores the internal clock. Playback rates are limited to 0.1 through 8.0. A zoom factor above one narrows the viewport around the anchor.
+### Markers
+
+A marker is a point when `start_ms == end_ms` and a range otherwise. New `label` input is optional text (default empty, at most 500 characters, no control characters). Existing version-1 labels remain readable and can be resaved; updates that omit `label` preserve them. `color` is optional `#RRGGBB` and is stored uppercase. Markers without a color use the default amber. Marker commands accept optional `expected_generation`, checked under the core lock against `project_generation` from the state or status response. A mismatch returns `conflict` without changing a reloaded project.
+
+```json
+{"command":"add_marker","start_ms":42000}
+{"command":"add_marker","start_ms":42000,"end_ms":48000,"label":"Duck reveal","color":"#71DED5"}
+{"command":"update_marker","id":"marker-id","label":"Laugh","color":null}
+```
+
+`update_marker` changes only the fields it receives. `start_ms` alone moves the marker and keeps its length. `"color": null` clears the color. The earlier form with `start_ms`, `end_ms`, and `label` still works. Save and artifact import commands return their path. `start_job` returns `job_id`; job state is available in snapshots and status responses.
+
+`seek` advances `transport.seek_revision`. `sync_position` applies a decoded media position without a new seek request. Send its optional `seek_revision` field with the revision captured by the media player. A stale decoder update returns `conflict` and cannot overwrite a newer seek. Headless playback uses elapsed monotonic time, applies the selected rate, and stops at the source duration. The UI sets `set_transport_clock` with `external: true` when a media player attaches. In this mode, only decoder updates advance the position. This keeps buffering from advancing the editor clock. Detaching the player restores the internal clock. Playback rate magnitudes are limited to 0.1 through 8.0. A negative rate plays in reverse on the internal clock and stops at zero; `play` at zero with a negative rate stays paused. The UI switches to the internal clock for reverse playback and moves the decoder with exact seeks. `set_frame_rate` stores the decoder frame rate (1 to 1000 fps, or `null`) in `transport.frame_rate`. `step_frames` pauses and moves to the first integer millisecond of the frame `frames` away, clamped to the first and last frames. On a media source the engine reads the actual video packet timestamps of a bounded window near the playhead with the local ffprobe, so variable frame rate media steps between real frames. Source time counts from the container `start_time`, the same origin as the player and transcript. When the window is not cached yet, the command returns at once with `transport.frame_step_pending` set to the frames still to move; the playhead moves when the scan finishes. A scan trusts its window only up to the decode timestamp of the last packet it read, so B-frames that arrive after a later packet are still counted; it reads further, within a bounded limit, until that timestamp passes the window end. More `step_frames` calls during the scan add to the pending count. When they add up to zero, the playhead moves at once to the frame that the scan has reached and no delayed move remains: `frame_step_pending` is zero only when no step waits. `seek`, `play`, and a source change cancel a pending step. Each step compares the media file length, modification time, and inode with the cached frame times; a file replaced at the same path drops the cache and a scan of the old file, and a waiting step whose file changes during its scan is canceled. `transport.frame_step_timing` reports `decoded` or `nominal` for the last completed step. Without ffprobe, without a video stream, or without media, steps use the nominal `frame_rate` (30 fps when unknown) and report `nominal`. A zoom factor above one narrows the viewport around the anchor.
 
 ### Search and chat analytics
 
@@ -148,7 +160,7 @@ On Unix, cancellation sends SIGTERM so the helper can stop its child processes. 
 
 ## Project format and settings
 
-Version 1 project files contain the source ID, title, integer `duration_ms`, optional local media path, demo flag, chat, transcript spans and original words, waveform peaks and resolutions, overlapping classification bands, provenance, and source range markers. Source ranges are half-open `[start_ms, end_ms)`. Loads reject unsupported versions, duplicate IDs, out-of-range or non-monotonic start timestamps, malformed peaks, and non-finite confidence. Overlapping model words and zero-width subwords are preserved without timestamp changes. A failed load leaves the active project intact. Saves write a temporary file, synchronize it, then rename it.
+Version 1 project files contain the source ID, title, integer `duration_ms`, optional local media path, demo flag, chat, transcript spans and original words, waveform peaks and resolutions, overlapping classification bands, provenance, and markers. Source ranges are half-open `[start_ms, end_ms)`. A marker with `start_ms == end_ms` is a point. Marker `label` and `color` are optional, so earlier project files load unchanged. Loads reject unsupported versions, duplicate IDs, out-of-range or non-monotonic start timestamps, malformed peaks, and non-finite confidence. Overlapping model words and zero-width subwords are preserved without timestamp changes. A failed load leaves the active project intact. Saves write a temporary file, synchronize it, then rename it.
 
 `Settings::load` returns defaults if the file is absent. Partial settings use defaults for missing fields. Defaults are:
 

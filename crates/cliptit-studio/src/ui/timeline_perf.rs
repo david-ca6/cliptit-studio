@@ -1,9 +1,11 @@
 use cliptit_core::{
-    ChatAnalyticsIndex, ChatBucket, ClassificationBand, CoreError, Project, Snapshot, WaveformPeak,
+    ChatAnalyticsIndex, ChatBucket, ClassificationBand, CoreError, Project, SearchSource, Snapshot,
+    TranscriptSpan, WaveformPeak, adjusted_chat_time,
 };
 use std::collections::HashMap;
 
 const CLASS_BLOCK_SIZE: usize = 64;
+const SEARCH_CLUSTER_MIN_PX: f32 = 8.0;
 
 pub(crate) fn is_unknown_class(class_name: &str) -> bool {
     let trimmed = class_name.trim();
@@ -21,17 +23,107 @@ pub(crate) fn class_color(class_name: &str) -> &'static str {
         return "#64758b";
     }
     let value = class_name.to_ascii_lowercase();
-    if value.contains("laugh") {
+    if value.contains("laugh") || value.contains("giggle") || value.contains("chuckle") {
         "#eec780"
     } else if value.contains("music") || value.contains("sing") {
         "#a6a2e9"
-    } else if value.contains("scream") || value.contains("shout") {
+    } else if value.contains("scream") || value.contains("shout") || value.contains("yell") {
         "#e68f87"
-    } else if value.contains("speech") {
+    } else if value.contains("cheer") || value.contains("applause") || value.contains("clap") {
+        "#8fd694"
+    } else if value.contains("cry") || value.contains("sob") || value.contains("gasp") {
+        "#d99ac5"
+    } else if value.contains("silence") {
+        "#556274"
+    } else if value.contains("speech") || value.contains("talk") || value.contains("voice") {
         "#6da6a9"
     } else {
         "#7d96b0"
     }
+}
+
+/// Explicit provenance for audio classification bands so UI never confuses synthetic demo
+/// scores, imported unattributed data, missing classifications, and real model inference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AudioClassProvenance {
+    Missing,
+    Demo,
+    Model { model_id: String, runtime: String },
+    ImportedUnattributed,
+}
+
+impl AudioClassProvenance {
+    pub(crate) fn badge_text(&self) -> String {
+        match self {
+            Self::Missing => "UNAVAILABLE".into(),
+            Self::Demo => "SYNTHETIC DEMO".into(),
+            Self::Model { model_id, .. } => {
+                let lower = model_id.to_ascii_lowercase();
+                if lower.contains("yamnet") {
+                    "MODEL / YAMNET".into()
+                } else {
+                    let short = model_id
+                        .rsplit('/')
+                        .find(|part| !part.is_empty())
+                        .unwrap_or(model_id);
+                    format!("MODEL / {}", short.to_ascii_uppercase())
+                }
+            }
+            Self::ImportedUnattributed => "IMPORTED / NO MODEL META".into(),
+        }
+    }
+
+    pub(crate) fn detail_text(&self) -> String {
+        match self {
+            Self::Missing => {
+                "No audio classifications loaded. Run Audio classes (YAMNet) to classify source audio."
+                    .into()
+            }
+            Self::Demo => {
+                "Synthetic demo audio classes (built-in demo data; no model inference was run)."
+                    .into()
+            }
+            Self::Model { model_id, runtime } => {
+                if runtime.trim().is_empty() {
+                    format!("Model inference: {model_id}.")
+                } else {
+                    format!("Model inference: {model_id} ({runtime}).")
+                }
+            }
+            Self::ImportedUnattributed => {
+                "Imported audio classification bands without model provenance metadata.".into()
+            }
+        }
+    }
+}
+
+pub(crate) fn audio_class_provenance(project: &Project) -> AudioClassProvenance {
+    if project.classifications.is_empty() {
+        return AudioClassProvenance::Missing;
+    }
+    let provenance_is_synthetic = project
+        .classifications_provenance
+        .as_ref()
+        .is_some_and(|prov| {
+            let model = prov.model_id.to_ascii_lowercase();
+            let runtime = prov.runtime.to_ascii_lowercase();
+            model.contains("demo")
+                || model.contains("synthetic")
+                || runtime.contains("demo")
+                || runtime.contains("synthetic")
+        });
+    if project.is_demo || provenance_is_synthetic {
+        return AudioClassProvenance::Demo;
+    }
+    if let Some(prov) = &project.classifications_provenance
+        && !prov.model_id.trim().is_empty()
+    {
+        return AudioClassProvenance::Model {
+            model_id: prov.model_id.clone(),
+            runtime: prov.runtime.clone(),
+        };
+    }
+    AudioClassProvenance::ImportedUnattributed
 }
 
 /// Select waveform mip level independent of `waveform_levels` input ordering.
@@ -368,6 +460,279 @@ pub(crate) fn format_class_legend_hover(classes: &VisibleClasses) -> String {
     )
 }
 
+pub(crate) fn format_class_legend_hover_with_provenance(
+    classes: &VisibleClasses,
+    provenance: &AudioClassProvenance,
+) -> String {
+    let summary = format_class_legend_hover(classes);
+    format!("{} {}", provenance.detail_text(), summary)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TimelineSearchHit {
+    pub id: String,
+    pub source: SearchSource,
+    pub time_ms: u64,
+    pub text: String,
+    pub author: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SearchHitColumn {
+    pub x_px: usize,
+    pub transcript_count: usize,
+    pub chat_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SearchHitCluster {
+    pub id: String,
+    pub center_px: f32,
+    pub seek_ms: u64,
+    pub count: usize,
+    pub has_transcript: bool,
+    pub has_chat: bool,
+    pub preview_text: String,
+    pub author: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct VisibleSearchHits {
+    pub active: bool,
+    pub total_hits: usize,
+    pub visible_hits: usize,
+    pub columns: Vec<SearchHitColumn>,
+    pub clusters: Vec<SearchHitCluster>,
+}
+
+pub(crate) fn parse_search_source(filter: &str) -> SearchSource {
+    match filter {
+        "chat" => SearchSource::Chat,
+        "transcript" => SearchSource::Transcript,
+        _ => SearchSource::All,
+    }
+}
+
+/// Mirror `cliptit_core::engine::matching_word` so timeline search hits land on the exact
+/// same word start timestamp as the core `Command::Search` results.
+fn matching_word_index(span: &TranscriptSpan, indexed: &str, match_offset: usize) -> Option<usize> {
+    let mut cursor = 0;
+    for (index, word) in span.words.iter().enumerate() {
+        let text = word.text.to_lowercase();
+        if text.is_empty() {
+            continue;
+        }
+        let start = cursor + indexed[cursor..].find(&text)?;
+        let end = start + text.len();
+        if match_offset < end {
+            return Some(index);
+        }
+        cursor = end;
+    }
+    None
+}
+
+/// Collect all search hits across the entire project (not truncated to a source-list page),
+/// matching core `Command::Search` chat delay and transcript word timestamp semantics.
+pub(crate) fn collect_search_hits(
+    project: &Project,
+    chat_delay_ms: i64,
+    query: &str,
+    source_filter: &str,
+    chat_lower: Option<&[String]>,
+    transcript_lower: Option<&[String]>,
+) -> Vec<TimelineSearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || needle.len() > 4_096 {
+        return Vec::new();
+    }
+    let source = parse_search_source(source_filter);
+    let mut hits = Vec::new();
+
+    if matches!(source, SearchSource::All | SearchSource::Chat) {
+        if let Some(indexed_chat) = chat_lower
+            && indexed_chat.len() == project.chat.len()
+        {
+            for (message, indexed) in project.chat.iter().zip(indexed_chat) {
+                if indexed.contains(&needle) {
+                    let time_ms =
+                        adjusted_chat_time(message.time_ms, chat_delay_ms, project.duration_ms);
+                    hits.push(TimelineSearchHit {
+                        id: message.id.clone(),
+                        source: SearchSource::Chat,
+                        time_ms,
+                        text: message.text.clone(),
+                        author: Some(
+                            message
+                                .author_name
+                                .as_deref()
+                                .unwrap_or(&message.author)
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        } else {
+            for message in &project.chat {
+                if message.text.to_lowercase().contains(&needle) {
+                    let time_ms =
+                        adjusted_chat_time(message.time_ms, chat_delay_ms, project.duration_ms);
+                    hits.push(TimelineSearchHit {
+                        id: message.id.clone(),
+                        source: SearchSource::Chat,
+                        time_ms,
+                        text: message.text.clone(),
+                        author: Some(
+                            message
+                                .author_name
+                                .as_deref()
+                                .unwrap_or(&message.author)
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    if matches!(source, SearchSource::All | SearchSource::Transcript) {
+        if let Some(indexed_transcript) = transcript_lower
+            && indexed_transcript.len() == project.transcript.len()
+        {
+            for (span, indexed) in project.transcript.iter().zip(indexed_transcript) {
+                if let Some(match_offset) = indexed.find(&needle) {
+                    let word_index = matching_word_index(span, indexed, match_offset);
+                    let time_ms =
+                        word_index.map_or(span.start_ms, |index| span.words[index].start_ms);
+                    hits.push(TimelineSearchHit {
+                        id: span.id.clone(),
+                        source: SearchSource::Transcript,
+                        time_ms,
+                        text: span.text.clone(),
+                        author: None,
+                    });
+                }
+            }
+        } else {
+            for span in &project.transcript {
+                let indexed = span.text.to_lowercase();
+                if let Some(match_offset) = indexed.find(&needle) {
+                    let word_index = matching_word_index(span, &indexed, match_offset);
+                    let time_ms =
+                        word_index.map_or(span.start_ms, |index| span.words[index].start_ms);
+                    hits.push(TimelineSearchHit {
+                        id: span.id.clone(),
+                        source: SearchSource::Transcript,
+                        time_ms,
+                        text: span.text.clone(),
+                        author: None,
+                    });
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|left, right| {
+        left.time_ms
+            .cmp(&right.time_ms)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    hits
+}
+
+/// Project sorted search hits onto pixel-bounded tick columns and clickable hit clusters
+/// for half-open `[start_ms, end_ms)`.
+pub(crate) fn summarize_visible_search_hits(
+    all_hits: &[TimelineSearchHit],
+    active: bool,
+    start_ms: u64,
+    end_ms: u64,
+    graph_w: f32,
+) -> VisibleSearchHits {
+    if !active {
+        return VisibleSearchHits::default();
+    }
+    let total_hits = all_hits.len();
+    if all_hits.is_empty() || start_ms >= end_ms || graph_w <= 0.0 {
+        return VisibleSearchHits {
+            active: true,
+            total_hits,
+            visible_hits: 0,
+            columns: Vec::new(),
+            clusters: Vec::new(),
+        };
+    }
+
+    let first = all_hits.partition_point(|hit| hit.time_ms < start_ms);
+    let last = first + all_hits[first..].partition_point(|hit| hit.time_ms < end_ms);
+    let visible = &all_hits[first..last];
+    if visible.is_empty() {
+        return VisibleSearchHits {
+            active: true,
+            total_hits,
+            visible_hits: 0,
+            columns: Vec::new(),
+            clusters: Vec::new(),
+        };
+    }
+
+    let col_count = graph_w.ceil().max(1.0) as usize;
+    let span = (end_ms - start_ms) as f64;
+    let scale = graph_w.max(1.0) as f64 / span;
+
+    let mut columns: Vec<SearchHitColumn> = Vec::new();
+    let mut clusters: Vec<SearchHitCluster> = Vec::new();
+
+    for hit in visible {
+        let px_f = ((hit.time_ms - start_ms) as f64 * scale) as f32;
+        let x_px = (px_f.floor().max(0.0) as usize).min(col_count - 1);
+        let is_transcript = hit.source == SearchSource::Transcript;
+
+        if let Some(last_col) = columns.last_mut()
+            && last_col.x_px == x_px
+        {
+            if is_transcript {
+                last_col.transcript_count += 1;
+            } else {
+                last_col.chat_count += 1;
+            }
+        } else {
+            columns.push(SearchHitColumn {
+                x_px,
+                transcript_count: usize::from(is_transcript),
+                chat_count: usize::from(!is_transcript),
+            });
+        }
+
+        if let Some(last_cluster) = clusters.last_mut()
+            && (px_f - last_cluster.center_px) < SEARCH_CLUSTER_MIN_PX
+        {
+            last_cluster.count += 1;
+            last_cluster.has_transcript |= is_transcript;
+            last_cluster.has_chat |= !is_transcript;
+        } else {
+            clusters.push(SearchHitCluster {
+                id: hit.id.clone(),
+                center_px: px_f.clamp(0.0, graph_w),
+                seek_ms: hit.time_ms,
+                count: 1,
+                has_transcript: is_transcript,
+                has_chat: !is_transcript,
+                preview_text: hit.text.clone(),
+                author: hit.author.clone(),
+            });
+        }
+    }
+
+    VisibleSearchHits {
+        active: true,
+        total_hits,
+        visible_hits: visible.len(),
+        columns,
+        clusters,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ClassMeta {
     name: String,
@@ -658,6 +1023,80 @@ impl ClassificationIndex {
     }
 }
 
+#[derive(Debug, Default)]
+struct SearchCache {
+    chat_lower: Vec<String>,
+    transcript_lower: Vec<String>,
+    text_indexed: bool,
+    query: String,
+    source_filter: String,
+    chat_delay_ms: i64,
+    hits: Vec<TimelineSearchHit>,
+}
+
+impl SearchCache {
+    fn clear_all(&mut self) {
+        self.chat_lower.clear();
+        self.transcript_lower.clear();
+        self.text_indexed = false;
+        self.query.clear();
+        self.source_filter.clear();
+        self.chat_delay_ms = 0;
+        self.hits.clear();
+    }
+
+    fn matches(&self, query: &str, source_filter: &str, chat_delay_ms: i64) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.query.is_empty();
+        }
+        self.query == trimmed
+            && self.source_filter == source_filter
+            && self.chat_delay_ms == chat_delay_ms
+    }
+
+    fn sync(&mut self, snapshot: &Snapshot, query: &str, source_filter: &str) {
+        let trimmed = query.trim();
+        let delay = snapshot.settings.chat_delay_ms;
+        if self.matches(trimmed, source_filter, delay) {
+            return;
+        }
+        if trimmed.is_empty() {
+            self.query.clear();
+            self.source_filter.clear();
+            self.chat_delay_ms = delay;
+            self.hits.clear();
+            return;
+        }
+        if !self.text_indexed {
+            self.chat_lower = snapshot
+                .project
+                .chat
+                .iter()
+                .map(|m| m.text.to_lowercase())
+                .collect();
+            self.transcript_lower = snapshot
+                .project
+                .transcript
+                .iter()
+                .map(|s| s.text.to_lowercase())
+                .collect();
+            self.text_indexed = true;
+        }
+        self.hits = collect_search_hits(
+            &snapshot.project,
+            delay,
+            trimmed,
+            source_filter,
+            Some(&self.chat_lower),
+            Some(&self.transcript_lower),
+        );
+        self.query = trimmed.to_string();
+        self.source_filter = source_filter.to_string();
+        self.chat_delay_ms = delay;
+    }
+}
+
 /// Per-window source-revision index backing cold timeline pan and zoom.
 /// Owned inside `State` (no global static UI cache) and rebuilt only when source identity
 /// or project contents change.
@@ -667,9 +1106,11 @@ pub(crate) struct TimelineIndex {
     project_revision: u64,
     duration_ms: u64,
     chat_len: usize,
+    transcript_len: usize,
     classifications_len: usize,
     chat: ChatAnalyticsIndex,
     classifications: ClassificationIndex,
+    search: SearchCache,
     #[cfg(test)]
     pub(crate) generation: u64,
 }
@@ -681,9 +1122,11 @@ impl TimelineIndex {
             project_revision: u64::MAX,
             duration_ms: u64::MAX,
             chat_len: usize::MAX,
+            transcript_len: usize::MAX,
             classifications_len: usize::MAX,
             chat: ChatAnalyticsIndex::default(),
             classifications: ClassificationIndex::default(),
+            search: SearchCache::default(),
             #[cfg(test)]
             generation: 0,
         };
@@ -696,6 +1139,7 @@ impl TimelineIndex {
             && self.project_revision == snapshot.project_revision
             && self.duration_ms == snapshot.project.duration_ms
             && self.chat_len == snapshot.project.chat.len()
+            && self.transcript_len == snapshot.project.transcript.len()
             && self.classifications_len == snapshot.project.classifications.len()
     }
 
@@ -709,14 +1153,60 @@ impl TimelineIndex {
         self.project_revision = snapshot.project_revision;
         self.duration_ms = snapshot.project.duration_ms;
         self.chat_len = snapshot.project.chat.len();
+        self.transcript_len = snapshot.project.transcript.len();
         self.classifications_len = snapshot.project.classifications.len();
         self.chat = ChatAnalyticsIndex::new(&snapshot.project);
         self.classifications = ClassificationIndex::new(&snapshot.project.classifications);
+        self.search.clear_all();
         #[cfg(test)]
         {
             self.generation = self.generation.wrapping_add(1);
         }
         true
+    }
+
+    /// Update the cached full-query timeline search hits for the active query, filter,
+    /// and chat delay without rebuilding source analytics indexes.
+    pub(crate) fn sync_search(&mut self, snapshot: &Snapshot, query: &str, source_filter: &str) {
+        self.sync(snapshot);
+        self.search.sync(snapshot, query, source_filter);
+    }
+
+    pub(crate) fn summarize_visible_search_hits(
+        &self,
+        snapshot: &Snapshot,
+        query: &str,
+        source_filter: &str,
+        start_ms: u64,
+        end_ms: u64,
+        graph_w: f32,
+    ) -> VisibleSearchHits {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return VisibleSearchHits::default();
+        }
+        if self.matches(snapshot)
+            && self
+                .search
+                .matches(trimmed, source_filter, snapshot.settings.chat_delay_ms)
+        {
+            return summarize_visible_search_hits(
+                &self.search.hits,
+                true,
+                start_ms,
+                end_ms,
+                graph_w,
+            );
+        }
+        let hits = collect_search_hits(
+            &snapshot.project,
+            snapshot.settings.chat_delay_ms,
+            trimmed,
+            source_filter,
+            None,
+            None,
+        );
+        summarize_visible_search_hits(&hits, true, start_ms, end_ms, graph_w)
     }
 
     pub(crate) fn chat_buckets_in_range(
@@ -776,30 +1266,51 @@ impl TimelineIndex {
 #[cfg(test)]
 mod tests {
     use super::super::super::*;
-    use super::super::{CHAT_BUILDS, HEADER_BUILDS, WAVEFORM_BUILDS};
+    use super::super::{
+        AUDIO_EVENTS_BUILDS, CHAT_BUILDS, HEADER_BUILDS, SEARCH_BUILDS, THUMB_BUILDS,
+        TIMELINE_HEIGHT, WAVEFORM_BUILDS, parse_hex_rgb, resolve_marker_color,
+    };
     use super::{
-        TimelineIndex, format_class_legend_hover, format_class_legend_short,
-        project_waveform_columns, select_waveform_peaks, summarize_visible_classes,
+        AudioClassProvenance, TimelineIndex, audio_class_provenance, collect_search_hits,
+        format_class_legend_hover, format_class_legend_short, project_waveform_columns,
+        select_waveform_peaks, summarize_visible_classes, summarize_visible_search_hits,
         visible_chat_buckets, visible_waveform_slice,
     };
     use cliptit_core::{
         ChatBucket, ChatMessage, ClassificationBand, Engine, Marker, Project, Provenance,
-        TranscriptSpan, WaveformLevel, WaveformPeak, Word, chat_buckets, chat_buckets_in_range,
+        SearchSource, TranscriptSpan, WaveformLevel, WaveformPeak, Word, chat_buckets,
+        chat_buckets_in_range,
     };
     use rune::{Env, Runtime, thread_cpu_mark, thread_cpu_since};
     use std::time::Instant;
 
+    const SEEK_SURFACE_KEYS: [&str; 7] = [
+        "timeline-ruler",
+        "timeline-markers",
+        "timeline-thumbnails",
+        "timeline-waveform",
+        "timeline-audio-events",
+        "timeline-chat-activity",
+        "timeline-search-hits",
+    ];
+
     fn reset_build_counters() {
         HEADER_BUILDS.with(|c| c.set(0));
+        THUMB_BUILDS.with(|c| c.set(0));
         WAVEFORM_BUILDS.with(|c| c.set(0));
+        AUDIO_EVENTS_BUILDS.with(|c| c.set(0));
         CHAT_BUILDS.with(|c| c.set(0));
+        SEARCH_BUILDS.with(|c| c.set(0));
     }
 
-    fn build_counters() -> (usize, usize, usize) {
+    fn build_counters() -> (usize, usize, usize, usize, usize, usize) {
         (
             HEADER_BUILDS.with(|c| c.get()),
+            THUMB_BUILDS.with(|c| c.get()),
             WAVEFORM_BUILDS.with(|c| c.get()),
+            AUDIO_EVENTS_BUILDS.with(|c| c.get()),
             CHAT_BUILDS.with(|c| c.get()),
+            SEARCH_BUILDS.with(|c| c.get()),
         )
     }
 
@@ -807,7 +1318,7 @@ mod tests {
         let mut rt = Runtime::new(
             make_state(project),
             |s: &State, cx: &mut Cx<State>| super::super::view(s, cx.window_size().0),
-            (width, 310.0),
+            (width, TIMELINE_HEIGHT),
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
@@ -856,13 +1367,16 @@ mod tests {
         let mut fresh = Runtime::new(
             fresh_state,
             |s: &State, cx: &mut Cx<State>| super::super::view(s, cx.window_size().0),
-            (width, 310.0),
+            (width, TIMELINE_HEIGHT),
             Env::new(true, 1.0),
         );
         fresh.frame(0.0);
         HEADER_BUILDS.with(|c| c.set(saved.0));
-        WAVEFORM_BUILDS.with(|c| c.set(saved.1));
-        CHAT_BUILDS.with(|c| c.set(saved.2));
+        THUMB_BUILDS.with(|c| c.set(saved.1));
+        WAVEFORM_BUILDS.with(|c| c.set(saved.2));
+        AUDIO_EVENTS_BUILDS.with(|c| c.set(saved.3));
+        CHAT_BUILDS.with(|c| c.set(saved.4));
+        SEARCH_BUILDS.with(|c| c.set(saved.5));
 
         assert_eq!(
             rt.instances().len(),
@@ -872,12 +1386,12 @@ mod tests {
         let cached_legend = rt
             .elements()
             .into_iter()
-            .find(|el| el.key.as_deref() == Some("waveform-class-legend"))
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-legend"))
             .expect("cached legend missing");
         let fresh_legend = fresh
             .elements()
             .into_iter()
-            .find(|el| el.key.as_deref() == Some("waveform-class-legend"))
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-legend"))
             .expect("fresh legend missing");
         assert_eq!(cached_legend.text, fresh_legend.text);
         assert_eq!(cached_legend.help, fresh_legend.help);
@@ -1131,8 +1645,8 @@ mod tests {
         let legend_el = rt
             .elements()
             .into_iter()
-            .find(|el| el.key.as_deref() == Some("waveform-class-legend"))
-            .expect("waveform-class-legend must be rendered");
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-legend"))
+            .expect("timeline-audio-events-legend must be rendered");
         let help = legend_el.help.as_deref().unwrap_or("");
         assert!(help.contains("Unknown"));
         assert!(help.contains('%'));
@@ -1143,7 +1657,7 @@ mod tests {
         let project = Engine::demo().snapshot().project;
         reset_build_counters();
         let mut rt = timeline_runtime(project, 1480.0);
-        assert_eq!(build_counters(), (1, 1, 1));
+        assert_eq!(build_counters(), (1, 1, 1, 1, 1, 1));
 
         for step in 1..=10u64 {
             let pos = step * 33;
@@ -1157,14 +1671,14 @@ mod tests {
 
             assert_eq!(
                 build_counters(),
-                (1, 1, 1),
+                (1, 1, 1, 1, 1, 1),
                 "warm playhead ticks must not rebuild stable timeline lanes"
             );
             let values = slider_a11y_values(&rt);
             assert_eq!(
                 values.len(),
-                3,
-                "waveform, activity, engagement sliders must exist"
+                SEEK_SURFACE_KEYS.len(),
+                "all timeline seek surface sliders must exist"
             );
             for v in values {
                 assert_eq!(
@@ -1181,10 +1695,10 @@ mod tests {
         let mut project_a = Engine::demo().snapshot().project;
         reset_build_counters();
         let mut rt = timeline_runtime(project_a.clone(), 1480.0);
-        assert_eq!(build_counters(), (1, 1, 1));
+        assert_eq!(build_counters(), (1, 1, 1, 1, 1, 1));
         assert_matches_fresh_timeline(&mut rt, 1480.0, "initial");
 
-        // 1. Chat delay offset change invalidates chat lanes ONLY (waveform/header stay cached).
+        // 1. Chat delay offset change invalidates chat & search lanes ONLY (header/thumbs/waveform/audio events stay cached).
         rt.state
             .dispatch(json!({"command": "set_chat_delay", "delay_ms": 15_000}));
         assert!(
@@ -1195,7 +1709,7 @@ mod tests {
         assert_eq!(rt.state.snapshot.settings.chat_delay_ms, 15_000);
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (1, 1, 2));
+        assert_eq!(build_counters(), (1, 1, 1, 1, 2, 2));
         // Confirm canonical chat_buckets changes when chat_delay_ms shifts.
         let shifted = chat_buckets(&rt.state.snapshot.project, 4_500, 15_000).unwrap();
         let unshifted = chat_buckets(&rt.state.snapshot.project, 4_500, 0).unwrap();
@@ -1216,7 +1730,7 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (2, 2, 3));
+        assert_eq!(build_counters(), (2, 2, 2, 2, 3, 3));
         assert_matches_fresh_timeline(&mut rt, 1480.0, "add_marker");
 
         // 3. Viewport zoom change invalidates all lanes.
@@ -1229,13 +1743,13 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (3, 3, 4));
+        assert_eq!(build_counters(), (3, 3, 3, 3, 4, 4));
         assert_matches_fresh_timeline(&mut rt, 1480.0, "set_zoom");
 
         // 4. Width resize invalidates all lanes.
-        rt.set_viewport((1120.0, 310.0), 1.0);
+        rt.set_viewport((1120.0, TIMELINE_HEIGHT), 1.0);
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (4, 4, 5));
+        assert_eq!(build_counters(), (4, 4, 4, 4, 5, 5));
         assert_matches_fresh_timeline(&mut rt, 1120.0, "resize");
 
         // 5. Importing a second distinct project invalidates all lanes and updates class legend.
@@ -1258,12 +1772,12 @@ mod tests {
         );
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(build_counters(), (5, 5, 6));
+        assert_eq!(build_counters(), (5, 5, 5, 5, 6, 6));
         assert_matches_fresh_timeline(&mut rt, 1120.0, "import_project");
         let legend = rt
             .elements()
             .into_iter()
-            .find(|el| el.key.as_deref() == Some("waveform-class-legend"))
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-legend"))
             .unwrap();
         assert!(legend.text.as_deref().unwrap_or("").contains("Unknown"));
 
@@ -1284,32 +1798,61 @@ mod tests {
             "zoom-out",
             "zoom-in",
             "zoom-fit",
-            "waveform",
-            "activity",
-            "engagement",
-            "navigator",
-            "waveform-class-legend",
+            "timeline-ruler",
+            "timeline-markers",
+            "timeline-thumbnails",
+            "timeline-waveform",
+            "timeline-audio-events",
+            "timeline-chat-activity",
+            "timeline-search-hits",
+            "timeline-navigator",
+            "timeline-audio-events-legend",
+            "timeline-audio-events-provenance",
         ] {
             assert!(rt.find(key).is_some(), "Expected automation key {key}");
         }
+        assert!(
+            rt.find("engagement").is_none(),
+            "Removed Chat engagement lane must not render"
+        );
 
         let duration = rt.state.snapshot.project.duration_ms;
-        // Clicking each seek surface seeks the shared Engine playhead to ~midpoint.
-        for key in ["waveform", "activity", "engagement"] {
+        // Clicking each seek surface seeks the shared Engine playhead.
+        // For timeline-markers, click at 25% so we test the empty markers track rather than demo-marker-duck at midpoint.
+        for key in SEEK_SURFACE_KEYS {
             rt.state.seek(0);
             rt.invalidate();
             rt.frame(1.0 / 30.0);
-            click_key(&mut rt, key);
-            assert!(
-                rt.state
-                    .engine
-                    .snapshot()
-                    .transport
-                    .position_ms
-                    .abs_diff(duration / 2)
-                    < 2_000,
-                "clicking {key} must seek shared core playhead"
-            );
+            if key == "timeline-markers" {
+                let rect = rt.presented(key).unwrap().0;
+                let click_x = rect[0] + rect[2] * 0.25;
+                let click_y = rect[1] + rect[3] * 0.5;
+                rt.pointer_down(click_x, click_y);
+                rt.pointer_up(click_x, click_y);
+                rt.frame(1.0 / 30.0);
+                assert!(
+                    rt.state
+                        .engine
+                        .snapshot()
+                        .transport
+                        .position_ms
+                        .abs_diff(duration / 4)
+                        < 2_000,
+                    "clicking empty area on {key} must seek shared core playhead"
+                );
+            } else {
+                click_key(&mut rt, key);
+                assert!(
+                    rt.state
+                        .engine
+                        .snapshot()
+                        .transport
+                        .position_ms
+                        .abs_diff(duration / 2)
+                        < 2_000,
+                    "clicking {key} must seek shared core playhead"
+                );
+            }
         }
 
         // Core API seek reflects in timeline slider a11y values.
@@ -1320,7 +1863,10 @@ mod tests {
         rt.state.refresh();
         rt.invalidate();
         rt.frame(1.0 / 30.0);
-        assert_eq!(slider_a11y_values(&rt), vec![210_000.0; 3]);
+        assert_eq!(
+            slider_a11y_values(&rt),
+            vec![210_000.0; SEEK_SURFACE_KEYS.len()]
+        );
 
         // Zoom controls and navigator drag route through core set_zoom.
         click_key(&mut rt, "zoom-in");
@@ -1328,7 +1874,7 @@ mod tests {
         assert!(zoomed_span < duration);
 
         // Drag navigator toward the right side of the timeline.
-        let (nav_x, nav_y) = rt.find("navigator").unwrap();
+        let (nav_x, nav_y) = rt.find("timeline-navigator").unwrap();
         rt.pointer_down(nav_x + 200.0, nav_y);
         rt.pointer_up(nav_x + 200.0, nav_y);
         rt.frame(1.0 / 30.0);
@@ -1465,7 +2011,7 @@ mod tests {
             .dispatch(json!({"command": "sync_position", "position_ms": 120_000}));
         rt.state
             .dispatch(json!({"command": "set_chat_delay", "delay_ms": -12_000}));
-        rt.set_viewport((1200.0, 310.0), 1.0);
+        rt.set_viewport((1200.0, TIMELINE_HEIGHT), 1.0);
         rt.invalidate();
         rt.frame(1.0 / 30.0);
         assert_eq!(rt.state.timeline_index.generation, initial_gen);
@@ -1541,7 +2087,10 @@ mod tests {
                 rt.state.timeline_index.generation, index_gen,
                 "cold pan step {step} must not rebuild source-revision TimelineIndex"
             );
-            assert_eq!(slider_a11y_values(&rt), vec![playhead as f64; 3]);
+            assert_eq!(
+                slider_a11y_values(&rt),
+                vec![playhead as f64; SEEK_SURFACE_KEYS.len()]
+            );
             assert!(
                 rt.instances().len() < 3_000,
                 "bounded GPU instances during 30s cold pan: {}",
@@ -1553,11 +2102,15 @@ mod tests {
             "zoom-out",
             "zoom-in",
             "zoom-fit",
-            "waveform",
-            "activity",
-            "engagement",
-            "navigator",
-            "waveform-class-legend",
+            "timeline-ruler",
+            "timeline-markers",
+            "timeline-thumbnails",
+            "timeline-waveform",
+            "timeline-audio-events",
+            "timeline-chat-activity",
+            "timeline-search-hits",
+            "timeline-navigator",
+            "timeline-audio-events-legend",
         ] {
             assert!(
                 rt.find(key).is_some(),
@@ -1565,6 +2118,507 @@ mod tests {
             );
         }
         assert_matches_fresh_timeline(&mut rt, 1480.0, "cold_30s_pan_final");
+    }
+
+    #[test]
+    fn video_thumbnail_strip_sits_above_waveform_shows_real_frames_and_honest_empty_states() {
+        let mut rt = timeline_runtime(Engine::demo().snapshot().project, 1480.0);
+        let thumb_rect = rt
+            .presented("timeline-thumbnails")
+            .expect("timeline-thumbnails presented")
+            .0;
+        let wave_rect = rt
+            .presented("timeline-waveform")
+            .expect("timeline-waveform presented")
+            .0;
+        assert!(
+            thumb_rect[1] + thumb_rect[3] <= wave_rect[1] + 0.5,
+            "Video preview strip must sit above waveform: thumb={thumb_rect:?} wave={wave_rect:?}"
+        );
+
+        let demo_status = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-thumbnails-status"))
+            .and_then(|el| el.text)
+            .expect("demo thumbnail status text missing");
+        assert!(
+            demo_status.contains("demo") && demo_status.contains("no video"),
+            "demo state must be honest and not fake frames: {demo_status}"
+        );
+        assert!(
+            rt.find("timeline-thumb-slot-0").is_none(),
+            "no fake thumbnail slots when no media is attached"
+        );
+
+        // Unavailable media state displays clear message and no fake tiles.
+        rt.state
+            .thumbnails
+            .set_test_unavailable("Video thumbnails unavailable: clip.mp4 was not found.");
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        let unavail = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-thumbnails-status"))
+            .and_then(|el| el.text)
+            .expect("unavailable status missing");
+        assert!(unavail.contains("not found"), "msg={unavail}");
+
+        // Active decoded frames render in source-aligned slots above waveform.
+        let rgba = vec![120u8; (144 * 80 * 4) as usize];
+        rt.state.thumbnails.inject_test_frame(0, rgba.clone());
+        rt.state.thumbnails.inject_test_frame(60_000, rgba);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        assert!(
+            rt.find("timeline-thumb-slot-0").is_some(),
+            "decoded frames should render thumbnail tiles"
+        );
+        assert!(
+            rt.find("timeline-thumbnails-status").is_none(),
+            "loading/empty text clears once real frames are decoded"
+        );
+    }
+
+    #[test]
+    fn search_hits_replace_chat_engagement_match_core_timestamps_and_exceed_source_page() {
+        // Build a project with 520 matching hits (> SEARCH_PAGE = 200) across chat and transcript.
+        let mut project = Project {
+            id: "search-timeline-test".into(),
+            title: "Search timeline test".into(),
+            duration_ms: 600_000,
+            ..Project::default()
+        };
+        for i in 0..320u64 {
+            project.chat.push(ChatMessage {
+                id: format!("c-{i:03}"),
+                author: "viewer".into(),
+                author_id: Some("v1".into()),
+                author_name: Some("Viewer".into()),
+                text: format!("boss phase {i}"),
+                time_ms: 5_000 + i * 1_800,
+            });
+        }
+        for i in 0..200u64 {
+            let start_ms = 2_000 + i * 2_900;
+            project.transcript.push(TranscriptSpan {
+                id: format!("t-{i:03}"),
+                start_ms,
+                end_ms: start_ms + 2_000,
+                text: "look at that boss fight".into(),
+                words: vec![
+                    Word {
+                        text: "look".into(),
+                        start_ms,
+                        end_ms: start_ms + 300,
+                    },
+                    Word {
+                        text: "at".into(),
+                        start_ms: start_ms + 350,
+                        end_ms: start_ms + 500,
+                    },
+                    Word {
+                        text: "that".into(),
+                        start_ms: start_ms + 550,
+                        end_ms: start_ms + 800,
+                    },
+                    Word {
+                        text: "boss".into(),
+                        start_ms: start_ms + 900,
+                        end_ms: start_ms + 1_300,
+                    },
+                    Word {
+                        text: "fight".into(),
+                        start_ms: start_ms + 1_350,
+                        end_ms: start_ms + 2_000,
+                    },
+                ],
+            });
+        }
+
+        let engine = Engine::new(project.clone());
+        // Verify exact timestamp parity with core Command::Search across positive/zero/negative chat_delay_ms.
+        for delay_ms in [-12_000_i64, 0, 15_000] {
+            engine
+                .execute_json(json!({"command": "set_chat_delay", "delay_ms": delay_ms}))
+                .unwrap();
+            let core_page = engine.search("boss", SearchSource::All, 1_000, 0).unwrap();
+            assert_eq!(core_page.total, 520);
+            let snap = engine.snapshot();
+            let timeline_hits = collect_search_hits(
+                &snap.project,
+                snap.settings.chat_delay_ms,
+                "boss",
+                "all",
+                None,
+                None,
+            );
+            assert_eq!(timeline_hits.len(), core_page.hits.len());
+            for (tl, core) in timeline_hits.iter().zip(&core_page.hits) {
+                assert_eq!(tl.id, core.id);
+                assert_eq!(tl.source, core.source);
+                assert_eq!(tl.time_ms, core.time_ms);
+            }
+        }
+
+        // Verify live timeline rendering, full-query count (520 > 200 page), clicking seeks,
+        // transient separation from saved markers, and clearing/project switch cleanup.
+        let mut rt = timeline_runtime(project.clone(), 1480.0);
+        let initial_markers = rt.state.snapshot.project.markers.len();
+        assert!(!rt.state.snapshot.dirty);
+        assert!(rt.find("timeline-search-hit-0").is_none());
+
+        rt.state.search = TextEdit::new("boss");
+        rt.state
+            .timeline_index
+            .sync_search(&rt.state.snapshot, "boss", rt.state.source_filter);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+
+        let status = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-search-status"))
+            .and_then(|el| el.text)
+            .expect("search status missing");
+        assert_eq!(status, "520 HITS / ALL");
+        assert!(
+            rt.find("timeline-search-hit-0").is_some(),
+            "search hit pins should render"
+        );
+        // Transient search markers must not touch saved markers or dirty flag.
+        assert_eq!(rt.state.snapshot.project.markers.len(), initial_markers);
+        assert!(!rt.state.snapshot.dirty);
+
+        // Clicking a search hit seeks to its exact timestamp.
+        rt.state.seek(0);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        let first_hit_ms = collect_search_hits(&project, 0, "boss", "all", None, None)[0].time_ms;
+        click_key(&mut rt, "timeline-search-hit-0");
+        assert_eq!(
+            rt.state.engine.snapshot().transport.position_ms,
+            first_hit_ms
+        );
+
+        // Bounded density even on 100k matching hits.
+        let dense_project = synthetic_4h_demo_project();
+        let dense_hits = collect_search_hits(&dense_project, 0, "a", "all", None, None);
+        assert!(dense_hits.len() > 10_000);
+        let summarized =
+            summarize_visible_search_hits(&dense_hits, true, 0, dense_project.duration_ms, 1320.0);
+        assert!(summarized.columns.len() <= 1320);
+        assert!(summarized.clusters.len() <= 200);
+
+        // Clearing query removes transient hits immediately.
+        rt.state.search = TextEdit::new("");
+        rt.state
+            .timeline_index
+            .sync_search(&rt.state.snapshot, "", rt.state.source_filter);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        assert!(rt.find("timeline-search-hit-0").is_none());
+        let cleared_status = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-search-status"))
+            .and_then(|el| el.text)
+            .unwrap();
+        assert_eq!(cleared_status, "INACTIVE");
+
+        // Switching to a new project updates search hits for the new project.
+        rt.state.search = TextEdit::new("boss");
+        let empty_project = Project {
+            id: "fresh-empty-proj".into(),
+            duration_ms: 60_000,
+            ..Project::default()
+        };
+        rt.state.dispatch(json!({
+            "command": "import_project",
+            "project": empty_project,
+            "discard_unsaved": true
+        }));
+        rt.state
+            .timeline_index
+            .sync_search(&rt.state.snapshot, "boss", rt.state.source_filter);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+        assert!(rt.find("timeline-search-hit-0").is_none());
+        let new_status = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-search-status"))
+            .and_then(|el| el.text)
+            .unwrap();
+        assert_eq!(new_status, "0 HITS / ALL");
+    }
+
+    #[test]
+    fn audio_events_lane_distinguishes_real_model_demo_imported_and_missing_data() {
+        // 1. Real YAMNet model provenance.
+        let real_project = Project {
+            id: "real-yamnet".into(),
+            duration_ms: 120_000,
+            is_demo: false,
+            classifications_provenance: Some(Provenance {
+                model_id: "google/yamnet/1".into(),
+                runtime: "tensorflow/2.18.0".into(),
+                timestamp_granularity: "frame".into(),
+                ..Provenance::default()
+            }),
+            classifications: vec![
+                ClassificationBand {
+                    id: "b1".into(),
+                    start_ms: 0,
+                    end_ms: 40_000,
+                    class_name: "Speech".into(),
+                    confidence: 0.91,
+                    class_id: Some(0),
+                },
+                ClassificationBand {
+                    id: "b2".into(),
+                    start_ms: 40_000,
+                    end_ms: 80_000,
+                    class_name: "Laughter".into(),
+                    confidence: 0.87,
+                    class_id: Some(13),
+                },
+            ],
+            ..Project::default()
+        };
+        assert_eq!(
+            audio_class_provenance(&real_project),
+            AudioClassProvenance::Model {
+                model_id: "google/yamnet/1".into(),
+                runtime: "tensorflow/2.18.0".into()
+            }
+        );
+        let rt_real = timeline_runtime(real_project, 1480.0);
+        let wave_rect = rt_real.presented("timeline-waveform").unwrap().0;
+        let events_rect = rt_real.presented("timeline-audio-events").unwrap().0;
+        assert!(
+            events_rect[1] >= wave_rect[1] + wave_rect[3] - 0.5,
+            "Audio events lane must sit below waveform without obscuring peaks"
+        );
+        let prov_el = rt_real
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-provenance"))
+            .unwrap();
+        assert_eq!(prov_el.text.as_deref(), Some("MODEL / YAMNET"));
+        assert!(
+            prov_el
+                .help
+                .as_deref()
+                .unwrap_or("")
+                .contains("google/yamnet/1")
+        );
+        // Wide runs expose readable inline class label + confidence.
+        let all_text: String = rt_real
+            .elements()
+            .into_iter()
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("Speech 91%"),
+            "missing inline Speech label"
+        );
+        assert!(
+            all_text.contains("Laughter 87%"),
+            "missing inline Laughter label"
+        );
+
+        // 2. Synthetic demo data never claims model inference.
+        let demo = Engine::demo().snapshot().project;
+        assert_eq!(audio_class_provenance(&demo), AudioClassProvenance::Demo);
+        let rt_demo = timeline_runtime(demo, 1480.0);
+        let demo_prov = rt_demo
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-provenance"))
+            .unwrap();
+        assert_eq!(demo_prov.text.as_deref(), Some("SYNTHETIC DEMO"));
+        assert!(
+            demo_prov
+                .help
+                .as_deref()
+                .unwrap_or("")
+                .contains("no model inference")
+        );
+
+        // 3. Unattributed imported classifications do not claim YAMNet inference.
+        let unattributed = Project {
+            id: "unattributed".into(),
+            duration_ms: 60_000,
+            is_demo: false,
+            classifications_provenance: None,
+            classifications: vec![ClassificationBand {
+                id: "u1".into(),
+                start_ms: 0,
+                end_ms: 20_000,
+                class_name: "Cheering".into(),
+                confidence: 0.75,
+                class_id: None,
+            }],
+            ..Project::default()
+        };
+        assert_eq!(
+            audio_class_provenance(&unattributed),
+            AudioClassProvenance::ImportedUnattributed
+        );
+
+        // 4. Missing classifications render clear unavailable state.
+        let missing = Project {
+            id: "no-classes".into(),
+            duration_ms: 60_000,
+            ..Project::default()
+        };
+        assert_eq!(
+            audio_class_provenance(&missing),
+            AudioClassProvenance::Missing
+        );
+        let rt_missing = timeline_runtime(missing, 1480.0);
+        let missing_prov = rt_missing
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("timeline-audio-events-provenance"))
+            .unwrap();
+        assert_eq!(missing_prov.text.as_deref(), Some("UNAVAILABLE"));
+        assert!(rt_missing.find("timeline-audio-events-status").is_some());
+    }
+
+    #[test]
+    fn markers_lane_renders_point_range_and_empty_label_markers_and_validates_hex_color() {
+        // Marker colors accept full six-digit hex values.
+        assert!(parse_hex_rgb("#71ded5").is_some());
+        assert!(parse_hex_rgb("#AABBCC").is_some());
+        assert!(parse_hex_rgb("71ded5").is_none());
+        assert!(parse_hex_rgb("#abc").is_none());
+        assert!(parse_hex_rgb("#zzzzzz").is_none());
+        assert_eq!(resolve_marker_color(None), c(AMBER));
+        assert_eq!(resolve_marker_color(Some("invalid")), c(AMBER));
+        assert_eq!(resolve_marker_color(Some("#71ded5")), c("#71ded5"));
+
+        // Inject point marker, empty-label point marker, and range marker directly into snapshot
+        // to test point and range marker visibility.
+        let project = Project {
+            id: "markers-contract".into(),
+            duration_ms: 100_000,
+            markers: vec![Marker {
+                id: "range-1".into(),
+                start_ms: 10_000,
+                end_ms: 25_000,
+                label: "Saved range".into(),
+                color: Some("#71DED5".into()),
+            }],
+            ..Project::default()
+        };
+        let mut rt = timeline_runtime(project, 1480.0);
+        rt.state.snapshot.project.markers.push(Marker {
+            id: "point-labeled".into(),
+            start_ms: 50_000,
+            end_ms: 50_000,
+            label: "Beat drop".into(),
+            color: None,
+        });
+        rt.state.snapshot.project.markers.push(Marker {
+            id: "point-empty".into(),
+            start_ms: 80_000,
+            end_ms: 80_000,
+            label: String::new(),
+            color: None,
+        });
+        rt.state.snapshot.project.markers.push(Marker {
+            id: "range-empty".into(),
+            start_ms: 85_000,
+            end_ms: 95_000,
+            label: String::new(),
+            color: None,
+        });
+        rt.state.snapshot.project_revision = rt.state.snapshot.project_revision.wrapping_add(1);
+        rt.invalidate();
+        rt.frame(1.0 / 30.0);
+
+        let all_text: String = rt
+            .elements()
+            .into_iter()
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("Markers"));
+        assert!(all_text.contains("M / I-O"));
+        assert!(!all_text.contains("Clip candidates"));
+
+        for key in [
+            "timeline-marker-range-1",
+            "timeline-marker-point-labeled",
+            "timeline-marker-point-empty",
+            "timeline-marker-range-empty",
+        ] {
+            assert!(rt.find(key).is_some(), "Marker {key} must be visible");
+        }
+
+        // Clicking a marker seeks via State::seek_marker (playhead starts at 0).
+        assert_eq!(rt.state.engine.snapshot().transport.position_ms, 0);
+        click_key(&mut rt, "timeline-marker-point-labeled");
+        assert_eq!(rt.state.engine.snapshot().transport.position_ms, 50_000);
+    }
+
+    #[test]
+    fn all_timeline_seek_surfaces_and_controls_keep_timeline_prefixed_focus() {
+        let mut project = Engine::demo().snapshot().project;
+        project.duration_ms = 720_000;
+        let state = make_state(project);
+        let mut rt = Runtime::new(
+            state,
+            super::super::super::view,
+            (1480.0, 940.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(super::super::super::poll);
+        rt.on_key = Some(super::super::super::on_key);
+        rt.frame(0.0);
+
+        // Activate search so search hit pins exist too.
+        rt.state.search = TextEdit::new("duck");
+        rt.frame(0.016);
+
+        let mut keys_to_test: Vec<String> =
+            SEEK_SURFACE_KEYS.iter().map(|k| (*k).to_string()).collect();
+        keys_to_test.push("timeline-navigator".to_string());
+        keys_to_test.push("timeline-marker-demo-marker-duck".to_string());
+        keys_to_test.push("timeline-search-hit-0".to_string());
+
+        let focused_info = |rt: &mut Runtime<State>| -> (Option<String>, bool) {
+            let mut key = None;
+            let mut within = false;
+            rt.update(|_, tx| {
+                key = tx.focused().map(str::to_owned);
+                within = tx.focus_within("timeline");
+            });
+            (key, within)
+        };
+
+        for key in &keys_to_test {
+            // Focus the search box first, then click the timeline surface.
+            rt.update(|_, tx| tx.focus("source-search", true));
+            rt.frame(0.016);
+            assert_eq!(focused_info(&mut rt).0.as_deref(), Some("source-search"));
+
+            click_key(&mut rt, key);
+            let (focused, within_timeline) = focused_info(&mut rt);
+            let focused = focused.unwrap_or_else(|| panic!("Clicking {key} dropped focus"));
+            assert!(
+                focused.starts_with("timeline"),
+                "Clicking {key} must keep focus on a timeline-prefixed key, got {focused:?}"
+            );
+            assert!(
+                within_timeline,
+                "Clicking {key} must keep focus within timeline container"
+            );
+        }
     }
 
     /// Build a representative synthetic 4-hour VOD project (14,400,000 ms).
@@ -1740,6 +2794,7 @@ mod tests {
                 start_ms,
                 end_ms: (start_ms + 25_000).min(DURATION_MS),
                 label: format!("Candidate #{i}"),
+                color: None,
             });
         }
         for i in 0..480u64 {
@@ -1856,7 +2911,7 @@ mod tests {
             let mut rt = Runtime::new(
                 make_state(project.clone()),
                 |s: &State, cx: &mut Cx<State>| super::super::view(s, cx.window_size().0),
-                (1480.0, 310.0),
+                (1480.0, TIMELINE_HEIGHT),
                 Env::new(true, 1.0),
             );
             measure_warm_frames("timeline_only_full_4h", &mut rt, 100_000, 30);
@@ -2014,7 +3069,7 @@ mod tests {
             let mut rt = Runtime::new(
                 make_state(project.clone()),
                 |s: &State, cx: &mut Cx<State>| super::super::view(s, cx.window_size().0),
-                (1480.0, 310.0),
+                (1480.0, TIMELINE_HEIGHT),
                 Env::new(true, 1.0),
             );
             measure_cold_viewports("timeline_only_full_4h_cold_pan", &mut rt, &full_4h_pan);

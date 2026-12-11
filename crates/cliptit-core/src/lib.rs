@@ -4,6 +4,7 @@ mod api;
 mod demo;
 mod engine;
 mod error;
+mod frame_timing;
 mod install;
 mod jobs;
 mod model;
@@ -15,8 +16,8 @@ mod workflow;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
 pub use engine::{
-    Command, Engine, EngineStatus, SearchHit, SearchPage, SearchSource, Snapshot, Timeline,
-    Transport,
+    Command, DEFAULT_FRAME_RATE, Engine, EngineStatus, FrameStepTiming, SearchHit, SearchPage,
+    SearchSource, Snapshot, Timeline, Transport, step_frame_position,
 };
 pub use error::{CoreError, ErrorCode};
 pub use install::DependencyFeature;
@@ -29,6 +30,7 @@ pub use models::{
 };
 pub use persistence::{Settings, default_settings_path};
 pub use recovery::{RECOVERY_FORMAT_VERSION, RecoveredArtifact, RecoveryEntry, RecoveryStatus};
+pub use setup::{BoundedCommandOutcome, run_bounded_command};
 pub use workflow::{
     DownloadState, Preparation, PreparationStageState, PreparationStatus, PrepareOptions,
     PrepareStage, StageStatus,

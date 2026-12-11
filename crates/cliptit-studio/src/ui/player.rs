@@ -26,6 +26,11 @@ pub(super) struct Preview {
     pending_seek: Option<u64>,
     prime: Prime,
     error: Option<String>,
+    /// Reverse playback drives the decoder with seeks from the core clock,
+    /// because the native player ignores negative rates.
+    reverse: bool,
+    /// The last source time sent to the decoder during reverse playback.
+    reverse_shown: Option<u64>,
 }
 
 impl Default for Preview {
@@ -36,6 +41,8 @@ impl Default for Preview {
             pending_seek: None,
             prime: Prime::Idle,
             error: None,
+            reverse: false,
+            reverse_shown: None,
         }
     }
 }
@@ -51,7 +58,8 @@ impl Preview {
 }
 
 pub(super) fn wake_interval(s: &State) -> Duration {
-    if s.preview.is_priming() {
+    // A frame step that waits for decoded timestamps lands from a core worker.
+    if s.preview.is_priming() || s.snapshot.transport.frame_step_pending != 0 {
         PRIME_POLL_INTERVAL
     } else if s.snapshot.transport.playing {
         Duration::from_millis(33)
@@ -71,10 +79,13 @@ pub(super) fn sync(s: &mut State) -> bool {
         s.preview.last_seek_revision = u64::MAX;
         s.preview.pending_seek = None;
         s.preview.prime = Prime::Idle;
+        s.preview.reverse = false;
+        s.preview.reverse_shown = None;
         s.player = s.preview.path.clone().map(|path| open_player(&path, s));
         changed = true;
     }
-    let external_clock = s.player.is_some();
+    // The core clock runs reverse playback; the decoder follows with seeks.
+    let external_clock = s.player.is_some() && s.snapshot.transport.rate >= 0.0;
     if s.snapshot.transport.external_clock != external_clock {
         s.dispatch(json!({"command":"set_transport_clock","external":external_clock}));
         changed = true;
@@ -106,11 +117,33 @@ pub(super) fn sync(s: &mut State) -> bool {
         s.preview.error = None;
         changed = true;
     }
+    changed |= sync_frame_rate(s, &player);
     if handle_priming(s, &player) {
         return true;
     }
     sync_transport(s, &player);
     changed
+}
+
+/// Report the decoder's nominal frame rate to the core. Media frame steps use
+/// decoded timestamps and fall back to this rate only when those are unavailable.
+fn sync_frame_rate(s: &mut State, player: &Player) -> bool {
+    let Some(frame_rate) = player
+        .frame_duration()
+        .map(|seconds| 1.0 / seconds)
+        .filter(|fps| fps.is_finite() && (1.0..=1_000.0).contains(fps))
+    else {
+        return false;
+    };
+    if s.snapshot
+        .transport
+        .frame_rate
+        .is_some_and(|known| (known - frame_rate).abs() < 1e-6)
+    {
+        return false;
+    }
+    s.dispatch(json!({"command":"set_frame_rate","frame_rate":frame_rate}));
+    true
 }
 
 fn open_player(path: &str, s: &mut State) -> Player {
@@ -226,7 +259,37 @@ fn seek_position_reached(player_ms: u64, target_ms: u64, rate: f64, playing: boo
     playing && player_ms >= target_ms
 }
 
+/// Show the core position during reverse playback. One exact seek runs at a
+/// time, so the picture updates as fast as the decoder can seek.
+fn sync_reverse(s: &mut State, player: &Player) {
+    let transport = &s.snapshot.transport;
+    s.preview.reverse = true;
+    s.preview.pending_seek = None;
+    s.preview.last_seek_revision = transport.seek_revision;
+    if player.is_playing() {
+        player.pause();
+    }
+    let target = transport.position_ms;
+    if !player.is_seeking() && s.preview.reverse_shown != Some(target) {
+        player.seek(target as f64 / 1000.0);
+        s.preview.reverse_shown = Some(target);
+    }
+}
+
 fn sync_transport(s: &mut State, player: &Player) {
+    if s.snapshot.transport.rate < 0.0 {
+        sync_reverse(s, player);
+        return;
+    }
+    if s.preview.reverse {
+        // Leave reverse on the exact core frame before the decoder clock resumes.
+        s.preview.reverse = false;
+        s.preview.reverse_shown = None;
+        let target = s.snapshot.transport.position_ms;
+        player.seek(target as f64 / 1000.0);
+        s.preview.last_seek_revision = s.snapshot.transport.seek_revision;
+        s.preview.pending_seek = Some(target);
+    }
     let transport = &s.snapshot.transport;
     let new_seek = s.preview.last_seek_revision != transport.seek_revision;
     if new_seek {
@@ -359,6 +422,19 @@ mod tests {
         assert_eq!(state.preview.pending_seek, Some(12_345));
         assert_eq!(state.preview.last_seek_revision, 7);
         assert_eq!(state.snapshot.transport.position_ms, 12_345);
+    }
+
+    #[test]
+    fn pending_frame_steps_poll_fast_until_the_core_moves_the_playhead() {
+        let mut state = State::from_boot(Boot {
+            engine: Engine::demo(),
+            server: None,
+            settings_path: PathBuf::from("unused-preview-step-settings.json"),
+            startup_error: None,
+        });
+        assert_eq!(wake_interval(&state), Duration::from_millis(120));
+        state.snapshot.transport.frame_step_pending = 1;
+        assert_eq!(wake_interval(&state), PRIME_POLL_INTERVAL);
     }
 
     #[test]

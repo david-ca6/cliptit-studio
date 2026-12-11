@@ -199,7 +199,7 @@ pub(crate) fn default_search_dirs() -> Vec<PathBuf> {
     unique
 }
 
-fn find_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let file = if cfg!(windows) {
         format!("{name}.exe")
     } else {

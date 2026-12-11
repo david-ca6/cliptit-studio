@@ -1,8 +1,10 @@
 mod dialogs;
+mod markers;
 mod player;
 mod source_table;
 mod sources;
 mod timeline;
+mod transport_keys;
 mod workspace;
 
 use cliptit_core::{ApiServer, CoreError, Engine, ErrorCode, RecoveryEntry, Snapshot, format_time};
@@ -186,6 +188,8 @@ enum Dialog {
     Import,
     Settings,
     Setup,
+    /// Marker text and color editor. `State::marker_draft` holds the marker.
+    Marker,
 }
 
 /// A decision the user must make before the core runs a destructive action.
@@ -368,6 +372,7 @@ struct State {
     source_filter: &'static str,
     source_table: source_table::SourceTable,
     timeline_index: timeline::TimelineIndex,
+    thumbnails: timeline::ThumbnailStrip,
     dialog: Option<Dialog>,
     input: TextEdit,
     model_path: TextEdit,
@@ -386,8 +391,15 @@ struct State {
     error: Option<String>,
     notice: String,
     last_follow_key: String,
-    last_project: String,
+    last_project_generation: u64,
     marker_in: Option<u64>,
+    /// The marker the marker editor creates or changes.
+    marker_draft: Option<markers::MarkerDraft>,
+    marker_text: TextEdit,
+    /// Held arrow and J/L shuttle state for timeline shortcuts.
+    keys: transport_keys::TransportKeys,
+    /// The timeline received its startup focus.
+    timeline_focused_once: bool,
     confirm: Option<Confirm>,
     /// The user chose to quit without saving. Do not keep recovery data.
     discard_on_quit: bool,
@@ -398,6 +410,7 @@ impl State {
         let snapshot = boot.engine.snapshot();
         let source_table = source_table::SourceTable::new(&snapshot);
         let timeline_index = timeline::TimelineIndex::new(&snapshot);
+        let thumbnails = timeline::ThumbnailStrip::new(&snapshot);
         let mut error = boot.startup_error;
         let recoverable = match boot.engine.recovery_entries() {
             Ok(entries) => entries
@@ -411,7 +424,7 @@ impl State {
         };
         Self {
             saved_settings: snapshot.settings.clone(),
-            last_project: snapshot.project.id.clone(),
+            last_project_generation: snapshot.project_generation,
             engine: boot.engine,
             snapshot,
             server: boot.server,
@@ -426,6 +439,7 @@ impl State {
             source_filter: "all",
             source_table,
             timeline_index,
+            thumbnails,
             dialog: None,
             input: TextEdit::new(""),
             model_path: TextEdit::new(""),
@@ -443,6 +457,10 @@ impl State {
             notice: "SOURCE WORKSPACE / All times are source-relative".into(),
             last_follow_key: String::new(),
             marker_in: None,
+            marker_draft: None,
+            marker_text: TextEdit::new(""),
+            keys: transport_keys::TransportKeys::default(),
+            timeline_focused_once: false,
             confirm: (!recoverable.is_empty()).then_some(Confirm::Recover(recoverable)),
             discard_on_quit: false,
         }
@@ -632,6 +650,7 @@ impl State {
             self.snapshot.settings = status.settings;
             self.snapshot.jobs = status.jobs;
             self.snapshot.revision = status.revision;
+            self.snapshot.project_generation = status.project_generation;
             self.snapshot.project_path = status.project_path;
             self.snapshot.dirty = status.dirty;
             self.snapshot.recovery = status.recovery;
@@ -641,9 +660,26 @@ impl State {
             self.last_follow_key.clear();
         }
         self.timeline_index.sync(&self.snapshot);
+        self.thumbnails.reset_if_source_changed(&self.snapshot);
     }
     fn seek(&mut self, position_ms: u64) {
         self.dispatch(json!({"command":"seek", "position_ms":position_ms.min(self.snapshot.project.duration_ms)}));
+    }
+    /// Seek to a saved marker by stable ID via the shared core command layer.
+    fn seek_marker(&mut self, marker_id: &str) {
+        if let Some(marker) = self
+            .snapshot
+            .project
+            .markers
+            .iter()
+            .find(|marker| marker.id == marker_id)
+        {
+            self.seek(marker.start_ms);
+        }
+    }
+    /// Open the editor for a saved marker by stable ID.
+    fn edit_marker(&mut self, marker_id: &str, tx: &mut Tx) {
+        markers::open_edit(self, marker_id, tx);
     }
     fn toggle_api(&mut self) {
         if self.server.take().is_some() {
@@ -671,24 +707,22 @@ impl State {
         );
         self.last_follow_key.clear();
     }
-    fn mark(&mut self) {
+    /// Close the I/O range: select it and add an unlabeled range marker.
+    fn mark_range(&mut self) {
         let now = self.snapshot.transport.position_ms;
-        if let Some(start) = self.marker_in.take() {
-            let (start, end) = (
-                start.min(now),
-                start.max(now).min(self.snapshot.project.duration_ms),
-            );
-            if start < end {
-                self.dispatch(json!({"command":"select_range","start_ms":start,"end_ms":end}));
-                self.dispatch(json!({"command":"add_marker", "start_ms":start, "end_ms":end, "label":"Clip candidate"}));
-            }
+        let Some(start) = self.marker_in.take() else {
+            self.notice = "Press I to set an in point first, or M for a point marker.".into();
+            return;
+        };
+        let (start, end) = (
+            start.min(now),
+            start.max(now).min(self.snapshot.project.duration_ms),
+        );
+        if start < end {
+            self.dispatch(json!({"command":"select_range","start_ms":start,"end_ms":end}));
+            self.dispatch(json!({"command":"add_marker", "start_ms":start, "end_ms":end}));
         } else {
-            let end = now
-                .saturating_add(15_000)
-                .min(self.snapshot.project.duration_ms);
-            if end > now {
-                self.dispatch(json!({"command":"add_marker", "start_ms":now,"end_ms":end,"label":"Clip candidate"}));
-            }
+            self.notice = "The range is empty. Move the playhead, then press O.".into();
         }
     }
 }
@@ -708,15 +742,32 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         || previous_time != s.snapshot.transport.position_ms;
     changed |= s.poll_setup_check();
     changed |= s.poll_dependency_install();
-    if s.last_project != s.snapshot.project.id {
-        s.last_project = s.snapshot.project.id.clone();
+    if s.last_project_generation != s.snapshot.project_generation {
+        s.last_project_generation = s.snapshot.project_generation;
         s.marker_in = None;
+        transport_keys::release(s);
+        markers::close(s);
         s.searched.clear();
         s.last_follow_key.clear();
     }
+    if !s.timeline_focused_once {
+        // Start with the timeline selected so transport shortcuts work at once.
+        s.timeline_focused_once = true;
+        if tx.focused().is_none() && s.dialog.is_none() && s.confirm.is_none() {
+            tx.focus(transport_keys::TIMELINE_FOCUS_KEY, false);
+        }
+    }
+    let hold_wait = transport_keys::tick(s, std::time::Instant::now());
     changed |= player::sync(s);
-    tx.wake_after(player::wake_interval(s));
+    changed |= s.thumbnails.sync(&s.snapshot, s.waker.as_ref());
+    let wake = match s.thumbnails.wake_interval() {
+        Some(thumb_wake) => player::wake_interval(s).min(thumb_wake),
+        None => player::wake_interval(s),
+    };
+    tx.wake_after(hold_wait.map_or(wake, |wait| wait.min(wake)));
     changed |= sources::sync_search(s, tx);
+    s.timeline_index
+        .sync_search(&s.snapshot, &s.search.text, s.source_filter);
     if s.snapshot.settings != s.saved_settings {
         let permanent_changed =
             s.snapshot.settings.scripting_api_enabled != s.saved_settings.scripting_api_enabled;
@@ -796,31 +847,11 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return false;
     }
+    // Transport and marker shortcuts belong to the focused timeline
+    // (`transport_keys`). The window only handles Escape.
     match &event.key {
-        Key::Text(value) if value == " " => s.dispatch(json!({"command":"toggle_play"})),
-        Key::Left => s.seek(
-            s.snapshot
-                .transport
-                .position_ms
-                .saturating_sub(if event.mods.shift { 30_000 } else { 5_000 }),
-        ),
-        Key::Right => s.seek(
-            s.snapshot
-                .transport
-                .position_ms
-                .saturating_add(if event.mods.shift { 30_000 } else { 5_000 }),
-        ),
-        Key::Home => s.seek(0),
-        Key::End => s.seek(s.snapshot.project.duration_ms),
-        Key::Text(value) if value.eq_ignore_ascii_case("m") => s.mark(),
-        Key::Text(value) if value.eq_ignore_ascii_case("i") => {
-            s.marker_in = Some(s.snapshot.transport.position_ms);
-            s.notice = "In point set. Press O to mark the range.".into();
-        }
-        Key::Text(value) if value.eq_ignore_ascii_case("o") => s.mark(),
-        Key::Text(value) if value == "+" || value == "=" => timeline::zoom(s, 0.5),
-        Key::Text(value) if value == "-" => timeline::zoom(s, 2.0),
         Key::Escape => {
+            markers::close(s);
             s.dialog = None;
             s.error = None;
         }
@@ -836,12 +867,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let right = if width > 1300.0 { 236.0 } else { 208.0 };
     // Give source text about half the wide layout while preserving a usable monitor.
     let left = (width * 0.47).min(width - right - 480.0).max(360.0);
-    let main_h = (height - 52.0 - 310.0 - 26.0).max(250.0);
+    let main_h = (height - 52.0 - timeline::TIMELINE_HEIGHT - 26.0).max(250.0);
     let mut root = col()
         .key("workspace")
         .w_full()
         .h_full()
         .fill(c(BG))
+        // A held arrow must not keep playing after the window loses focus.
+        .on_window_focus(|s: &mut State, focused, _| {
+            if !focused {
+                transport_keys::release(s);
+            }
+        })
         .child(workspace::topbar(s, width))
         .child(
             row()
@@ -852,7 +889,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(workspace::viewer(s, width - left - right, main_h))
                 .child(workspace::inspector(s, right, main_h)),
         )
-        .child(timeline::view(s, width))
+        .child(transport_keys::wrap(timeline::view(s, width)))
         .child({
             let status_text = s
                 .error
@@ -885,7 +922,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .grow(1.0)
                     .min_w(0.0),
                 )
-                .child(mono("SPACE play   I / O range   M mark   +/- zoom", 9.0, MUTED).truncate())
+                .child(
+                    mono(
+                        "TIMELINE: SPACE/K play   J/L shuttle   </> frame   M marker   I/O range   +/- zoom",
+                        9.0,
+                        MUTED,
+                    )
+                    .truncate(),
+                )
         });
     if let Some(dialog) = s.dialog {
         root = root.child(dialogs::view(s, dialog, width, height));
@@ -938,6 +982,7 @@ fn on_quit(s: &mut State, _: &mut Tx) {
     // Cancel and join running setup workers so their helper groups stop with the app.
     s.setup_check = None;
     s.dependency_install = None;
+    s.thumbnails.shutdown();
     let result = if s.discard_on_quit {
         s.engine.discard_session_recovery()
     } else {
@@ -1217,7 +1262,7 @@ mod tests {
     #[test]
     fn timeline_scrub_and_api_seek_share_the_playhead() {
         let mut rt = runtime(1480.0, 940.0);
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         let expected = rt.state.snapshot.project.duration_ms / 2;
         assert!(
             rt.state
@@ -1249,8 +1294,325 @@ mod tests {
         assert_eq!(rt.state.snapshot.transport.position_ms, expected);
         let before = rt.state.snapshot.project.markers.len();
         click(&mut rt, "add-marker");
-        assert_eq!(rt.state.engine.snapshot().project.markers.len(), before + 1);
+        assert!(rt.state.dialog == Some(Dialog::Marker));
+        click(&mut rt, "marker-save");
+        assert!(rt.state.dialog.is_none());
+        let markers = rt.state.engine.snapshot().project.markers;
+        assert_eq!(markers.len(), before + 1);
+        let added = markers.last().unwrap();
+        assert!(added.is_point());
+        assert_eq!(added.start_ms, expected);
+        assert_eq!(added.label, "");
+        assert_eq!(added.color, None);
     }
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    fn release_key(rt: &mut Runtime<State>, key: Key) {
+        rt.key_up(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    fn focus(rt: &mut Runtime<State>, key: &'static str) {
+        rt.update(move |_, tx| tx.focus(key, false));
+        rt.frame(0.016);
+    }
+    fn transport(rt: &Runtime<State>) -> cliptit_core::Transport {
+        rt.state.engine.snapshot().transport
+    }
+
+    #[test]
+    fn timeline_owns_transport_shortcuts_and_text_fields_keep_keys() {
+        let mut rt = runtime(1480.0, 940.0);
+        // Startup selects the timeline.
+        rt.update(|_, tx| assert_ne!(tx.focused(), Some("source-search")));
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(transport(&rt).playing);
+        press(&mut rt, Key::Text("k".into()));
+        assert!(!transport(&rt).playing);
+        // A text field keeps Space and letters.
+        focus(&mut rt, "source-search");
+        press(&mut rt, Key::Text(" ".into()));
+        press(&mut rt, Key::Text("l".into()));
+        press(&mut rt, Key::Text("m".into()));
+        assert!(!transport(&rt).playing);
+        assert!(rt.state.dialog.is_none());
+        // Nothing focused: no transport shortcut either.
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.016);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!transport(&rt).playing);
+        // Clicking the timeline selects it again.
+        let (x, y) = rt.find(transport_keys::TIMELINE_FOCUS_KEY).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.update(|_, tx| assert_ne!(tx.focused(), Some("source-search")));
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(transport(&rt).playing);
+    }
+
+    #[test]
+    fn arrow_taps_step_frames_and_holds_play_at_half_speed() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.seek(10_000);
+        rt.frame(0.016);
+        // Default 30 fps until the decoder reports a rate.
+        press(&mut rt, Key::Right);
+        assert_eq!(transport(&rt).position_ms, 10_034);
+        release_key(&mut rt, Key::Right);
+        assert!(!rt.state.keys.hold_active());
+        press(&mut rt, Key::Left);
+        assert_eq!(transport(&rt).position_ms, 10_000);
+        release_key(&mut rt, Key::Left);
+        rt.state
+            .dispatch(json!({"command":"set_frame_rate","frame_rate":25.0}));
+        press(&mut rt, Key::Left);
+        assert_eq!(transport(&rt).position_ms, 9_960);
+
+        // Holding Left turns into reverse half-speed playback.
+        let pressed = std::time::Instant::now();
+        rt.state.keys = transport_keys::TransportKeys::default();
+        transport_keys::press_arrow(&mut rt.state, -1, pressed);
+        assert!(transport_keys::tick(&mut rt.state, pressed).is_some());
+        assert!(!transport(&rt).playing);
+        transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+        let held = transport(&rt);
+        assert!(held.playing);
+        assert_eq!(held.rate, -0.5);
+        release_key(&mut rt, Key::Left);
+        let released = transport(&rt);
+        assert!(!released.playing);
+        assert_eq!(released.rate, 1.0);
+
+        // Window deactivation ends a held press.
+        let pressed = std::time::Instant::now();
+        transport_keys::press_arrow(&mut rt.state, 1, pressed);
+        transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+        assert!(transport(&rt).playing);
+        rt.window_focus(false);
+        rt.frame(0.016);
+        assert!(!rt.state.keys.hold_active());
+        assert!(!transport(&rt).playing);
+        rt.window_focus(true);
+        rt.frame(0.016);
+
+        // Focus loss ends a held Right press too.
+        let pressed = std::time::Instant::now();
+        transport_keys::press_arrow(&mut rt.state, 1, pressed);
+        transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+        assert_eq!(transport(&rt).rate, 0.5);
+        assert!(transport(&rt).playing);
+        focus(&mut rt, "source-search");
+        assert!(!rt.state.keys.hold_active());
+        assert!(!transport(&rt).playing);
+        assert_eq!(transport(&rt).rate, 1.0);
+    }
+
+    #[test]
+    fn toggling_play_during_arrow_holds_pauses_in_both_directions() {
+        let mut rt = runtime(1480.0, 940.0);
+        for direction in [-1, 1] {
+            for key in [" ", "k"] {
+                rt.state.seek(10_000);
+                let pressed = std::time::Instant::now();
+                transport_keys::press_arrow(&mut rt.state, direction, pressed);
+                transport_keys::tick(&mut rt.state, pressed + transport_keys::HOLD_DELAY);
+                assert!(transport(&rt).playing);
+                press(&mut rt, Key::Text(key.into()));
+                assert!(!transport(&rt).playing, "{key:?} must pause a held arrow");
+                assert!(!rt.state.keys.hold_active());
+                assert_eq!(transport(&rt).rate, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn j_k_l_shuttle_cycles_speeds_and_restores_the_rate() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.seek(60_000);
+        rt.state.dispatch(json!({"command":"set_rate","rate":1.5}));
+        rt.frame(0.016);
+        let mut rates = Vec::new();
+        for _ in 0..5 {
+            press(&mut rt, Key::Text("l".into()));
+            rates.push(transport(&rt).rate);
+        }
+        assert_eq!(rates, [1.0, 2.0, 4.0, 8.0, 1.0]);
+        assert!(transport(&rt).playing);
+        press(&mut rt, Key::Text("j".into()));
+        assert_eq!(transport(&rt).rate, -1.0);
+        press(&mut rt, Key::Text("J".into()));
+        assert_eq!(transport(&rt).rate, -2.0);
+        assert!(transport(&rt).playing);
+        press(&mut rt, Key::Text("k".into()));
+        assert!(!transport(&rt).playing);
+        assert_eq!(transport(&rt).rate, 1.5);
+        // Space after a reverse shuttle plays forward.
+        press(&mut rt, Key::Text("j".into()));
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!transport(&rt).playing);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(transport(&rt).playing);
+        assert_eq!(transport(&rt).rate, 1.5);
+    }
+
+    #[test]
+    fn reverse_playback_runs_on_the_core_clock_with_media_attached() {
+        let mut rt = runtime(1120.0, 760.0);
+        let path = std::env::temp_dir().join(format!(
+            "cliptit-ui-reverse-{}-{}.media",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, b"not real media").unwrap();
+        let mut project = test_project("reverse", 60_000);
+        project.media_path = Some(path.to_string_lossy().into_owned());
+        rt.state
+            .dispatch(json!({"command":"import_project","project":project,"discard_unsaved":true}));
+        rt.frame(0.016);
+        assert!(transport(&rt).external_clock);
+        rt.state.seek(30_000);
+        rt.state.dispatch(json!({"command":"set_rate","rate":-1.0}));
+        rt.state.dispatch(json!({"command":"play"}));
+        rt.frame(0.016);
+        assert!(!transport(&rt).external_clock);
+        std::thread::sleep(Duration::from_millis(40));
+        rt.frame(0.016);
+        assert!(transport(&rt).position_ms < 30_000);
+        rt.state.dispatch(json!({"command":"pause"}));
+        rt.state.dispatch(json!({"command":"set_rate","rate":1.0}));
+        rt.frame(0.016);
+        assert!(transport(&rt).external_clock);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn m_opens_the_marker_editor_and_enter_saves_text_and_color() {
+        let mut rt = runtime(1480.0, 940.0);
+        rt.state.seek(42_123);
+        rt.frame(0.016);
+        let before = rt.state.engine.snapshot().project.markers.len();
+        press(&mut rt, Key::Text("m".into()));
+        assert!(rt.state.dialog == Some(Dialog::Marker));
+        rt.update(|_, tx| assert_eq!(tx.focused(), Some(markers::MARKER_INPUT_KEY)));
+        // Typing into the editor never reaches the timeline.
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!transport(&rt).playing);
+        rt.state.marker_text = TextEdit::new("  Big laugh  ");
+        click(&mut rt, "marker-color-4");
+        focus(&mut rt, markers::MARKER_INPUT_KEY);
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.dialog.is_none());
+        let markers = rt.state.engine.snapshot().project.markers;
+        assert_eq!(markers.len(), before + 1);
+        let added = markers.last().unwrap().clone();
+        assert_eq!((added.start_ms, added.end_ms), (42_123, 42_123));
+        assert_eq!(added.label, "Big laugh");
+        assert_eq!(added.color.as_deref(), Some("#71DED5"));
+
+        // The inspector edits text and color, then deletes.
+        rt.frame(0.016);
+        click(&mut rt, &format!("edit-marker-{}", added.id));
+        assert!(rt.state.dialog == Some(Dialog::Marker));
+        assert_eq!(rt.state.marker_text.text, "Big laugh");
+        rt.state.marker_text = TextEdit::new("");
+        click(&mut rt, "marker-color-0");
+        click(&mut rt, "marker-save");
+        let edited = rt
+            .state
+            .engine
+            .snapshot()
+            .project
+            .markers
+            .into_iter()
+            .find(|marker| marker.id == added.id)
+            .unwrap();
+        assert_eq!(edited.label, "");
+        assert_eq!(edited.color, None);
+        assert_eq!((edited.start_ms, edited.end_ms), (42_123, 42_123));
+        click(&mut rt, &format!("edit-marker-{}", added.id));
+        click(&mut rt, "marker-delete");
+        assert_eq!(rt.state.engine.snapshot().project.markers.len(), before);
+
+        // Escape cancels without a marker, and I then M opens a range.
+        focus(&mut rt, transport_keys::TIMELINE_FOCUS_KEY);
+        press(&mut rt, Key::Text("m".into()));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.engine.snapshot().project.markers.len(), before);
+        focus(&mut rt, transport_keys::TIMELINE_FOCUS_KEY);
+        press(&mut rt, Key::Text("i".into()));
+        rt.state.seek(45_000);
+        rt.frame(0.016);
+        press(&mut rt, Key::Text("m".into()));
+        let draft = rt.state.marker_draft.clone().unwrap();
+        assert_eq!((draft.start_ms, draft.end_ms), (42_123, 45_000));
+        click(&mut rt, "marker-save");
+        let range = rt
+            .state
+            .engine
+            .snapshot()
+            .project
+            .markers
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!((range.start_ms, range.end_ms), (42_123, 45_000));
+    }
+
+    #[test]
+    fn marker_editor_preserves_legacy_text_when_only_color_changes() {
+        for label in ["a\nb".to_owned(), "x".repeat(501)] {
+            let mut project = Engine::demo().snapshot().project;
+            project.markers[0].label = label.clone();
+            let marker_id = project.markers[0].id.clone();
+            let mut rt = runtime_with(Engine::new(project), 1480.0, 940.0);
+            rt.update(move |state, tx| markers::open_edit(state, &marker_id, tx));
+            rt.frame(0.016);
+            click(&mut rt, "marker-color-1");
+            click(&mut rt, "marker-save");
+            let marker = &rt.state.engine.snapshot().project.markers[0];
+            assert_eq!(marker.label, label);
+            assert_eq!(marker.color.as_deref(), Some("#F07167"));
+            assert!(rt.state.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn marker_drafts_cannot_save_or_delete_after_a_same_id_project_reload() {
+        for delete in [false, true] {
+            let mut rt = runtime(1480.0, 940.0);
+            let marker_id = rt.state.snapshot.project.markers[0].id.clone();
+            rt.update(move |state, tx| markers::open_edit(state, &marker_id, tx));
+            rt.frame(0.016);
+            rt.state.marker_text = TextEdit::new("Stale draft");
+            let reloaded = rt.state.engine.snapshot().project;
+            // Replace through the API without giving the UI another poll first.
+            rt.state
+                .engine
+                .execute_json(
+                    json!({"command":"import_project","project":reloaded,"discard_unsaved":true}),
+                )
+                .unwrap();
+            if delete {
+                click(&mut rt, "marker-delete");
+            } else {
+                markers::commit(&mut rt.state);
+            }
+            assert_eq!(rt.state.engine.snapshot().project, reloaded);
+            rt.frame(0.016);
+            assert!(rt.state.marker_draft.is_none());
+            assert!(rt.state.dialog != Some(Dialog::Marker));
+        }
+    }
+
     #[test]
     fn dialogs_block_background_shortcuts_and_dismiss() {
         let mut rt = runtime(1120.0, 760.0);
@@ -1829,7 +2191,7 @@ mod tests {
         let mut rt = runtime(1480.0, 940.0);
         rt.state.marker_in = Some(60_000);
         rt.state.seek(30_000);
-        rt.state.mark();
+        rt.state.mark_range();
         assert_eq!(
             rt.state.snapshot.selection,
             Some(cliptit_core::TimeRange {
@@ -2129,7 +2491,7 @@ mod tests {
         // The editor still renders and takes timeline input while the check runs.
         click(&mut rt, "close-dialog");
         assert!(rt.state.dialog.is_none());
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         let middle = rt.state.snapshot.project.duration_ms / 2;
         assert!(
             rt.state
@@ -2683,7 +3045,7 @@ mod tests {
         // Closing the dialog keeps the editor responsive and does not reopen on completion.
         click(&mut rt, "close-dialog");
         assert!(rt.state.dialog.is_none());
-        click(&mut rt, "waveform");
+        click(&mut rt, "timeline-waveform");
         wait_for_dependency_install(&mut rt);
         assert!(rt.state.dialog.is_none());
         assert!(rt.state.error.is_none());

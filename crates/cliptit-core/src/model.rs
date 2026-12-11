@@ -156,12 +156,66 @@ pub struct TimeRange {
     pub end_ms: u64,
 }
 
+/// A point (`start_ms == end_ms`) or half-open range on the source timeline.
+/// The label may be empty. `color` is `#RRGGBB`; `None` uses the default marker color.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Marker {
     pub id: String,
     pub start_ms: u64,
     pub end_ms: u64,
+    #[serde(default)]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// The longest marker label in characters.
+pub const MAX_MARKER_LABEL_CHARS: usize = 500;
+
+impl Marker {
+    /// True when the marker names one source instant instead of a range.
+    pub fn is_point(&self) -> bool {
+        self.start_ms == self.end_ms
+    }
+}
+
+/// Check marker bounds, label length, and color without touching the project.
+pub fn validate_marker_fields(
+    start_ms: u64,
+    end_ms: u64,
+    label: &str,
+    color: Option<&str>,
+    duration_ms: u64,
+) -> Result<(), CoreError> {
+    if start_ms > end_ms || end_ms > duration_ms {
+        return Err(CoreError::validation(
+            "Marker must have 0 <= start_ms <= end_ms <= duration_ms",
+        ));
+    }
+    if label.chars().count() > MAX_MARKER_LABEL_CHARS {
+        return Err(CoreError::validation(format!(
+            "Marker labels must not exceed {MAX_MARKER_LABEL_CHARS} characters"
+        )));
+    }
+    if label.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(CoreError::validation(
+            "Marker labels must not contain control characters",
+        ));
+    }
+    if let Some(color) = color
+        && !is_hex_color(color)
+    {
+        return Err(CoreError::validation(
+            "Marker color must use the #RRGGBB form",
+        ));
+    }
+    Ok(())
+}
+
+/// True for `#RRGGBB` with hexadecimal digits in either case.
+pub fn is_hex_color(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -718,10 +772,15 @@ impl Project {
         ids.clear();
         for marker in &self.markers {
             unique_id(&mut ids, &marker.id, "Marker")?;
-            validate_range(marker.start_ms, marker.end_ms, self.duration_ms, "Marker")?;
-            if marker.label.trim().is_empty() {
-                return Err(CoreError::validation("Marker labels must not be empty"));
-            }
+            validate_marker_fields(
+                marker.start_ms,
+                marker.end_ms,
+                // Stored version-1 labels predate input length and text limits.
+                // Keep them readable and resavable without changing user data.
+                "",
+                marker.color.as_deref(),
+                self.duration_ms,
+            )?;
         }
         Ok(())
     }
