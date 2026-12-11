@@ -54,9 +54,10 @@ import json,pathlib,sys
 args=dict(zip(sys.argv[1::2],sys.argv[2::2]))
 root=pathlib.Path(__file__).parent
 with open(root/'calls.log','a') as log: log.write('native-asr '+args['--family']+' '+args['--model']+'\n')
+model_id={'parakeet':'parakeet-tdt-0.6b-v3','cohere-transcribe-2':'cohere-transcribe-2.0'}.get(args['--family'],'cohere-transcribe-2.0-nano')
 pathlib.Path(args['--output']).write_text(json.dumps({'format_version':1,'kind':'transcript','source_id':args['--source-id'],
   'data':{'spans':[{'id':'s0','start_ms':0,'end_ms':900,'text':'hello chat','words':[{'text':'hello','start_ms':0,'end_ms':400},{'text':'chat','start_ms':500,'end_ms':900}]}],
-  'provenance':{'model_id':'cohere-transcribe-2.0-nano','runtime':'fake-native','timestamp_granularity':'word'}}}))
+  'provenance':{'model_id':model_id,'runtime':'fake-native','timestamp_granularity':'word'}}}))
 "#;
 
 struct Rig {
@@ -424,6 +425,144 @@ fn source_change_during_preparation_is_stale_and_never_touches_the_new_source() 
 }
 
 #[test]
+fn retry_with_another_model_replaces_the_completed_transcript() {
+    let rig = Rig::new();
+    rig.install_models();
+    let id = rig.prepare(json!({"asr_model":"cohere-transcribe-2.0-nano"}));
+    assert_eq!(rig.wait(&id).status, PreparationStatus::Succeeded);
+    sparse_gguf(
+        &rig.models.join("parakeet.gguf"),
+        "parakeet",
+        "tdt-0.6b-v3",
+        739_508_576,
+    );
+    rig.engine
+        .execute_json(
+            json!({"command":"retry_preparation","id":id,"asr_model":"parakeet-tdt-0.6b-v3"}),
+        )
+        .unwrap();
+    let preparation = rig.wait(&id);
+    assert_eq!(
+        preparation.status,
+        PreparationStatus::Succeeded,
+        "{preparation:#?}"
+    );
+    assert_eq!(
+        stage(&preparation, PrepareStage::Transcript),
+        StageStatus::Succeeded
+    );
+    assert_eq!(
+        rig.engine
+            .snapshot()
+            .project
+            .transcript_provenance
+            .unwrap()
+            .model_id,
+        "parakeet-tdt-0.6b-v3"
+    );
+    assert_eq!(
+        rig.calls()
+            .iter()
+            .filter(|call| call.starts_with("native-asr"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn retry_uses_only_the_permissions_in_its_current_request() {
+    let rig = Rig::new();
+    rig.install_models();
+    // Everything is ready, so these flags do not install or download anything.
+    let id = rig.prepare(
+        json!({"allow_partial":true,"allow_model_download":true,"install_dependencies":true}),
+    );
+    assert_eq!(rig.wait(&id).status, PreparationStatus::Succeeded);
+    fs::write(rig.root.join("gate-doctor"), b"").unwrap();
+    fs::remove_file(rig.root.join("doctor-started")).unwrap();
+    rig.engine
+        .execute_json(json!({"command":"retry_preparation","id":id}))
+        .unwrap();
+    rig.wait_for_file("doctor-started");
+    let current = rig
+        .engine
+        .status()
+        .preparations
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    assert!(!current.options.allow_partial);
+    assert!(!current.options.install_dependencies);
+    assert!(!current.options.allow_model_download);
+    assert!(current.approved_downloads.is_none());
+    rig.release();
+    assert_eq!(rig.wait(&id).status, PreparationStatus::Succeeded);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_during_reuse_drains_jobs_started_by_earlier_stages() {
+    use std::io::Write;
+    let rig = Rig::new();
+    rig.install_models();
+    let first = rig.prepare(json!({}));
+    assert_eq!(rig.wait(&first).status, PreparationStatus::Succeeded);
+    let jobs = rig.engine.status().jobs;
+    let waveform = jobs
+        .iter()
+        .find(|job| job.operation == HelperOperation::Waveform)
+        .unwrap();
+    fs::remove_file(waveform.artifact_path.as_ref().unwrap()).unwrap();
+    fs::write(rig.root.join("gate-waveform"), b"").unwrap();
+    let transcript = jobs
+        .iter()
+        .find(|job| job.operation == HelperOperation::Transcribe)
+        .unwrap();
+    let artifact = PathBuf::from(transcript.artifact_path.as_ref().unwrap());
+    let request_path = artifact.parent().unwrap().join("request.json");
+    let mut request: Value =
+        serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
+    // Exclude this fixture from waveform reuse while retaining its transcript key.
+    request["bucket_ms"] = json!(1);
+    fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+    fs::remove_file(&artifact).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&artifact)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (entered, reached) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = thread::spawn(move || {
+        let mut pipe = fs::File::options().write(true).open(artifact).unwrap();
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut header = br#"{"kind":"transcript","data":{}}"#.to_vec();
+        header.resize(1024, b' ');
+        pipe.write_all(&header).unwrap();
+    });
+    let id = rig.prepare(json!({"discard_unsaved":true}));
+    reached
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reuse scan did not reach its gate");
+    rig.engine
+        .execute_json(json!({"command":"cancel_preparation","id":id}))
+        .unwrap();
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    assert_eq!(rig.wait(&id).status, PreparationStatus::Cancelled);
+    assert!(
+        rig.engine
+            .status()
+            .jobs
+            .iter()
+            .all(|job| !matches!(job.status, JobStatus::Queued | JobStatus::Running))
+    );
+}
+
+#[test]
 fn missing_dependency_with_partial_consent_skips_only_that_stage() {
     let rig = Rig::new();
     rig.install_models();
@@ -449,6 +588,11 @@ fn missing_dependency_with_partial_consent_skips_only_that_stage() {
         StageStatus::Succeeded
     );
     assert!(!rig.calls().iter().any(|call| call == "classify"));
+    // A plain retry asks for setup again instead of inheriting partial consent.
+    rig.engine
+        .execute_json(json!({"command":"retry_preparation","id":id}))
+        .unwrap();
+    assert_eq!(rig.wait(&id).status, PreparationStatus::NeedsSetup);
 }
 
 #[test]

@@ -338,6 +338,25 @@ enum Start {
     Plan,
 }
 
+/// Own analysis workers until they have all reached a terminal state.
+/// Early cancellation or a source error must also cancel and drain them.
+struct AnalysisJobs<'a> {
+    engine: &'a Engine,
+    ids: Vec<String>,
+}
+
+impl Drop for AnalysisJobs<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        for id in &self.ids {
+            let _ = self.engine.cancel_job(id);
+        }
+        self.engine.wait_for_jobs(&self.ids, &AtomicBool::new(true));
+    }
+}
+
 /// Dependency feature, installable group, and the stage that needs it.
 #[derive(Clone, Debug, Default)]
 struct Needs {
@@ -547,23 +566,24 @@ impl Engine {
             });
             let options = &mut preparation.options;
             // A new model choice withdraws download consent given for the old plan.
-            if consent.asr_model.is_some() && consent.asr_model != options.asr_model {
+            let model_changed =
+                consent.asr_model.is_some() && consent.asr_model != options.asr_model;
+            if model_changed {
                 options.asr_model = consent.asr_model.clone();
                 options.allow_model_download = false;
                 preparation.approved_downloads = None;
             }
-            if !plan_only {
-                if consent.allow_model_download {
-                    // Consent covers the downloads the last plan listed.
-                    options.allow_model_download = true;
-                    preparation.approved_downloads = listed;
-                }
-                options.install_dependencies |= consent.install_dependencies;
-                options.allow_partial |= consent.allow_partial;
-            }
+            // Each retry grants only its own permissions. A partial retry
+            // must never repeat installs/downloads approved by an earlier run.
+            options.allow_model_download = !plan_only && consent.allow_model_download;
+            options.install_dependencies = !plan_only && consent.install_dependencies;
+            options.allow_partial = !plan_only && consent.allow_partial;
+            preparation.approved_downloads =
+                options.allow_model_download.then_some(listed).flatten();
             options.discard_unsaved = consent.discard_unsaved;
             for stage in &mut preparation.stages {
-                if !(stage.status.done()
+                if !((stage.status.done()
+                    && !(model_changed && stage.stage == PrepareStage::Transcript))
                     || (resume.is_some() && stage.stage == PrepareStage::Media))
                 {
                     stage.status = StageStatus::Pending;
@@ -1266,6 +1286,10 @@ impl Engine {
         let asr_family = resolved["asr"]["family"].as_str().map(String::from);
         let yamnet_path = resolved["audio_classes"]["path"].as_str().map(String::from);
         let mut running: Vec<(PrepareStage, String)> = Vec::new();
+        let mut owned_jobs = AnalysisJobs {
+            engine: self,
+            ids: Vec::new(),
+        };
         for stage in pending {
             if self.stopped(cancel) {
                 break;
@@ -1361,6 +1385,7 @@ impl Engine {
             match self.start_job_fenced(request, Some(guard.fence())) {
                 Ok(value) => {
                     let job_id = value["job_id"].as_str().unwrap_or_default().to_string();
+                    owned_jobs.ids.push(job_id.clone());
                     self.update_preparation(id, |preparation| {
                         let state = preparation.stage_mut(stage);
                         state.status = StageStatus::Running;
@@ -1376,9 +1401,6 @@ impl Engine {
                 }
                 Err(error) if error.code == ErrorCode::Conflict && !self.guard_holds(guard) => {
                     self.fail_stage(id, stage, StageStatus::Failed, error.clone());
-                    for (_, job_id) in &running {
-                        let _ = self.cancel_job(job_id);
-                    }
                     return Err(error);
                 }
                 Err(error) => self.fail_stage(id, stage, StageStatus::Failed, error),
@@ -1386,6 +1408,7 @@ impl Engine {
         }
         let ids: Vec<String> = running.iter().map(|(_, id)| id.clone()).collect();
         let statuses = self.wait_for_jobs(&ids, cancel);
+        owned_jobs.ids.clear();
         for ((stage, job_id), status) in running.into_iter().zip(statuses) {
             let job = self
                 .lock()

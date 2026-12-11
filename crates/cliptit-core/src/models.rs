@@ -1941,7 +1941,7 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, CoreError> {
         let mut value = u64::from(field[0] & 0x7f);
         for &byte in &field[1..] {
             value = value
-                .checked_shl(8)
+                .checked_mul(256)
                 .and_then(|shifted| shifted.checked_add(u64::from(byte)))
                 .ok_or_else(|| CoreError::validation("Tar header field overflow"))?;
         }
@@ -2860,6 +2860,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(app);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tar_binary_size_rejects_overflow_instead_of_wrapping() {
+        let mut size = [0_u8; 12];
+        size[0] = 0x80;
+        size[3] = 1; // 2^64 does not fit in u64.
+        assert!(parse_tar_number(&size).is_err());
+        size[3] = 0;
+        size[4..].fill(0xff);
+        assert_eq!(parse_tar_number(&size).unwrap(), u64::MAX);
     }
 
     #[test]
