@@ -1,10 +1,11 @@
 use crate::{
     ChatMessage, ClassificationBand, CoreError, Engine, ErrorCode, MAX_PROJECT_BYTES, Project,
     Provenance, TranscriptSpan, WaveformLevel, WaveformPeak,
-    engine::MediaGuard,
+    engine::{MediaGuard, State},
     model::random_id,
     persistence::{atomic_json, read_json},
     recovery::RecoveredArtifact,
+    workflow::SourceAuthorization,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -155,16 +156,18 @@ impl JobRequest {
         }
     }
 
+    /// GGUF weights run in the native helper. A resolved model path can be
+    /// an extensionless content-addressed blob, so the file header counts
+    /// as well as the extension.
     fn uses_native_asr(&self) -> bool {
         self.operation == HelperOperation::Transcribe
             && self
                 .model_path
                 .as_deref()
-                .and_then(|path| Path::new(path).extension())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                .is_some_and(|path| is_gguf(Path::new(path)))
     }
 
-    fn validate(&self) -> Result<(), CoreError> {
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
         if matches!(
             self.operation,
             HelperOperation::DownloadVod | HelperOperation::DownloadChat
@@ -345,6 +348,80 @@ pub struct Job {
     pub chat_result: Option<ChatResult>,
     pub error: Option<CoreError>,
     pub artifact_path: Option<String>,
+    /// The source and generation a successful media job created.
+    #[serde(skip)]
+    pub(crate) result_source: Option<(String, u64)>,
+}
+
+/// Source proof a workflow job must still hold when it registers, and a
+/// reused result when it applies. Checked under the commit lock.
+#[derive(Clone, Debug)]
+pub(crate) enum JobFence {
+    /// The job targets exactly this source and generation.
+    Source { source_id: String, generation: u64 },
+    /// The job replaces the source the user agreed to replace.
+    Replace(SourceAuthorization),
+}
+
+impl JobFence {
+    fn check(&self, state: &State) -> Result<(), CoreError> {
+        match self {
+            Self::Source {
+                source_id,
+                generation,
+            } => {
+                if state.project.id == *source_id && state.generation == *generation {
+                    Ok(())
+                } else {
+                    Err(source_changed(
+                        "The active source changed during preparation",
+                    ))
+                }
+            }
+            Self::Replace(authorization) => authorization.check(state),
+        }
+    }
+}
+
+/// What a committed artifact produced: the chat summary and the source and
+/// generation that hold the result.
+#[derive(Debug)]
+pub(crate) struct Applied {
+    pub chat: Option<ChatResult>,
+    pub source_id: String,
+    pub generation: u64,
+}
+
+fn is_gguf(path: &Path) -> bool {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+    {
+        return true;
+    }
+    let mut magic = [0_u8; 4];
+    path.is_file()
+        && fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+        && &magic == b"GGUF"
+}
+
+/// A conflict because the active source or its generation changed. Only
+/// this kind of conflict makes a preparation stale.
+pub(crate) fn source_changed(message: &str) -> CoreError {
+    let mut error = CoreError::new(ErrorCode::Conflict, message);
+    error.details = Some(json!({"reason": "source_changed"}));
+    error
+}
+
+/// A chat result that stopped early on purpose is not a complete replay.
+fn chat_truncated(data: &Value) -> bool {
+    data["limited"] == true
+        || data["limit_reached"] == true
+        || data["stop_reason"]
+            .as_str()
+            .is_some_and(|reason| !matches!(reason, "complete" | "source_end"))
 }
 
 struct JobExecution {
@@ -357,6 +434,7 @@ struct JobExecution {
     generation: u64,
     duration_ms: u64,
     cancel: Arc<AtomicBool>,
+    fence: Option<JobFence>,
 }
 
 struct JobCompletion<'a> {
@@ -434,9 +512,20 @@ struct MediaData {
     synthetic: bool,
 }
 
+/// A helper result parsed outside the state lock.
+enum Payload {
+    Media(MediaData, PathBuf),
+    Chat(ChatData),
+    Transcript(TranscriptData),
+    Waveform(WaveformData),
+    Classifications(ClassificationsData),
+}
+
 #[derive(Default)]
 struct ArtifactContext<'a> {
     generation: Option<u64>,
+    /// A reused media result replaces only the authorized source.
+    authorization: Option<&'a SourceAuthorization>,
     cancel: Option<&'a AtomicBool>,
     completion: Option<JobCompletion<'a>>,
     discard_unsaved: bool,
@@ -449,23 +538,74 @@ impl Engine {
         discard_unsaved: bool,
     ) -> Result<Value, CoreError> {
         let artifact: Artifact = serde_json::from_value(read_json(&path, MAX_PROJECT_BYTES)?)?;
-        let chat_result = self.apply_artifact(
+        let chat_result = self
+            .apply_artifact(
+                artifact,
+                ArtifactContext {
+                    discard_unsaved,
+                    ..ArtifactContext::default()
+                },
+            )?
+            .chat;
+        Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
+    }
+
+    /// Apply a completed earlier artifact. The caller matched the artifact
+    /// to this media and model. `fence` names the exact source and
+    /// generation it targets, or the authorized source a media result
+    /// replaces. The fence is checked under the commit lock.
+    pub(crate) fn apply_reused_artifact(
+        &self,
+        path: &Path,
+        kind: &str,
+        fence: &JobFence,
+        discard_unsaved: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Applied, CoreError> {
+        let mut artifact: Artifact = serde_json::from_value(read_json(path, MAX_PROJECT_BYTES)?)?;
+        if artifact.kind != kind || artifact.error.is_some() {
+            return Err(CoreError::validation(format!(
+                "{} is not a completed {kind} artifact",
+                path.display()
+            )));
+        }
+        if kind == "chat" && chat_truncated(&artifact.data) {
+            return Err(CoreError::validation(
+                "The earlier replay chat stopped at a message limit",
+            ));
+        }
+        let (source_id, generation, authorization) = match fence {
+            JobFence::Source {
+                source_id,
+                generation,
+            } => (source_id.clone(), *generation, None),
+            JobFence::Replace(authorization) => (
+                authorization.source_id.clone(),
+                authorization.generation,
+                Some(authorization),
+            ),
+        };
+        artifact.source_id = source_id;
+        self.apply_artifact(
             artifact,
             ArtifactContext {
+                generation: Some(generation),
+                authorization,
+                cancel: Some(cancel),
                 discard_unsaved,
                 ..ArtifactContext::default()
             },
-        )?;
-        Ok(json!({"path":path,"revision":self.status().revision,"chat_result":chat_result}))
+        )
     }
 
     fn apply_artifact(
         &self,
         artifact: Artifact,
         context: ArtifactContext<'_>,
-    ) -> Result<Option<ChatResult>, CoreError> {
+    ) -> Result<Applied, CoreError> {
         let ArtifactContext {
             generation,
+            authorization,
             cancel,
             completion,
             discard_unsaved,
@@ -479,19 +619,52 @@ impl Engine {
         if let Some(error) = artifact.error {
             return Err(helper_error(error));
         }
+        // Parse and check files before the state lock. Large chat or
+        // transcript payloads must not stall the editor.
+        let payload = match artifact.kind.as_str() {
+            "media" => {
+                let data: MediaData = serde_json::from_value(artifact.data)?;
+                if data.duration_ms == 0 {
+                    return Err(CoreError::validation(
+                        "A media artifact requires a positive duration_ms",
+                    ));
+                }
+                let path = fs::canonicalize(&data.media_path)?;
+                if !path.is_file() {
+                    return Err(CoreError::validation(
+                        "The helper media path must refer to a file",
+                    ));
+                }
+                Payload::Media(data, path)
+            }
+            "chat" => Payload::Chat(serde_json::from_value(artifact.data)?),
+            "transcript" => Payload::Transcript(serde_json::from_value(artifact.data)?),
+            "waveform" => Payload::Waveform(serde_json::from_value(artifact.data)?),
+            "classifications" => Payload::Classifications(serde_json::from_value(artifact.data)?),
+            _ => {
+                return Err(CoreError::new(
+                    ErrorCode::Unsupported,
+                    format!("Unsupported helper artifact kind: {}", artifact.kind),
+                ));
+            }
+        };
         let mut state = self.lock();
-        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            || (completion.is_none() && cancel.is_some() && state.jobs_shutdown)
+        {
             return Err(CoreError::new(ErrorCode::JobFailed, "Job cancelled"));
         }
         if artifact.source_id != state.project.id
             || generation.is_some_and(|generation| generation != state.generation)
         {
-            return Err(CoreError::new(
-                ErrorCode::Conflict,
+            return Err(source_changed(
                 "The helper result belongs to a source that is no longer active",
             ));
         }
-        let media = artifact.kind == "media";
+        if let Some(authorization) = authorization {
+            authorization.check(&state)?;
+        }
+        let media = matches!(payload, Payload::Media(..));
         let mut chat_result = None;
         if media && completion.is_none() {
             state.unsaved_work_guard(discard_unsaved)?;
@@ -501,7 +674,8 @@ impl Engine {
         if media
             && let Some(completion) = &completion
             && let Some(guard) = state.media_guards.get(completion.id)
-            && ((guard.revision != state.project_revision && state.dirty())
+            && ((guard.revision != state.project_revision
+                && (guard.strict_revision || state.dirty()))
                 || state
                     .controls
                     .keys()
@@ -513,20 +687,8 @@ impl Engine {
             ));
         }
         let mut project = state.project.clone();
-        match artifact.kind.as_str() {
-            "media" => {
-                let data: MediaData = serde_json::from_value(artifact.data)?;
-                if data.duration_ms == 0 {
-                    return Err(CoreError::validation(
-                        "A media artifact requires a positive duration_ms",
-                    ));
-                }
-                let path = fs::canonicalize(data.media_path)?;
-                if !path.is_file() {
-                    return Err(CoreError::validation(
-                        "The helper media path must refer to a file",
-                    ));
-                }
+        match payload {
+            Payload::Media(data, path) => {
                 project = Project {
                     title: data
                         .title
@@ -538,8 +700,7 @@ impl Engine {
                     ..Project::default()
                 };
             }
-            "chat" => {
-                let mut data: ChatData = serde_json::from_value(artifact.data)?;
+            Payload::Chat(mut data) => {
                 data.result.message_count = data.chat.len() as u64;
                 data.result.existing_chat_preserved =
                     data.chat.is_empty() && !project.chat.is_empty();
@@ -548,27 +709,18 @@ impl Engine {
                 }
                 chat_result = Some(data.result);
             }
-            "transcript" => {
-                let data: TranscriptData = serde_json::from_value(artifact.data)?;
+            Payload::Transcript(data) => {
                 project.transcript = data.spans;
                 project.transcript_provenance = data.provenance;
             }
-            "waveform" => {
-                let data: WaveformData = serde_json::from_value(artifact.data)?;
+            Payload::Waveform(data) => {
                 project.waveform = data.peaks;
                 project.waveform_levels = data.levels;
                 project.audio_sample_rate = data.sample_rate;
             }
-            "classifications" => {
-                let data: ClassificationsData = serde_json::from_value(artifact.data)?;
+            Payload::Classifications(data) => {
                 project.classifications = data.bands;
                 project.classifications_provenance = data.provenance;
-            }
-            _ => {
-                return Err(CoreError::new(
-                    ErrorCode::Unsupported,
-                    format!("Unsupported helper artifact kind: {}", artifact.kind),
-                ));
             }
         }
         project.validate()?;
@@ -621,18 +773,22 @@ impl Engine {
             "The result is in the editor, but its recovery checkpoint failed: {error}. Save the project to keep this result."
         )))?;
         let mut state = self.lock();
-        if state.generation != committed_generation
-            || cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
-        {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
             return Err(CoreError::new(
                 ErrorCode::Conflict,
-                "The source changed or the job was cancelled before durable completion",
+                "The job was cancelled before durable completion",
+            ));
+        }
+        if state.generation != committed_generation {
+            return Err(source_changed(
+                "The source changed before durable completion",
             ));
         }
         if let Some(completion) = &completion {
             state.controls.remove(completion.id);
             state.media_guards.remove(completion.id);
         }
+        let committed = (state.project.id.clone(), state.generation);
         if let Some(completion) = completion
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == completion.id)
         {
@@ -642,12 +798,26 @@ impl Engine {
             job.chat_result = chat_result.clone();
             job.error = None;
             job.artifact_path = Some(completion.artifact_path.to_string_lossy().into_owned());
+            job.result_source = Some(committed.clone());
         }
         state.revision = state.revision.wrapping_add(1);
-        Ok(chat_result)
+        Ok(Applied {
+            chat: chat_result,
+            source_id: committed.0,
+            generation: committed.1,
+        })
     }
 
-    pub(crate) fn start_job(&self, mut request: JobRequest) -> Result<Value, CoreError> {
+    pub(crate) fn start_job(&self, request: JobRequest) -> Result<Value, CoreError> {
+        self.start_job_fenced(request, None)
+    }
+
+    /// Start a job that must still hold `fence` when it registers.
+    pub(crate) fn start_job_fenced(
+        &self,
+        mut request: JobRequest,
+        fence: Option<JobFence>,
+    ) -> Result<Value, CoreError> {
         let replaces_project = matches!(
             request.operation,
             HelperOperation::ProbeMedia | HelperOperation::DownloadVod
@@ -666,10 +836,20 @@ impl Engine {
                     "Wait for the dependency installation to finish before starting a job.",
                 ));
             }
+            if let Some(fence) = &fence {
+                fence.check(&state)?;
+            }
             if replaces_project {
                 state.unsaved_work_guard(request.discard_unsaved)?;
             }
-            if request.input_path.is_none() {
+            // Downloads take a link, not local media. A media path from the
+            // active source would only mislabel the request and its cache.
+            if request.input_path.is_none()
+                && !matches!(
+                    request.operation,
+                    HelperOperation::DownloadVod | HelperOperation::DownloadChat
+                )
+            {
                 request.input_path = state.project.media_path.clone();
             }
             if !matches!(
@@ -748,6 +928,7 @@ impl Engine {
             generation,
             duration_ms,
             cancel,
+            fence,
         };
         if let Err(error) = self.register_job(&execution) {
             let _ = fs::remove_dir_all(&output_dir);
@@ -791,6 +972,7 @@ impl Engine {
             source_id,
             generation,
             cancel,
+            fence,
             ..
         } = execution;
         let replaces_project = matches!(
@@ -806,8 +988,7 @@ impl Engine {
                 ));
             }
             if state.generation != *generation || state.project.id != *source_id {
-                return Err(CoreError::new(
-                    ErrorCode::Conflict,
+                return Err(source_changed(
                     "The active source changed before the job could start",
                 ));
             }
@@ -825,11 +1006,24 @@ impl Engine {
                     "The helper environment changed while this job was prepared. Retry the job.",
                 ));
             }
+            if let Some(fence) = fence {
+                fence.check(&state)?;
+            }
             if replaces_project {
                 state.unsaved_work_guard(request.discard_unsaved)?;
-                let guard = MediaGuard {
-                    revision: state.project_revision,
-                    approved_jobs: state.controls.keys().cloned().collect(),
+                // A preparation's consent covers the project revision and the
+                // jobs at its start, not edits or jobs that came later.
+                let guard = match fence {
+                    Some(JobFence::Replace(authorization)) => MediaGuard {
+                        revision: authorization.project_revision,
+                        approved_jobs: authorization.approved_jobs.clone(),
+                        strict_revision: true,
+                    },
+                    _ => MediaGuard {
+                        revision: state.project_revision,
+                        approved_jobs: state.controls.keys().cloned().collect(),
+                        strict_revision: false,
+                    },
                 };
                 state.media_guards.insert(id.clone(), guard);
             }
@@ -846,6 +1040,7 @@ impl Engine {
                 chat_result: None,
                 error: None,
                 artifact_path: None,
+                result_source: None,
             });
             state.revision = state.revision.wrapping_add(1);
         }
@@ -863,6 +1058,7 @@ impl Engine {
             generation,
             duration_ms,
             cancel,
+            ..
         } = execution;
         if cancel.load(Ordering::Acquire) {
             return Err((
@@ -1040,6 +1236,7 @@ impl Engine {
                     artifact_path,
                 }),
                 discard_unsaved: request.discard_unsaved,
+                ..ArtifactContext::default()
             },
         )
         .map_err(|error| (error, diagnostics.clone()))?;
@@ -1091,14 +1288,21 @@ impl Engine {
         {
             let mut state = self.lock();
             state.jobs_shutdown = true;
-            for cancel in state.controls.values() {
+            for cancel in state
+                .controls
+                .values()
+                .chain(state.preparation_controls.values())
+            {
                 cancel.store(true, Ordering::Release);
             }
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             let state = self.lock();
-            if state.controls.is_empty() && !state.install_active {
+            if state.controls.is_empty()
+                && state.preparation_controls.is_empty()
+                && !state.install_active
+            {
                 return true;
             }
             drop(state);
@@ -1422,6 +1626,7 @@ mod replacement_commit_tests {
             generation: state.generation,
             duration_ms: state.project.duration_ms,
             cancel: Arc::new(AtomicBool::new(false)),
+            fence: None,
         }
     }
 
@@ -1527,6 +1732,7 @@ mod replacement_commit_tests {
                 artifact_path: &media_job.artifact_path,
             }),
             discard_unsaved: true,
+            ..ArtifactContext::default()
         };
         let error = engine
             .apply_artifact(media(&engine, &file), context())

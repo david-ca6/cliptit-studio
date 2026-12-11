@@ -6,7 +6,8 @@ mod ui;
 
 use anyhow::{Context, Result, bail};
 use cliptit_core::{
-    ApiServer, Engine, HelperConfig, JobStatus, Project, Settings, default_settings_path,
+    ApiServer, Engine, HelperConfig, JobStatus, ModelConfig, PreparationStatus, Project, Settings,
+    default_settings_path,
 };
 use std::time::Duration;
 
@@ -85,7 +86,17 @@ fn run() -> Result<()> {
     if let Some(path) = std::env::var_os("CLIPTIT_JOB_DIR") {
         helpers.work_dir = path.into();
     }
-    let engine = Engine::with_settings(project, settings).with_helper_config(helpers);
+    // Models live in the app data folder. CLIPTIT_MODEL_DIRS adds search roots.
+    let models = ModelConfig {
+        app_dir: Some(app_data_dir(&settings_path).to_path_buf()),
+        extra_roots: std::env::var_os("CLIPTIT_MODEL_DIRS")
+            .map(|dirs| std::env::split_paths(&dirs).collect())
+            .unwrap_or_default(),
+        skip_shared_roots: false,
+    };
+    let engine = Engine::with_settings(project, settings)
+        .with_helper_config(helpers)
+        .with_model_config(models);
     let mut startup_error = None;
     if let Err(error) = engine.enable_recovery(recovery_dir(&settings_path)) {
         let message = format!("Crash recovery is unavailable: {error}");
@@ -113,21 +124,74 @@ fn run() -> Result<()> {
     if let Some(command) = &options.command {
         let value: serde_json::Value =
             serde_json::from_str(command).context("--command must contain a JSON command")?;
-        if options.wait
-            && value.get("command").and_then(serde_json::Value::as_str) != Some("start_job")
-        {
-            bail!("--wait requires a start_job command");
-        }
-        if value.get("command").and_then(serde_json::Value::as_str) == Some("start_job")
-            && !options.wait
-            && !options.scripting_api
-        {
+        let name = value
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // Preparations live in the process that started them. A new batch
+        // process has none to retry, and it never restores an old source.
+        if name == "retry_preparation" {
             bail!(
-                "a one-shot start_job requires --wait, or --scripting-api to keep the process running"
+                "retry_preparation works only in the process that started the preparation (the API server or the app). In batch mode, run prepare_source again with the same link; completed results are reused."
+            );
+        }
+        let background = matches!(name.as_str(), "start_job" | "prepare_source");
+        if options.wait && !background {
+            bail!("--wait requires a start_job or prepare_source command");
+        }
+        if background && !options.wait && !options.scripting_api {
+            bail!(
+                "a one-shot {name} requires --wait, or --scripting-api to keep the process running"
             );
         }
         let mut result = engine.execute_json(value)?;
-        if options.wait {
+        if options.wait && name != "start_job" {
+            let id = result["preparation_id"]
+                .as_str()
+                .context("--wait requires a preparation id")?
+                .to_string();
+            let mut last = String::new();
+            loop {
+                let preparation = engine
+                    .status()
+                    .preparations
+                    .into_iter()
+                    .find(|preparation| preparation.id == id)
+                    .context("preparation disappeared")?;
+                // Report stage changes on stderr so scripts can follow progress.
+                let line = preparation
+                    .stages
+                    .iter()
+                    .map(|stage| format!("{:?}={:?}", stage.stage, stage.status))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if line != last {
+                    eprintln!("prepare {id}: {line}");
+                    last = line;
+                }
+                if preparation.status.finished() {
+                    result = serde_json::to_value(&preparation)?;
+                    if !matches!(
+                        preparation.status,
+                        PreparationStatus::Succeeded | PreparationStatus::Partial
+                    ) {
+                        println!("{}", serde_json::to_string(&result)?);
+                        bail!(
+                            "preparation {id} ended as {:?}: {}",
+                            preparation.status,
+                            preparation.message
+                        );
+                    }
+                    break;
+                }
+                if signal_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                    let _ = engine
+                        .execute_json(serde_json::json!({"command":"cancel_preparation","id":id}));
+                    bail!("interrupted");
+                }
+            }
+        } else if options.wait {
             let id = result["job_id"]
                 .as_str()
                 .context("--wait requires a start_job command")?

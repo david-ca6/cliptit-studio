@@ -379,6 +379,10 @@ struct State {
     install_details: Option<Value>,
     import_action: &'static str,
     asr_model: &'static str,
+    /// ASR choice for Prepare stream. "auto" uses the saved or best local model.
+    prepare_asr: &'static str,
+    /// The user reviewed the listed downloads and licenses and agreed.
+    prepare_consent: bool,
     error: Option<String>,
     notice: String,
     last_follow_key: String,
@@ -431,8 +435,10 @@ impl State {
             dependency_install: None,
             setup_notice: None,
             install_details: None,
-            import_action: "Local media",
+            import_action: "Prepare stream",
             asr_model: "cohere-transcribe-2.0-nano",
+            prepare_asr: "auto",
+            prepare_consent: false,
             error,
             notice: "SOURCE WORKSPACE / All times are source-relative".into(),
             last_follow_key: String::new(),
@@ -629,6 +635,7 @@ impl State {
             self.snapshot.project_path = status.project_path;
             self.snapshot.dirty = status.dirty;
             self.snapshot.recovery = status.recovery;
+            self.snapshot.preparations = status.preparations;
         }
         if self.source_table.sync(&self.snapshot) {
             self.last_follow_key.clear();
@@ -1039,11 +1046,157 @@ mod tests {
             time_ms,
         }
     }
+    /// Prepare stream stops at a one-time setup list. Download stays disabled
+    /// until the user agrees. No helper job runs and nothing downloads.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_stream_lists_missing_models_and_requires_explicit_consent() {
+        let dir = TempDir::new("prepare-setup");
+        std::fs::write(
+            dir.0.join("helper.py"),
+            "import json,sys\nif sys.argv[1]!='doctor': open(sys.argv[0]+'.ran','w').write('job'); sys.exit(3)\nready={'ready':True,'missing':[]}\nprint(json.dumps({'format_version':1,'python':{'version':'3.12.0'},'features':{k:ready for k in ['local_media','waveform','vod_download','replay_chat','native_transcription','yamnet']}}))\n",
+        )
+        .unwrap();
+        let engine = Engine::new(Project::default())
+            .with_helper_config(cliptit_core::HelperConfig {
+                script_path: dir.0.join("helper.py"),
+                work_dir: dir.0.join("jobs"),
+                ..cliptit_core::HelperConfig::default()
+            })
+            .with_model_config(cliptit_core::ModelConfig {
+                app_dir: Some(dir.0.join("app")),
+                extra_roots: vec![dir.0.join("models")],
+                skip_shared_roots: true,
+            });
+        let mut rt = runtime_with(engine, 1280.0, 900.0);
+        let settled = |rt: &mut Runtime<State>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                rt.frame(0.016);
+                let preparation = rt.state.snapshot.preparations.last().cloned().unwrap();
+                if preparation.status.finished() {
+                    return preparation;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "preparation did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let listed = |preparation: &cliptit_core::Preparation| -> Vec<String> {
+            preparation.setup.as_ref().unwrap()["model_downloads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|model| model["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        click(&mut rt, "import");
+        assert_eq!(rt.state.import_action, "Prepare stream");
+        rt.update(|s, _| s.input = TextEdit::new("https://www.twitch.tv/videos/2955073909"));
+        click(&mut rt, "run-import");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rt.find("prepare-setup").is_none() {
+            assert!(std::time::Instant::now() < deadline, "no setup list");
+            std::thread::sleep(Duration::from_millis(20));
+            rt.frame(0.016);
+        }
+        let setup = rt
+            .state
+            .snapshot
+            .preparations
+            .last()
+            .unwrap()
+            .setup
+            .clone()
+            .unwrap();
+        assert_eq!(
+            setup["model_downloads"][0]["id"],
+            "cohere-transcribe-2.0-nano"
+        );
+        assert_eq!(setup["model_downloads"][1]["id"], "yamnet-1");
+        assert!(element_disabled(&rt, "prepare-download"));
+        click(&mut rt, "prepare-consent");
+        assert!(rt.state.prepare_consent);
+        assert!(!element_disabled(&rt, "prepare-download"));
+        // Choosing another model withdraws the consent and plans again, so
+        // the visible list is the list for the visible model.
+        click(&mut rt, "prepare-model-parakeet-tdt-0.6b-v3");
+        assert!(!rt.state.prepare_consent);
+        let replanned = settled(&mut rt);
+        assert_eq!(
+            replanned.options.asr_model.as_deref(),
+            Some("parakeet-tdt-0.6b-v3")
+        );
+        let visible = listed(&replanned);
+        assert_eq!(visible, ["parakeet-tdt-0.6b-v3", "yamnet-1"]);
+        assert!(element_text(&rt, "prepare-plan-model").contains("parakeet-tdt-0.6b-v3"));
+        assert!(element_disabled(&rt, "prepare-download"));
+        assert!(rt.find("prepare-stage-Transcript").is_some());
+        assert!(!dir.0.join("helper.py.ran").exists());
+        assert!(rt.state.snapshot.jobs.is_empty());
+        // Make the listed models local so the retry needs no network, then
+        // agree and continue. The run must use the visible family, and the
+        // consent must cover exactly the visible list.
+        local_models(&dir.0.join("models"));
+        click(&mut rt, "prepare-consent");
+        assert!(!element_disabled(&rt, "prepare-download"));
+        click(&mut rt, "prepare-download");
+        assert!(!rt.state.prepare_consent);
+        let retried = settled(&mut rt);
+        assert_eq!(
+            retried.options.asr_model.as_deref(),
+            Some("parakeet-tdt-0.6b-v3")
+        );
+        assert_eq!(retried.approved_downloads.as_ref(), Some(&visible));
+        assert_eq!(retried.models["asr"]["family"], "parakeet");
+        assert_eq!(retried.models["asr"]["model_id"], "parakeet-tdt-0.6b-v3");
+        assert!(retried.download.is_none());
+    }
+
+    /// Sparse local copies of the Parakeet GGUF and a YAMNet directory.
+    fn local_models(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("yamnet/variables")).unwrap();
+        std::fs::create_dir_all(root.join("yamnet/assets")).unwrap();
+        std::fs::write(root.join("yamnet/saved_model.pb"), b"graph").unwrap();
+        std::fs::write(root.join("yamnet/variables/variables.index"), b"index").unwrap();
+        let mut classes = String::from("index,mid,display_name\n");
+        for index in 0..521 {
+            classes.push_str(&format!("{index},/m/{index},Class {index}\n"));
+        }
+        std::fs::write(root.join("yamnet/assets/yamnet_class_map.csv"), classes).unwrap();
+        let path = root.join("parakeet-tdt-0.6b-v3-Q8_0.gguf");
+        let mut data = b"GGUF".to_vec();
+        data.extend(3_u32.to_le_bytes());
+        data.extend(0_u64.to_le_bytes());
+        data.extend(2_u64.to_le_bytes());
+        for (key, value) in [
+            ("general.architecture", "parakeet"),
+            ("stt.variant", "tdt-0.6b-v3"),
+        ] {
+            data.extend((key.len() as u64).to_le_bytes());
+            data.extend(key.as_bytes());
+            data.extend(8_u32.to_le_bytes());
+            data.extend((value.len() as u64).to_le_bytes());
+            data.extend(value.as_bytes());
+        }
+        std::fs::write(&path, &data).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(739_508_576)
+            .unwrap();
+    }
+
     #[test]
     fn inference_download_consent_defaults_off_and_resets_on_action_or_model_change() {
         let mut rt = runtime(1120.0, 760.0);
         click(&mut rt, "import");
         click(&mut rt, "action-Transcribe");
+        // The dialog opens on the taller Prepare stream panel. Let it resize.
+        settle(&mut rt);
         let dialog = rect(&rt, "dialog");
         assert!(
             dialog[1] >= 0.0 && dialog[1] + dialog[3] <= 760.0,
@@ -1848,7 +2001,23 @@ mod tests {
         crashed.flush_recovery().unwrap();
         drop(crashed);
 
-        let mut rt = runtime_with(recovering_demo(&dir), 1480.0, 940.0);
+        // Dropping an in-process fixture is not an OS crash. Its background
+        // writer can still own the old session briefly; wait for that owner.
+        let next = recovering_demo(&dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while next
+            .recovery_entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.owner_active)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "old session still active"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut rt = runtime_with(next, 1480.0, 940.0);
         assert!(matches!(&rt.state.confirm, Some(Confirm::Recover(entries)) if entries.len() == 1));
         assert!(rt.find("recover-0").is_some());
         click(&mut rt, "recover-0");

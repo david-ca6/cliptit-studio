@@ -7,9 +7,11 @@ mod error;
 mod install;
 mod jobs;
 mod model;
+mod models;
 mod persistence;
 mod recovery;
 mod setup;
+mod workflow;
 
 pub use api::{API_VERSION, ApiDiscovery, ApiServer, MAX_REQUEST_BYTES};
 pub use engine::{
@@ -22,8 +24,15 @@ pub use jobs::{
     ChatResult, HelperConfig, HelperOperation, Job, JobPhase, JobProgress, JobRequest, JobStatus,
 };
 pub use model::*;
+pub use models::{
+    CATALOG, CatalogModel, LocalModel, ModelConfig, ModelFormat, ModelRole, catalog_model,
+};
 pub use persistence::{Settings, default_settings_path};
 pub use recovery::{RECOVERY_FORMAT_VERSION, RecoveredArtifact, RecoveryEntry, RecoveryStatus};
+pub use workflow::{
+    DownloadState, Preparation, PreparationStageState, PreparationStatus, PrepareOptions,
+    PrepareStage, StageStatus,
+};
 
 /// Format a source timestamp without changing its integer millisecond value.
 pub fn format_time(ms: u64) -> String {
