@@ -559,6 +559,21 @@ fn crash_restart_keeps_project_path_and_never_writes_the_saved_file() {
 
     let restarted = Engine::new(Project::default());
     restarted.enable_recovery(dir.path("recovery")).unwrap();
+    // The background writer can briefly hold the last engine reference after
+    // drop. A simulated crash is complete only after it releases the OS lock.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while restarted
+        .recovery_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.owner_active)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "crashed session still owns its lock"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     let listed = restarted
         .execute_json(json!({"command":"list_recovery"}))
         .unwrap();

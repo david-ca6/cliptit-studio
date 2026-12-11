@@ -174,3 +174,7 @@ Use `Engine::try_new` for untrusted in-memory projects. `Engine::new` requires a
 The built-in 12-minute demo marks all content, waveform values, timestamps, and class scores as synthetic. The duck boss reveal begins near 340200 ms. Demo scores are not model inference.
 
 ELI5 TL;DR: The UI and scripts control one shared project. Every time value points to the original recording. Scripts need a secret token. Invalid files cannot replace a working project. The demo uses clearly marked pretend data.
+
+Dependency installation continues if its API client disconnects. The native
+Cancel control applies to installs started in that window; API installs stop
+when they finish or the application shuts down. Only one install runs at a time.

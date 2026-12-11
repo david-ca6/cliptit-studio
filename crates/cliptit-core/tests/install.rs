@@ -225,6 +225,117 @@ fn symlinked_python_is_resolved_before_creating_the_environment() {
 }
 
 #[test]
+fn version_family_directory_link_is_kept_for_environment_creation() {
+    let fixture = Fixture::new("version-family");
+    fs::create_dir_all(fixture.root.join("versions/3.12.11/bin")).unwrap();
+    fs::create_dir_all(
+        fixture
+            .root
+            .join("versions/3.12.11/lib/python3.12/encodings"),
+    )
+    .unwrap();
+    fixture.script("versions/3.12.11/bin/python3.12", BASE_PYTHON);
+    std::os::unix::fs::symlink("3.12.11", fixture.root.join("versions/3.12")).unwrap();
+    std::os::unix::fs::symlink(
+        "../versions/3.12/bin/python3.12",
+        fixture.root.join("bin/python3.12"),
+    )
+    .unwrap();
+    let report = fixture.engine().install_dependencies("python").unwrap();
+    let program = report["install"]["steps"][0]["program"].as_str().unwrap();
+    assert!(
+        program.contains("versions/3.12/bin/python3.12"),
+        "{program}"
+    );
+    assert!(!program.contains("versions/3.12.11"), "{program}");
+}
+
+#[test]
+fn cancelled_creation_repairs_missing_pip_in_place_on_retry() {
+    let fixture = Fixture::new("cancel-create");
+    fixture.script(
+        "venv-python",
+        &VENV_PYTHON.replace(
+            "  -I) echo 3.12.11 ;;",
+            r#"  -I)
+    case "$3" in
+      pip) [ -f "ROOT/pip-ready" ] || { echo 'No module named pip' >&2; exit 1; }; echo 'pip 25.0.1' ;;
+      ensurepip) : > "ROOT/pip-ready" ;;
+      *) echo 3.12.11 ;;
+    esac ;;
+"#,
+        ),
+    );
+    fixture.script(
+        "bin/python3.12",
+        &BASE_PYTHON.replace(
+            " ;;\n  *) exit 2",
+            "\n    if [ -f \"ROOT/create-hangs\" ]; then : > \"ROOT/create-ready\"; sleep 30; fi ;;\n  *) exit 2",
+        ),
+    );
+    fs::write(fixture.root.join("create-hangs"), "").unwrap();
+    let engine = fixture.engine();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (engine, cancel) = (engine.clone(), cancel.clone());
+        thread::spawn(move || engine.install_dependencies_cancellable("python", &cancel))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture.root.join("create-ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "environment creation did not start"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    cancel.store(true, Ordering::Release);
+    assert!(
+        worker
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("cancelled")
+    );
+    let keep = fixture.root.join("env/venv/keep");
+    fs::write(&keep, "existing packages").unwrap();
+    fs::remove_file(fixture.root.join("create-hangs")).unwrap();
+    let report = engine.install_dependencies("python").unwrap();
+    assert_eq!(report["install"]["status"], "complete");
+    assert_eq!(
+        actions(&report["install"]),
+        ["Repair Python package installer", "Check pip"]
+    );
+    assert_eq!(fs::read_to_string(keep).unwrap(), "existing packages");
+    assert_eq!(fixture.log().matches("base -m venv").count(), 1);
+    assert!(fixture.root.join("pip-ready").exists());
+}
+
+#[test]
+fn failed_pip_repair_does_not_select_or_remove_the_environment() {
+    let fixture = Fixture::new("repair-pip-fails");
+    fs::create_dir_all(fixture.root.join("env/venv/bin")).unwrap();
+    fs::write(
+        fixture.root.join("env/environment.json"),
+        r#"{"format_version":1}"#,
+    )
+    .unwrap();
+    fixture.script(
+        "env/venv/bin/python",
+        &VENV_PYTHON.replace(
+            "  -I) echo 3.12.11 ;;",
+            "  -I) case \"$3\" in pip|ensurepip) echo 'pip bootstrap failed' >&2; exit 1 ;; *) echo 3.12.11 ;; esac ;;",
+        ),
+    );
+    let engine = fixture.engine();
+    let error = engine.install_dependencies("python").unwrap_err();
+    assert!(error.message.contains("pip bootstrap failed"), "{error}");
+    assert!(fixture.managed_python().is_file());
+    assert!(!fixture.config().apply_selected_environment());
+    assert_eq!(engine.check_setup().unwrap()["python"]["version"], "3.15.0");
+}
+
+#[test]
 fn failed_package_install_reports_a_bounded_tail_and_keeps_the_old_selection() {
     let fixture = Fixture::new("pip-fails");
     fixture.script("bin/python3.12", BASE_PYTHON);

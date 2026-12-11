@@ -24,9 +24,11 @@ settings file (`CLIPTIT_PYTHON_ENV` selects another root). The installer
 creates it with an installed Python 3.12, or with `uv venv
 --no-python-downloads`, and then runs `pip install` for the selected extra. A
 successful install selects that environment for this run and for later runs.
-Interpreter symlinks are resolved before environment creation. This prevents a
-uv-managed Python link from giving `venv` an incorrect standard-library path
-and failing while it creates pip.
+Launcher symlinks are followed to a Python installation before environment
+creation. Version-family directory links stay intact for patch upgrades. This
+prevents a uv-managed launcher from giving `venv` the wrong standard-library
+path. The installer checks pip before reuse and repairs missing pip with bundled
+`ensurepip`, without deleting installed packages.
 `CLIPTIT_PYTHON` still overrides it. The installer replaces only a directory
 that it created. If Python 3.12, uv, Homebrew, and winget are all absent, the
 error gives the manual step. On Linux without Homebrew, install FFmpeg with the

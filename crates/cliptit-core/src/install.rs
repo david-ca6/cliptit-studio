@@ -218,6 +218,37 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+// Follow launcher links until the interpreter is next to its standard library.
+// Keep a manager's version-family directory link so patch upgrades can retarget it.
+fn environment_interpreter(path: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut current = path;
+        for _ in 0..40 {
+            if current
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|root| root.join("lib/python3.12/encodings").is_dir())
+            {
+                return current;
+            }
+            let Ok(target) = fs::read_link(&current) else {
+                break;
+            };
+            current = if target.is_absolute() {
+                target
+            } else {
+                current.parent().unwrap_or(Path::new(".")).join(target)
+            };
+        }
+        fs::canonicalize(&current).unwrap_or(current)
+    }
+    #[cfg(not(unix))]
+    {
+        path
+    }
+}
+
 fn is_supported_python(version: &str) -> bool {
     version == "3.12" || version.starts_with("3.12.")
 }
@@ -576,10 +607,12 @@ impl Installer<'_> {
             }
         }
         for (path, prefix) in candidates {
-            // A uv-managed interpreter can run through a symlink but create a
-            // broken venv whose home points at the symlink directory. Resolve
-            // the executable before probing and using it to bootstrap pip.
-            let path = fs::canonicalize(&path).unwrap_or(path);
+            // A bare unresolved command must retain normal PATH lookup.
+            let path = if path.components().count() > 1 {
+                environment_interpreter(path)
+            } else {
+                path
+            };
             if self
                 .probe(&path, &prefix)?
                 .is_some_and(|version| is_supported_python(&version))
@@ -625,6 +658,7 @@ impl Installer<'_> {
                     .probe(&python, &[])?
                     .is_some_and(|version| is_supported_python(&version))
             {
+                self.ensure_pip(feature, &python)?;
                 self.notes
                     .push("Reused the managed Python 3.12 environment.".into());
                 return Ok(python);
@@ -680,7 +714,10 @@ impl Installer<'_> {
             return Err(self.python_missing(feature));
         }
         match self.probe(&python, &[])? {
-            Some(version) if is_supported_python(&version) => Ok(python),
+            Some(version) if is_supported_python(&version) => {
+                self.ensure_pip(feature, &python)?;
+                Ok(python)
+            }
             version => {
                 let error = CoreError::new(
                     ErrorCode::JobFailed,
@@ -692,6 +729,24 @@ impl Installer<'_> {
                 Err(self.with_details(error, feature, "failed"))
             }
         }
+    }
+
+    fn ensure_pip(&mut self, feature: DependencyFeature, python: &Path) -> Result<(), CoreError> {
+        let probe = ["-I", "-m", "pip", "--version"].map(OsString::from);
+        let output = self.run("Check pip", python, &probe, PROBE_TIMEOUT, false)?;
+        if output.success {
+            return Ok(());
+        }
+        self.run_required(
+            feature,
+            "Repair Python package installer",
+            python,
+            ["-I", "-m", "ensurepip", "--upgrade", "--default-pip"]
+                .map(OsString::from)
+                .to_vec(),
+            CREATE_TIMEOUT,
+        )?;
+        self.run_required(feature, "Check pip", python, probe.to_vec(), PROBE_TIMEOUT)
     }
 
     fn install_extra(
