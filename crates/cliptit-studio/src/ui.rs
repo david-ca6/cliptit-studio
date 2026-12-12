@@ -2429,6 +2429,102 @@ mod tests {
         }
     }
 
+    fn subtitle_runtime() -> Runtime<State> {
+        let mut rt = runtime(1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        click(&mut rt, "cc-generate");
+        settle(&mut rt);
+        rt
+    }
+
+    fn subtitle_track(rt: &Runtime<State>) -> &cliptit_core::SubtitleTrack {
+        &rt.state.snapshot.sequence.as_ref().unwrap().subtitles
+    }
+
+    #[test]
+    fn subtitle_word_row_cuts_drags_and_merges_in_single_steps() {
+        let mut rt = subtitle_runtime();
+        let original = subtitle_track(&rt).clone();
+        assert_eq!(original.cues[1].text, "Wait");
+        assert_eq!(original.cues[2].text, "the duck has a health bar!");
+        let key = format!("cc-token-{}-2", original.cues[0].id);
+        let original_width = rect(&rt, &key)[2];
+        click(&mut rt, "cc-word-zoom");
+        settle(&mut rt);
+        assert!(rect(&rt, &key)[2] > original_width * 2.);
+        click(&mut rt, &key);
+        settle(&mut rt);
+        let split = subtitle_track(&rt).clone();
+        assert_eq!(split.cues[0].text, "I can");
+        assert_eq!(split.cues[1].text, "make this");
+        let handle = format!("cc-divider-{}", split.cues[1].id);
+        let (x, y) = rt.find(&handle).unwrap();
+        let target = rect(&rt, &format!("cc-token-{}-1", split.cues[1].id))[0];
+        rt.pointer_down(x, y);
+        rt.pointer_move(target, y);
+        rt.frame(0.016);
+        assert_eq!(subtitle_track(&rt), &split);
+        rt.pointer_up(target, y);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "I can make");
+        assert_eq!(subtitle_track(&rt).cues[1].text, "this");
+        click(&mut rt, "edit-undo");
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt), &split);
+        click(&mut rt, &handle);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt), &original);
+        click(&mut rt, "cc-punctuation");
+        click(&mut rt, "cc-generate");
+        click(&mut rt, "cc-replace");
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "I can make this.");
+        assert_eq!(subtitle_track(&rt).cues[1].text, "Wait,");
+    }
+
+    fn type_subtitle(rt: &mut Runtime<State>, text: &str) {
+        click(rt, "cc-inline");
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        press(rt, Key::Text(text.into()));
+    }
+
+    #[test]
+    fn subtitle_inline_owns_keys_applies_on_enter_or_blur_and_cancels_on_escape() {
+        let mut rt = subtitle_runtime();
+        let original = subtitle_track(&rt).clone();
+        type_subtitle(&mut rt, "Try");
+        press(&mut rt, Key::Text(" ".into()));
+        press(&mut rt, Key::Text("s".into()));
+        assert!(!rt.state.snapshot.editor.as_ref().unwrap().playing);
+        assert_eq!(subtitle_track(&rt), &original);
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "Try s");
+        type_subtitle(&mut rt, "Cancel");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "Try s");
+        type_subtitle(&mut rt, "Keep this");
+        click(&mut rt, "cc-blue");
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "Keep this");
+        assert_eq!(
+            subtitle_track(&rt).style,
+            cliptit_core::SubtitleStyle::blue()
+        );
+        click(&mut rt, "edit-undo");
+        click(&mut rt, "edit-undo");
+        assert_eq!(subtitle_track(&rt).cues[0].text, "Try s");
+    }
+
     #[test]
     fn subtitle_workflow_uses_shared_history_and_leaves_the_transcript_alone() {
         let mut rt = runtime(1480., 940.);
@@ -2449,14 +2545,14 @@ mod tests {
                 .clone()
         };
         let generated = track(&rt);
-        assert_eq!(generated.cues[0].text, "I can make this.");
+        assert_eq!(generated.cues[0].text, "I can make this");
         assert!(rt.find("edit-caption-overlay").is_some());
         click(&mut rt, "cc-next");
         settle(&mut rt);
-        assert!(track(&rt).cues[0].text.contains("Wait,"));
+        assert!(track(&rt).cues[0].text.contains("Wait"));
         click(&mut rt, "cc-word-3");
         settle(&mut rt);
-        assert_eq!(track(&rt).cues[0].text, "I can make this.");
+        assert_eq!(track(&rt).cues[0].text, "I can make this");
         assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().position_ms, 2800);
         click(&mut rt, "cc-blue");
         assert_eq!(track(&rt).style, cliptit_core::SubtitleStyle::blue());
@@ -2504,7 +2600,7 @@ mod tests {
         click(&mut rt, "cc-edit");
         settle(&mut rt);
         assert_eq!(
-            element_text(&rt, "cc-input"),
+            element_text(&rt, "cc-inline"),
             rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1].text
         );
         let id = rt.state.snapshot.sequence.as_ref().unwrap().subtitles.cues[1]
@@ -2513,7 +2609,7 @@ mod tests {
         api.execute_json(json!({"command":"editor","action":{"op":"subtitles","action":{"op":"delete","id":id}}})).unwrap();
         settle(&mut rt);
         let version = api.status().editor.unwrap().version;
-        click(&mut rt, "cc-apply");
+        press(&mut rt, Key::Enter);
         assert!(
             rt.state
                 .error
@@ -2522,7 +2618,7 @@ mod tests {
                 .contains("sequence changed")
         );
         assert_eq!(api.status().editor.unwrap().version, version);
-        click(&mut rt, "close-dialog");
+        press(&mut rt, Key::Escape);
         assert!(rt.state.error.is_none());
         click(&mut rt, "cc-add");
         settle(&mut rt);
@@ -2572,7 +2668,7 @@ mod tests {
         click(&mut rt, "cc-edit");
         settle(&mut rt);
         press(&mut rt, Key::Text("  ".into()));
-        click(&mut rt, "cc-apply");
+        press(&mut rt, Key::Enter);
         assert!(rt.state.error.is_some());
         press(&mut rt, Key::Escape);
         settle(&mut rt);

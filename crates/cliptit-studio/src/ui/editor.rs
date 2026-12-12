@@ -321,6 +321,16 @@ fn save(s: &mut State) {
     s.save_current();
 }
 pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.focused() == Some(captions::INLINE) {
+        if event.is_command('s') {
+            if captions::finish_inline(s) {
+                tx.focus(FOCUS, false);
+                save(s);
+            }
+            return true;
+        }
+        return false;
+    }
     let repeat = tx.key_repeat();
     if event.is_command('f') || event.is_command('o') {
         if !repeat {
@@ -559,7 +569,7 @@ fn monitor(s: &State, width: f32, height: f32) -> El {
         )
 }
 pub(super) fn view(s: &State, width: f32, height: f32) -> El {
-    let main_h = height - 52.0 - lanes::HEIGHT - 26.0;
+    let main_h = height - 52.0 - lanes::height(s) - 26.0;
     let left = (width * 0.17).clamp(234.0, 300.0);
     let right = (width * 0.20).clamp(288.0, 342.0);
     let e = status(s);
@@ -579,7 +589,7 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
         .or(selection_hint.as_deref())
         .or(s.edit.notice)
         .unwrap_or(if s.edit.captions.open {
-            "Drag a subtitle to move it. Drag either edge to trim. S splits at the nearest word."
+            "Click a word to cut before it. Drag a divider to move the split or click it to merge."
         } else {
             "Drag a segment to move it. The top track supplies video. All active tracks mix audio."
         });
@@ -588,7 +598,9 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
         .key(FOCUS)
         // Rune consumes Space on a focusable region before window shortcuts.
         .on_key(|s: &mut State, event, tx| {
-            matches!(&event.key,Key::Text(key) if key==" ") && transport_keys::on_key(s, event, tx)
+            tx.focused() != Some(captions::INLINE)
+                && matches!(&event.key,Key::Text(key) if key==" ")
+                && transport_keys::on_key(s, event, tx)
         })
         .on_key_up(transport_keys::on_key_up)
         .on_window_focus(|s: &mut State, focused, _| {

@@ -12,6 +12,10 @@ pub(super) struct Panel {
     pub(super) selected: Option<usize>,
     selected_id: Option<String>,
     pub(super) drag: Option<lanes::CueDrag>,
+    pub(super) boundary: Option<lanes::BoundaryDrag>,
+    inline: TextEdit,
+    editing: Option<(String, u64)>,
+    keep_punctuation: bool,
     track: usize,
     length: usize,
     pause: usize,
@@ -25,8 +29,12 @@ const PAUSES: [u64; 3] = [500, 800, 300];
 impl Panel {
     pub(super) fn reconcile(&mut self, seq: &Sequence, at: u64) {
         self.drag = None;
+        self.boundary = None;
         self.replace = false;
         let cues = &seq.subtitles.cues;
+        if cues.is_empty() {
+            self.editing = None;
+        }
         self.followed = None;
         let index = self
             .selected_id
@@ -37,6 +45,12 @@ impl Panel {
     }
 
     fn choose(&mut self, cues: &[SubtitleCue], index: Option<usize>) {
+        if self.editing.is_none()
+            && let Some(i) = index
+            && (self.selected_id.as_ref() != Some(&cues[i].id) || self.inline.text != cues[i].text)
+        {
+            self.inline = TextEdit::new(&cues[i].text);
+        }
         self.selected = index;
         self.selected_id = index.map(|i| cues[i].id.clone());
     }
@@ -77,7 +91,11 @@ pub(in crate::ui) fn follow(s: &mut State, tx: &mut Tx) -> bool {
         s.edit.captions.followed = None;
         return false;
     }
-    if panel.drag.is_some() || s.dialog.is_some() {
+    if panel.drag.is_some()
+        || panel.boundary.is_some()
+        || panel.editing.is_some()
+        || s.dialog.is_some()
+    {
         return false;
     }
     let at = sample(s);
@@ -109,8 +127,91 @@ pub(super) fn select(s: &mut State, i: usize) {
     choose(s, Some(i));
     seek(s, at);
 }
-fn edit(s: &mut State, action: Action) -> bool {
+pub(super) fn edit(s: &mut State, action: Action) -> bool {
     command(s, Op::Subtitles { action })
+}
+
+pub(super) const INLINE: &str = "cc-inline";
+
+fn reset_inline(s: &mut State) {
+    s.edit.captions.editing = None;
+    s.edit.captions.inline =
+        selected(s).map_or_else(TextEdit::default, |cue| TextEdit::new(&cue.text));
+}
+
+pub(super) fn finish_inline(s: &mut State) -> bool {
+    let Some((id, version)) = s.edit.captions.editing.as_ref() else {
+        return true;
+    };
+    if status(s).version != *version || selected(s).is_none_or(|cue| cue.id != *id) {
+        s.error = Some("The sequence changed. Reload the subtitle before editing it.".into());
+        return false;
+    }
+    let cue = selected(s).unwrap();
+    let text = s.edit.captions.inline.text.trim();
+    if text != cue.text
+        && !edit(
+            s,
+            Action::Update {
+                id: id.clone(),
+                text: text.into(),
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+            },
+        )
+    {
+        return false;
+    }
+    reset_inline(s);
+    true
+}
+
+fn inline_input(s: &State) -> El {
+    let p = &s.edit.captions;
+    rune::text_input(&p.inline, TextStyle::new(14., 450.))
+        .key(INLINE)
+        .label("Subtitle text")
+        .help("Enter applies changes. Shift+Enter inserts a line break. Esc cancels.")
+        .w_full()
+        .h(64.)
+        .px(8.)
+        .py(6.)
+        .wrap_anywhere()
+        .clip_soft(4.)
+        .fill(c(BG))
+        .border(1., c(if p.editing.is_some() { CYAN } else { LINE }))
+        .on_edit(|s: &mut State| &mut s.edit.captions.inline)
+        .on_focus_change(|s: &mut State, focused, _| {
+            if s.snapshot.editor.is_none() {
+                return;
+            }
+            if focused {
+                if status(s).playing {
+                    command(s, Op::Pause);
+                }
+                if let Some(cue) = selected(s) {
+                    s.edit.captions.editing = Some((cue.id.clone(), status(s).version));
+                }
+            } else if !finish_inline(s) {
+                // A blurred field may be about to unmount. Never bind a
+                // rejected draft to a different selection or version.
+                reset_inline(s);
+            }
+        })
+        .on_input_key(|s: &mut State, event, tx| {
+            if matches!(event.key, Key::Escape) {
+                reset_inline(s);
+                s.error = None;
+                tx.focus(FOCUS, false);
+                return true;
+            }
+            false
+        })
+        .on_submit(|s: &mut State, tx| {
+            if finish_inline(s) {
+                tx.focus(FOCUS, false);
+            }
+        })
 }
 
 pub(super) fn retime(s: &mut State, start_ms: u64, end_ms: u64) {
@@ -137,6 +238,7 @@ fn generate(s: &mut State) {
         track: p.track,
         max_words: WORDS[p.length],
         pause_ms: PAUSES[p.pause],
+        keep_punctuation: p.keep_punctuation,
     };
     if edit(s, action)
         && let Some(i) = nearest(cues(s), status(s).position_ms)
@@ -304,6 +406,13 @@ pub(super) fn list(s: &State, width: f32, height: f32) -> El {
                     .help("Cycle the pause that starts a new subtitle"),
                 ),
         )
+        .child(row().w_full().center_y().gap(5.)
+            .child(label("Commas & periods", 11., MUTED).grow(1.))
+            .child(button("cc-punctuation", if p.keep_punctuation { "Keep" } else { "Remove" },
+                p.keep_punctuation, |s| {
+                    let keep = &mut s.edit.captions.keep_punctuation;
+                    *keep = !*keep;
+                }).h(24.).help("Split at commas and periods. Click to keep or remove them in generated subtitles.")))
         .child(if p.replace {
             row()
                 .w_full()
@@ -331,7 +440,7 @@ pub(super) fn list(s: &State, width: f32, height: f32) -> El {
         col().w_full().px(14.).py(18.).child(wrapped_label(if s.snapshot.project.transcript.is_empty(){
             "Transcribe the source first, or add a subtitle at the playhead."
         }else{
-            "Generate sentences from the selected track. Punctuation and pauses set the breaks. You can merge or split them here."
+            "Split at commas, periods and pauses. Click a word to cut before it, or drag a divider to move the split."
         },12.,MUTED))
     } else {
         col()
@@ -386,7 +495,12 @@ pub(super) fn tools(s: &State) -> El {
             "Edit text",
             false,
             selected.is_some(),
-            |s, tx| open(s, Field::Text, tx),
+            |s, tx| {
+                let input = &mut s.edit.captions.inline;
+                input.anchor = 0;
+                input.focus = input.text.len();
+                tx.focus(INLINE, true);
+            },
         ))
         .child(action_button(
             "cc-prev",
@@ -417,14 +531,12 @@ pub(super) fn tools(s: &State) -> El {
 #[derive(Clone, Copy)]
 enum Field {
     New,
-    Text,
     Color(style::Layer),
 }
 struct Draft {
     version: u64,
     field: Field,
     input: TextEdit,
-    id: Option<String>,
     start: u64,
     end: u64,
 }
@@ -433,7 +545,7 @@ fn open(s: &mut State, field: Field, tx: &mut Tx) {
         command(s, Op::Pause);
     }
     let e = status(s);
-    let (id, start, end, value) = match field {
+    let (start, end, value) = match field {
         Field::New => {
             let start = e.position_ms;
             let end = cues(s)
@@ -445,18 +557,9 @@ fn open(s: &mut State, field: Field, tx: &mut Tx) {
                 s.error = Some("Move the playhead to an empty part of the subtitle lane.".into());
                 return;
             }
-            (None, start, end, "")
+            (start, end, "")
         }
-        Field::Text => {
-            let Some(cue) = selected(s) else { return };
-            (
-                Some(cue.id.clone()),
-                cue.start_ms,
-                cue.end_ms,
-                cue.text.as_str(),
-            )
-        }
-        Field::Color(layer) => (None, 0, 0, layer.color(&sequence(s).subtitles.style)),
+        Field::Color(layer) => (0, 0, layer.color(&sequence(s).subtitles.style)),
     };
     let mut input = TextEdit::new(value);
     input.anchor = 0;
@@ -464,7 +567,6 @@ fn open(s: &mut State, field: Field, tx: &mut Tx) {
         version: e.version,
         field,
         input,
-        id,
         start,
         end,
     });
@@ -484,12 +586,6 @@ fn commit(s: &mut State) {
     let start_ms = d.start;
     let end_ms = d.end;
     let action = match d.field {
-        Field::Text => Action::Update {
-            id: d.id.clone().unwrap(),
-            start_ms,
-            end_ms,
-            text,
-        },
         Field::New => Action::Add {
             start_ms,
             end_ms,

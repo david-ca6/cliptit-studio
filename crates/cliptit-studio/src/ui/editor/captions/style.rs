@@ -146,14 +146,9 @@ pub(in crate::ui::editor) fn inspector(s: &State, width: f32, height: f32) -> El
                         10.,
                         AMBER,
                     ))
-                    .child(
-                        button_tx("cc-edit-cue", "Edit text", false, |s, tx| {
-                            open(s, Field::Text, tx)
-                        })
-                        .h(24.),
-                    ),
+                    .child(label("Enter to apply", 10., MUTED)),
             )
-            .child(wrapped_label(&cue.text, 14., INK));
+            .child(inline_input(s));
         if cue.words.len() > 1 {
             details =
                 details
