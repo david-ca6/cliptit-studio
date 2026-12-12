@@ -1,10 +1,13 @@
-use crate::{CoreError, ErrorCode, MAX_PROJECT_BYTES, Project};
+use crate::{CoreError, ErrorCode, MAX_PROJECT_BYTES, Project, SubtitlePreset, validate_presets};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -13,6 +16,8 @@ pub struct Settings {
     pub scripting_api_port: u16,
     pub follow_playhead: bool,
     pub chat_delay_ms: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_presets: Arc<Vec<SubtitlePreset>>,
 }
 
 impl Default for Settings {
@@ -22,21 +27,45 @@ impl Default for Settings {
             scripting_api_port: 0,
             follow_playhead: true,
             chat_delay_ms: 0,
+            subtitle_presets: Arc::default(),
         }
     }
 }
 
 impl Settings {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        match read_json(path.as_ref(), 64 * 1_024) {
-            Ok(value) => Ok(serde_json::from_value(value)?),
+        match read_json(path.as_ref(), MAX_SETTINGS_BYTES) {
+            Ok(value) => {
+                let settings: Self = serde_json::from_value(value)?;
+                settings.validate()?;
+                Ok(settings)
+            }
             Err(error) if error.code == ErrorCode::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        self.validate()?;
         atomic_json(path.as_ref(), self)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
+        validate_presets(&self.subtitle_presets)?;
+        // Leave room for changes to the other preferences, including the signed delay.
+        let largest = Self {
+            scripting_api_enabled: false,
+            scripting_api_port: u16::MAX,
+            follow_playhead: false,
+            chat_delay_ms: i64::MIN,
+            subtitle_presets: self.subtitle_presets.clone(),
+        };
+        if pretty_size(&largest)? > MAX_SETTINGS_BYTES {
+            return Err(CoreError::validation(
+                "No space for more subtitle presets in settings.",
+            ));
+        }
+        Ok(())
     }
 }
 

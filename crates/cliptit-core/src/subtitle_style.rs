@@ -4,6 +4,60 @@ use serde::{Deserialize, Serialize};
 
 pub const SUBTITLE_FONTS: [&str; 3] = ["Bangers", "Lilita One", "IBM Plex Sans"];
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtitlePreset {
+    pub name: String,
+    pub style: SubtitleStyle,
+}
+
+impl SubtitlePreset {
+    pub fn builtins() -> [Self; 2] {
+        [
+            Self {
+                name: "Comic gold".into(),
+                style: SubtitleStyle::comic(),
+            },
+            Self {
+                name: "Blue pop".into(),
+                style: SubtitleStyle::blue(),
+            },
+        ]
+    }
+}
+
+pub fn valid_subtitle_font(name: &str) -> bool {
+    valid_name(name, 128)
+}
+
+fn valid_name(name: &str, max_len: usize) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= max_len
+        && !name.contains(char::is_control)
+}
+
+pub(crate) fn validate_presets(presets: &[SubtitlePreset]) -> Result<(), CoreError> {
+    let mut names = std::collections::HashSet::from(["custom".to_owned()]);
+    for preset in &SubtitlePreset::builtins() {
+        names.insert(preset.name.to_lowercase());
+    }
+    for preset in presets {
+        if !valid_name(&preset.name, 64) {
+            return Err(CoreError::validation(
+                "Use a preset name with 1 to 64 characters.",
+            ));
+        }
+        if !names.insert(preset.name.to_lowercase()) {
+            return Err(CoreError::validation(
+                "That preset name is in use. Choose another name.",
+            ));
+        }
+        preset.style.validate()?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubtitleStyle {
@@ -57,8 +111,11 @@ impl SubtitleStyle {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        if !SUBTITLE_FONTS.contains(&self.font.as_str()) {
-            return Err(CoreError::validation("Unknown subtitle font"));
+        // A project may come from a machine with different installed families.
+        if !valid_subtitle_font(&self.font) {
+            return Err(CoreError::validation(
+                "Use a font family name with 1 to 128 characters",
+            ));
         }
         if !(24..=180).contains(&self.size)
             || self.inner_px > 24

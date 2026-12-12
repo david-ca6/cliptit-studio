@@ -4,6 +4,7 @@ use super::*;
 use cliptit_core::{EditAction as Edit, EditorCommand as Op, Parameter, Segment, Sequence, TRACKS};
 use rune::{Drag, Phase, Shape};
 
+mod caption_fonts;
 mod caption_preview;
 pub(super) mod captions;
 mod inspector;
@@ -321,6 +322,9 @@ fn save(s: &mut State) {
     s.save_current();
 }
 pub(super) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.edit.captions.picker.is_some() {
+        return false;
+    }
     if tx.focused() == Some(captions::INLINE) {
         if event.is_command('s') {
             if captions::finish_inline(s) {
@@ -598,7 +602,8 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
         .key(FOCUS)
         // Rune consumes Space on a focusable region before window shortcuts.
         .on_key(|s: &mut State, event, tx| {
-            tx.focused() != Some(captions::INLINE)
+            s.edit.captions.picker.is_none()
+                && tx.focused() != Some(captions::INLINE)
                 && matches!(&event.key,Key::Text(key) if key==" ")
                 && transport_keys::on_key(s, event, tx)
         })
@@ -713,4 +718,5 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
                 )
                 .child(mono(shortcuts, 10.0, MUTED)),
         )
+        .children(captions::dropdown(s))
 }
