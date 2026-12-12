@@ -32,6 +32,9 @@ pub const MAX_SUBTITLE_PAUSE_MS: u64 = 60_000;
 
 /// Generated cues break before they exceed this many characters.
 const GENERATED_MAX_CHARS: usize = 84;
+// A packed cue fits the byte limit even with four-byte UTF-8 characters.
+// A longer indivisible word or overlap group gets its own cue.
+const _: () = assert!(GENERATED_MAX_CHARS * 4 <= MAX_SUBTITLE_TEXT_BYTES);
 /// Generated cues break before they exceed this duration.
 const GENERATED_MAX_CUE_MS: u64 = 7_000;
 /// Generated cues stay on screen at least this long when there is room.
@@ -704,7 +707,13 @@ fn generate(
             }
             let (group, rest) = remaining.split_at(n);
             remaining = rest;
-            let word_chars = group.iter().map(|w| w.text.chars().count()).sum::<usize>() + n - 1;
+            // Suffixes contain only ASCII commas and periods.
+            let word_chars = group
+                .iter()
+                .map(|w| w.text.chars().count() + if keep_punctuation { w.suffix.len() } else { 0 })
+                .sum::<usize>()
+                + n
+                - 1;
             if let (Some(first), Some(previous)) = (current.first(), current.last()) {
                 let count = current.len();
                 let split = count + n > max_words
@@ -1180,6 +1189,25 @@ mod tests {
             texts(&track),
             ["Hello there,", "my friend.", "How are you", "today"]
         );
+    }
+
+    #[test]
+    fn retained_punctuation_counts_toward_the_cue_limit() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let stops = ".".repeat(MAX_SUBTITLE_TEXT_BYTES - 1);
+        let source = [span(vec![
+            word("intro", 0, 200),
+            word("x", 200, 400),
+            word(&stops, 400, 500),
+        ])];
+        let kept = generated(&seq, &source, 7);
+        assert_eq!(kept.cues.len(), 2);
+        assert_eq!(kept.cues[0].text, "intro");
+        assert_eq!(kept.cues[1].text, format!("x{stops}"));
+        assert_eq!(kept.cues[1].start_ms, 200);
+        let clean = generate(&seq, &source, 0, 7, 700, false).unwrap();
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].text, "intro x");
     }
 
     #[test]
