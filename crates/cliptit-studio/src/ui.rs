@@ -2581,6 +2581,32 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_picker_keeps_the_current_font_with_different_case() {
+        let mut rt = subtitle_runtime();
+        for font in ["lilita one", "menlo"] {
+            if font == "menlo" && !cfg!(target_os = "macos") {
+                continue;
+            }
+            let style = cliptit_core::SubtitleStyle {
+                font: font.into(),
+                ..cliptit_core::SubtitleStyle::comic()
+            };
+            rt.update(|s, _| s.dispatch(json!({
+                "command":"editor","action":{"op":"subtitles","action":{"op":"set_style","style":style}}
+            })));
+            settle(&mut rt);
+            let version = rt.state.snapshot.editor.as_ref().unwrap().version;
+            click(&mut rt, "cc-font");
+            settle(&mut rt);
+            press(&mut rt, Key::Enter);
+            settle(&mut rt);
+            assert!(rt.find("cc-dropdown").is_none());
+            assert_eq!(subtitle_track(&rt).style, style);
+            assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().version, version);
+        }
+    }
+
+    #[test]
     fn subtitle_picker_searches_fonts_and_saves_reusable_styles() {
         let dir = TempDir::new("subtitle-presets");
         let mut rt = subtitle_runtime();

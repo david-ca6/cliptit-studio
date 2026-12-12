@@ -58,7 +58,7 @@ fn show_picker(s: &mut State, kind: Kind, tx: &mut Tx) {
                 .map(String::from)
                 .chain(caption_fonts::installed().iter().map(|f| f.name.clone()))
                 .collect(),
-            &sequence(s).subtitles.style.font,
+            caption_fonts::canonical_name(&sequence(s).subtitles.style.font).unwrap_or_default(),
         ),
         Kind::Preset => (presets(s).map(|p| p.name.clone()).collect(), current(s)),
     };
@@ -85,6 +85,7 @@ fn select_option(s: &mut State, index: usize) {
     let kind = picker.kind;
     s.edit.captions.picker = None;
     let style = match kind {
+        Kind::Font if name.eq_ignore_ascii_case(&sequence(s).subtitles.style.font) => return,
         Kind::Font => SubtitleStyle {
             font: name,
             ..sequence(s).subtitles.style.clone()
@@ -128,7 +129,7 @@ fn trigger(s: &State, kind: Kind, value: &str) -> El {
 
 pub(super) fn controls(s: &State) -> El {
     let font = &sequence(s).subtitles.style.font;
-    let missing = !SUBTITLE_FONTS.contains(&font.as_str()) && caption_fonts::find(font).is_none();
+    let family = caption_fonts::canonical_name(font);
     let mut controls = col()
         .w_full()
         .gap(9.)
@@ -153,9 +154,9 @@ pub(super) fn controls(s: &State) -> El {
                 .center_y()
                 .gap(6.)
                 .child(label("Font", 12., INK).w(40.))
-                .child(trigger(s, Kind::Font, font)),
+                .child(trigger(s, Kind::Font, family.unwrap_or(font))),
         );
-    if missing {
+    if family.is_none() {
         controls = controls.child(label(
             "Font unavailable. Preview uses IBM Plex Sans.",
             11.,

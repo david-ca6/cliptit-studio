@@ -37,6 +37,13 @@ pub(super) fn installed() -> &'static [Family] {
     })
 }
 
+pub(super) fn canonical_name(name: &str) -> Option<&'static str> {
+    cliptit_core::SUBTITLE_FONTS
+        .into_iter()
+        .find(|f| f.eq_ignore_ascii_case(name))
+        .or_else(|| find(name).map(|f| f.name.as_str()))
+}
+
 pub(super) fn find(name: &str) -> Option<&'static Family> {
     installed()
         .iter()

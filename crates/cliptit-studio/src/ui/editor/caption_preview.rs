@@ -73,11 +73,11 @@ enum FontChoice {
 
 impl FontChoice {
     fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "Lilita One" => Self::LilitaOne,
-            "Bangers" => Self::Bangers,
-            "IBM Plex Sans" => Self::IbmPlexSans,
-            name => caption_fonts::find(name).map_or(Self::IbmPlexSans, |f| Self::System(&f.name)),
+        match caption_fonts::canonical_name(name.trim()) {
+            Some("Lilita One") => Self::LilitaOne,
+            Some("Bangers") => Self::Bangers,
+            Some("IBM Plex Sans") | None => Self::IbmPlexSans,
+            Some(name) => Self::System(name),
         }
     }
 
@@ -1678,6 +1678,7 @@ mod tests {
     fn font_selection_maps_exact_names_and_defaults_safely() {
         assert_eq!(FontChoice::from_name("Lilita One"), FontChoice::LilitaOne);
         assert_eq!(FontChoice::from_name("Bangers"), FontChoice::Bangers);
+        assert_eq!(FontChoice::from_name("lilita one"), FontChoice::LilitaOne);
         assert_eq!(
             FontChoice::from_name("IBM Plex Sans"),
             FontChoice::IbmPlexSans
