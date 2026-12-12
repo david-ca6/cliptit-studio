@@ -3,7 +3,9 @@
 use super::*;
 use cliptit_core::{SubtitleAction as Action, SubtitleCue, SubtitleStyle};
 
+mod picker;
 mod style;
+pub(super) use picker::dropdown;
 pub(super) use style::inspector;
 
 #[derive(Default)]
@@ -24,12 +26,15 @@ pub(super) struct Panel {
     replace: bool,
     followed: Option<usize>,
     draft: Option<Draft>,
+    pub(super) picker: Option<picker::Picker>,
+    preset: Option<String>,
 }
 const WORDS: [usize; 5] = [7, 10, 14, 1, 4];
 const PAUSES: [u64; 3] = [500, 800, 300];
 
 impl Panel {
     pub(super) fn reconcile(&mut self, seq: &Sequence, at: u64) {
+        self.picker = None;
         self.drag = None;
         self.boundary = None;
         self.inline_from = None;
@@ -97,6 +102,7 @@ pub(in crate::ui) fn follow(s: &mut State, tx: &mut Tx) -> bool {
     if panel.drag.is_some()
         || panel.boundary.is_some()
         || panel.editing.is_some()
+        || panel.picker.is_some()
         || s.dialog.is_some()
     {
         return false;
@@ -538,6 +544,7 @@ pub(super) fn tools(s: &State) -> El {
 #[derive(Clone, Copy)]
 enum Field {
     New,
+    Preset,
     Color(style::Layer),
 }
 struct Draft {
@@ -566,6 +573,7 @@ fn open(s: &mut State, field: Field, tx: &mut Tx) {
             }
             (start, end, "")
         }
+        Field::Preset => (0, 0, ""),
         Field::Color(layer) => (0, 0, layer.color(&sequence(s).subtitles.style)),
     };
     let mut input = TextEdit::new(value);
@@ -593,6 +601,14 @@ fn commit(s: &mut State) {
     let start_ms = d.start;
     let end_ms = d.end;
     let action = match d.field {
+        Field::Preset => {
+            let style = &sequence(s).subtitles.style;
+            if s.try_dispatch(json!({"command":"save_subtitle_preset","name":text,"style":style})) {
+                s.edit.captions.preset = Some(text);
+                close(s);
+            }
+            return;
+        }
         Field::New => Action::Add {
             start_ms,
             end_ms,
@@ -617,6 +633,7 @@ fn commit(s: &mut State) {
 pub(in crate::ui) fn title(s: &State) -> &'static str {
     match s.edit.captions.draft.as_ref().map(|d| d.field) {
         Some(Field::New) => "Add subtitle",
+        Some(Field::Preset) => "Save new preset",
         Some(Field::Color(layer)) => layer.title(),
         _ => "Edit subtitle",
     }
@@ -642,6 +659,12 @@ pub(in crate::ui) fn dialog(s: &State) -> (El, El) {
         body = body
             .child(label("Choose a color or enter #RRGGBB", 12., MUTED))
             .child(style::palette(&d.input.text));
+    } else if matches!(d.field, Field::Preset) {
+        body = body.child(label(
+            "Name this style to use it in any project.",
+            12.,
+            MUTED,
+        ));
     } else {
         body = body.child(mono(markers::time_text(d.start, d.end), 12., AMBER));
     }
@@ -652,6 +675,15 @@ pub(in crate::ui) fn dialog(s: &State) -> (El, El) {
             .justify_end()
             .gap(8.)
             .child(button("cc-cancel", "Cancel", false, close))
-            .child(button("cc-apply", "Apply", true, commit)),
+            .child(button(
+                "cc-apply",
+                if matches!(d.field, Field::Preset) {
+                    "Save preset"
+                } else {
+                    "Apply"
+                },
+                true,
+                commit,
+            )),
     )
 }

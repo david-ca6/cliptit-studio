@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = ["gui"]
-gui = ["dep:rune", "dep:ab_glyph"]
+gui = ["dep:rune", "dep:ab_glyph", "dep:fontique"]
 
 [dependencies]
+fontique = { version = "0.12", optional = true }
 ab_glyph = { version = "0.2", optional = true }
 anyhow.workspace = true
 serde.workspace = true

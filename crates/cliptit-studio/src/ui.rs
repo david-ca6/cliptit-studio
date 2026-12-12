@@ -2566,7 +2566,9 @@ mod tests {
         settle(&mut rt);
         assert_eq!(subtitle_track(&rt).cues[0].text, "Try s");
         type_subtitle(&mut rt, "Keep this");
-        click(&mut rt, "cc-blue");
+        click(&mut rt, "cc-preset");
+        settle(&mut rt);
+        click(&mut rt, "cc-option-1");
         settle(&mut rt);
         assert_eq!(subtitle_track(&rt).cues[0].text, "Keep this");
         assert_eq!(
@@ -2576,6 +2578,102 @@ mod tests {
         click(&mut rt, "edit-undo");
         click(&mut rt, "edit-undo");
         assert_eq!(subtitle_track(&rt).cues[0].text, "Try s");
+    }
+
+    #[test]
+    fn subtitle_picker_keeps_the_current_font_with_different_case() {
+        let mut rt = subtitle_runtime();
+        for font in ["lilita one", "menlo"] {
+            if font == "menlo" && !cfg!(target_os = "macos") {
+                continue;
+            }
+            let style = cliptit_core::SubtitleStyle {
+                font: font.into(),
+                ..cliptit_core::SubtitleStyle::comic()
+            };
+            rt.update(|s, _| s.dispatch(json!({
+                "command":"editor","action":{"op":"subtitles","action":{"op":"set_style","style":style}}
+            })));
+            settle(&mut rt);
+            let version = rt.state.snapshot.editor.as_ref().unwrap().version;
+            click(&mut rt, "cc-font");
+            settle(&mut rt);
+            press(&mut rt, Key::Enter);
+            settle(&mut rt);
+            assert!(rt.find("cc-dropdown").is_none());
+            assert_eq!(subtitle_track(&rt).style, style);
+            assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().version, version);
+        }
+    }
+
+    #[test]
+    fn subtitle_picker_searches_fonts_and_saves_reusable_styles() {
+        let dir = TempDir::new("subtitle-presets");
+        let mut rt = subtitle_runtime();
+        rt.state.settings_path = dir.0.join("settings.json");
+        click(&mut rt, "cc-font");
+        settle(&mut rt);
+        assert_inside_window("font menu", rect(&rt, "cc-dropdown"), 1480., 940.);
+        press(&mut rt, Key::Text("no such typeface".into()));
+        settle(&mut rt);
+        assert!(has_text(&rt, "No matches"));
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.find("cc-dropdown").is_none());
+        assert_eq!(subtitle_track(&rt).style.font, "Bangers");
+
+        click(&mut rt, "cc-font");
+        settle(&mut rt);
+        let font = if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "IBM Plex Sans"
+        };
+        press(&mut rt, Key::Text(font.to_lowercase()));
+        settle(&mut rt);
+        assert!(has_text(&rt, font));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).style.font, font);
+        click(&mut rt, "cc-size-plus");
+        let style = subtitle_track(&rt).style.clone();
+        let version = rt.state.snapshot.editor.as_ref().unwrap().version;
+        click(&mut rt, "cc-save-preset");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("My captions".into()));
+        click(&mut rt, "cc-apply");
+        settle(&mut rt);
+        assert!(has_text(&rt, "My captions"));
+        assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().version, version);
+        let saved = cliptit_core::Settings::load(&rt.state.settings_path).unwrap();
+        assert_eq!(saved.subtitle_presets[0].style, style);
+        assert_eq!(saved.subtitle_presets[0].name, "My captions");
+        click(&mut rt, "cc-save-preset");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("MY CAPTIONS".into()));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(has_text(&rt, "in use"));
+        click(&mut rt, "cc-cancel");
+
+        let engine = Engine::with_settings(Engine::demo().snapshot().project, saved);
+        let mut rt = runtime_with(engine, 1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        settle(&mut rt);
+        click(&mut rt, "cc-preset");
+        settle(&mut rt);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).style, style);
+        click(&mut rt, "edit-undo");
+        assert_eq!(
+            subtitle_track(&rt).style,
+            cliptit_core::SubtitleStyle::comic()
+        );
     }
 
     #[test]
@@ -2607,9 +2705,13 @@ mod tests {
         settle(&mut rt);
         assert_eq!(track(&rt).cues[0].text, "I can make this");
         assert_eq!(rt.state.snapshot.editor.as_ref().unwrap().position_ms, 2800);
-        click(&mut rt, "cc-blue");
+        click(&mut rt, "cc-preset");
+        settle(&mut rt);
+        click(&mut rt, "cc-option-1");
         assert_eq!(track(&rt).style, cliptit_core::SubtitleStyle::blue());
-        click(&mut rt, "cc-font-2");
+        click(&mut rt, "cc-font");
+        settle(&mut rt);
+        click(&mut rt, "cc-option-2");
         assert_eq!(track(&rt).style.font, "IBM Plex Sans");
         click(&mut rt, "cc-fill-color");
         settle(&mut rt);
