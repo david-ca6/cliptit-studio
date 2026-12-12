@@ -37,7 +37,7 @@ fn generated_subtitles_use_sequence_time_and_share_editor_history() {
     );
 
     let first = &generated.project.sequences[CLIP].subtitles.cues[0];
-    assert_eq!(first.text, "I can make this.");
+    assert_eq!(first.text, "I can make this");
     assert_eq!((first.start_ms, first.end_ms), (0, 1070));
     assert_eq!((first.words[1].start_ms, first.words[1].end_ms), (150, 320));
     engine
@@ -54,7 +54,7 @@ fn generated_subtitles_use_sequence_time_and_share_editor_history() {
         .unwrap();
     let split = engine.snapshot().sequence.unwrap().subtitles;
     assert_eq!(split.cues[0].text, "I can");
-    assert_eq!(split.cues[1].text, "make this.");
+    assert_eq!(split.cues[1].text, "make this");
     engine
         .execute_json(subtitle(
             json!({"op":"merge","id":split.cues[0].id,"next":true}),
@@ -159,7 +159,7 @@ fn saved_moment_clips_and_offsets_subtitles_without_changing_the_parent() {
     let last = track.active(2750).unwrap();
     assert_eq!((last.start_ms, last.end_ms), (2750, 3050));
     assert_eq!(last.words.len(), 1);
-    assert_eq!(last.text, "Wait,");
+    assert_eq!(last.text, "Wait");
     assert_eq!((last.words[0].start_ms, last.words[0].end_ms), (2750, 3050));
     assert!(track.active(3050).is_none());
     saved.project.validate().unwrap();

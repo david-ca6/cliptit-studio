@@ -12,6 +12,7 @@ use crate::edit::{Sequence, TRACKS};
 use crate::error::{CoreError, ErrorCode};
 use crate::model::{TranscriptSpan, random_id};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Maximum number of cues in one subtitle track.
@@ -31,6 +32,9 @@ pub const MAX_SUBTITLE_PAUSE_MS: u64 = 60_000;
 
 /// Generated cues break before they exceed this many characters.
 const GENERATED_MAX_CHARS: usize = 84;
+// A packed cue fits the byte limit even with four-byte UTF-8 characters.
+// A longer indivisible word or overlap group gets its own cue.
+const _: () = assert!(GENERATED_MAX_CHARS * 4 <= MAX_SUBTITLE_TEXT_BYTES);
 /// Generated cues break before they exceed this duration.
 const GENERATED_MAX_CUE_MS: u64 = 7_000;
 /// Generated cues stay on screen at least this long when there is room.
@@ -78,6 +82,15 @@ pub enum SubtitleAction {
         track: usize,
         max_words: usize,
         pause_ms: u64,
+        #[serde(default)]
+        keep_punctuation: bool,
+    },
+    /// Redistribute two adjacent cues in one undo step. Count words from the
+    /// beginning of the left cue, across both cues.
+    MoveBoundary {
+        id: String,
+        next_id: String,
+        after_word: usize,
     },
     /// Merge a cue with the next (`next = true`) or previous cue. The merged
     /// cue keeps `id`.
@@ -213,8 +226,60 @@ impl SubtitleTrack {
                 track,
                 max_words,
                 pause_ms,
+                keep_punctuation,
             } => {
-                next.cues = generate(sequence, transcript, track, max_words, pause_ms)?;
+                next.cues = generate(
+                    sequence,
+                    transcript,
+                    track,
+                    max_words,
+                    pause_ms,
+                    keep_punctuation,
+                )?;
+            }
+            SubtitleAction::MoveBoundary {
+                id,
+                next_id,
+                after_word,
+            } => {
+                let index = next.index(&id)?;
+                let Some([left, right]) = next.cues.get_mut(index..index + 2) else {
+                    return Err(CoreError::validation("No following subtitle"));
+                };
+                if right.id != next_id {
+                    return Err(CoreError::new(
+                        ErrorCode::Conflict,
+                        "These subtitles are no longer adjacent",
+                    ));
+                }
+                left.ensure_words();
+                right.ensure_words();
+                let count = left.words.len();
+                if after_word != count {
+                    let (donor, cut) = if after_word < count {
+                        (&*left, after_word)
+                    } else {
+                        (&*right, after_word - count)
+                    };
+                    if !donor.split_points().any(|(n, _)| n == cut) {
+                        return Err(CoreError::validation(
+                            "Choose a boundary between non-overlapping words",
+                        ));
+                    }
+                    if locate(&donor.text, &donor.words).is_none() {
+                        return Err(CoreError::validation(
+                            "Correct the subtitle text before moving this split",
+                        ));
+                    }
+                    if after_word < count {
+                        let mut moved = left.split(cut, next_id)?;
+                        std::mem::swap(right, &mut moved);
+                        right.append(moved);
+                    } else {
+                        let rest = right.split(cut, next_id)?;
+                        left.append(std::mem::replace(right, rest));
+                    }
+                }
             }
             SubtitleAction::Merge { id, next: forward } => {
                 let index = next.index(&id)?;
@@ -231,24 +296,14 @@ impl SubtitleTrack {
                     }));
                 };
                 let (first, second) = (index.min(other), index.max(other));
-                let mut second = next.cues.remove(second);
+                let second = next.cues.remove(second);
                 let first = &mut next.cues[first];
-                // Estimate each untimed side within its own bounds before joining.
-                first.ensure_words();
-                second.ensure_words();
-                first.text = format!(
-                    "{}{}{}",
-                    first.text,
-                    separator(&first.text, &second.text),
-                    second.text
-                );
-                first.end_ms = second.end_ms;
-                first.words.extend(second.words);
+                first.append(second);
                 first.id = id;
             }
             SubtitleAction::Split { id, after_word } => {
                 let index = next.index(&id)?;
-                let right = next.cues[index].split(after_word)?;
+                let right = next.cues[index].split(after_word, random_id()?)?;
                 next.cues.insert(index + 1, right);
             }
             SubtitleAction::Update {
@@ -355,6 +410,39 @@ impl SubtitleCue {
         Ok(())
     }
 
+    /// Count on the left and timeline time of each lossless word cut.
+    pub fn split_points(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let mut end = self.start_ms;
+        self.words
+            .windows(2)
+            .enumerate()
+            .filter_map(move |(i, pair)| {
+                end = end.max(pair[0].end_ms);
+                let at = pair[1].start_ms;
+                (at > pair[0].start_ms && at >= end && at < self.end_ms).then_some((i + 1, at))
+            })
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.ensure_words();
+        other.ensure_words();
+        self.text.push_str(separator(&self.text, &other.text));
+        self.text.push_str(&other.text);
+        self.end_ms = other.end_ms;
+        self.words.extend(other.words);
+    }
+
+    /// Use the same timing estimates for timeline hit testing and editing.
+    pub fn timed(&self) -> Cow<'_, Self> {
+        if self.words.is_empty() {
+            let mut cue = self.clone();
+            cue.ensure_words();
+            Cow::Owned(cue)
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
+
     fn ensure_words(&mut self) {
         if self.words.is_empty() {
             self.words = synthesize(&tokens(&self.text), self.start_ms, self.end_ms);
@@ -363,7 +451,7 @@ impl SubtitleCue {
 
     /// Keep the first `after_word` words here and return the rest as a new
     /// cue. Both parts keep their exact text.
-    fn split(&mut self, after_word: usize) -> Result<SubtitleCue, CoreError> {
+    fn split(&mut self, after_word: usize, right_id: String) -> Result<SubtitleCue, CoreError> {
         self.ensure_words();
         let count = self.words.len();
         if after_word == 0 || after_word >= count {
@@ -402,7 +490,7 @@ impl SubtitleCue {
             word.end_ms = word.end_ms.max(word.start_ms);
         }
         let right = SubtitleCue {
-            id: random_id()?,
+            id: right_id,
             start_ms: boundary,
             end_ms: self.end_ms,
             text: right_text,
@@ -466,6 +554,7 @@ impl SubtitleCue {
 /// One transcript word on the source timeline, borrowed from the transcript.
 #[derive(Clone, Copy)]
 struct SourceWord<'a> {
+    suffix: &'a str,
     span: usize,
     ordinal: usize,
     text: &'a str,
@@ -480,7 +569,7 @@ impl SourceWord<'_> {
 }
 
 /// One word mapped onto the sequence timeline.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Mapped<'a> {
     ordinal: usize,
     text: &'a str,
@@ -488,6 +577,7 @@ struct Mapped<'a> {
     end: u64,
     /// Index into the sorted lane segments.
     segment: usize,
+    suffix: Cow<'a, str>,
 }
 
 fn generate(
@@ -496,6 +586,7 @@ fn generate(
     track: usize,
     max_words: usize,
     pause_ms: u64,
+    keep_punctuation: bool,
 ) -> Result<Vec<SubtitleCue>, CoreError> {
     if track >= TRACKS {
         return Err(CoreError::validation(format!(
@@ -557,8 +648,40 @@ fn generate(
             start: at + (word.start.max(source_in) - source_in),
             end: at + (word.end.min(source_out) - source_in),
             segment: index,
+            suffix: Cow::Borrowed(word.suffix),
         }));
         mapped.sort_unstable_by_key(|word| (word.start, word.ordinal));
+        // Some recognizers emit punctuation as its own timed token. Attach it
+        // before counting words, so even One word never creates a comma cue.
+        let punctuation = |word: &Mapped<'_>| word.text.trim_matches([',', '.']).is_empty();
+        mapped.dedup_by(|word, prior| {
+            if !punctuation(word) {
+                return false;
+            }
+            if !keep_punctuation {
+                prior.suffix = Cow::Borrowed(word.text);
+                return true;
+            }
+            let suffix = prior.suffix.to_mut();
+            suffix.push_str(word.text);
+            suffix.push_str(&word.suffix);
+            true
+        });
+        if mapped.first().is_some_and(punctuation) {
+            mapped.remove(0);
+        }
+        if mapped.is_empty() {
+            continue;
+        }
+        if keep_punctuation
+            && mapped
+                .iter()
+                .any(|w| w.text.len() + w.suffix.len() > MAX_SUBTITLE_TEXT_BYTES)
+        {
+            return Err(CoreError::validation(
+                "A word with punctuation exceeds the subtitle text limit",
+            ));
+        }
         let mut current: Vec<Mapped> = Vec::new();
         let mut chars = 0;
         let mut last_end = 0;
@@ -584,11 +707,19 @@ fn generate(
             }
             let (group, rest) = remaining.split_at(n);
             remaining = rest;
-            let word_chars = group.iter().map(|w| w.text.chars().count()).sum::<usize>() + n - 1;
+            // Suffixes contain only ASCII commas and periods.
+            let word_chars = group
+                .iter()
+                .map(|w| w.text.chars().count() + if keep_punctuation { w.suffix.len() } else { 0 })
+                .sum::<usize>()
+                + n
+                - 1;
             if let (Some(first), Some(previous)) = (current.first(), current.last()) {
                 let count = current.len();
                 let split = count + n > max_words
                     || (pause_ms > 0 && word.start.saturating_sub(last_end) >= pause_ms)
+                    || !previous.suffix.is_empty()
+                    || trailing(previous.text) == Some(',')
                     || ends_sentence(previous.text)
                     || (ends_clause(previous.text) && count * 2 >= max_words)
                     || chars + 1 + word_chars > GENERATED_MAX_CHARS
@@ -619,7 +750,7 @@ fn generate(
     for (index, group) in groups.iter().enumerate() {
         let start = group[0].start;
         let next_start = groups.get(index + 1).map_or(u64::MAX, |next| next[0].start);
-        let last = group[group.len() - 1];
+        let last = &group[group.len() - 1];
         let (at, source_in, source_out) = runs[last.segment];
         let segment_end = at + (source_out - source_in);
         let spoken_end = group.iter().map(|word| word.end).max().unwrap_or(start);
@@ -633,23 +764,43 @@ fn generate(
         // the cue non-empty and inside the sequence.
         let end = end.max(start + 1);
         debug_assert!(end <= next_start);
-        let words: Vec<CaptionWord> = group
-            .iter()
-            .map(|word| CaptionWord {
-                text: word.text.to_owned(),
+        let mut words = Vec::with_capacity(group.len());
+        let mut text = String::new();
+        for word in group {
+            let mut token = display_word(word, keep_punctuation);
+            text.push_str(separator(&text, &token));
+            text.push_str(&token);
+            // The cue can hold punctuation beyond the timed token's byte
+            // limit. Keep that suffix in the display text only.
+            if token.len() > MAX_SUBTITLE_WORD_BYTES && keep_punctuation {
+                token.truncate(word.text.len());
+            }
+            words.push(CaptionWord {
+                text: token,
                 start_ms: word.start,
                 end_ms: word.end,
-            })
-            .collect();
+            });
+        }
         cues.push(SubtitleCue {
             id: random_id()?,
             start_ms: start,
             end_ms: end,
-            text: join(&words),
+            text,
             words,
         });
     }
     Ok(cues)
+}
+
+fn display_word(word: &Mapped<'_>, keep: bool) -> String {
+    if keep {
+        return format!("{}{}", word.text, word.suffix);
+    }
+    // Keep decimals, thousands separators, URLs and closing quotes.
+    let base = word.text.trim_end_matches(CLOSERS);
+    let mut text = base.trim_end_matches([',', '.']).to_owned();
+    text.push_str(&word.text[base.len()..]);
+    text
 }
 
 /// Flatten transcript words, sorted by midpoint. Spans without timed words
@@ -659,7 +810,21 @@ fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
     let mut words = Vec::new();
     for (span_idx, span) in transcript.iter().enumerate() {
         let before = words.len();
+        // Some models put stops in the passage only. Borrow those tokens
+        // only when the entire passage aligns, without guessing offsets.
+        let aligned = span.text.split_whitespace().count() == span.words.len()
+            && span
+                .text
+                .split_whitespace()
+                .zip(&span.words)
+                .all(|(token, word)| {
+                    token
+                        .strip_prefix(word.text.trim())
+                        .is_some_and(|rest| rest.trim_matches([',', '.']).is_empty())
+                });
+        let mut passage = span.text.split_whitespace();
         for word in &span.words {
+            let from = words.len();
             spread(
                 &tokens(&word.text),
                 word.start_ms,
@@ -667,6 +832,12 @@ fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
                 span_idx,
                 &mut words,
             );
+            if aligned {
+                let token = passage.next().unwrap();
+                if let Some(last) = words[from..].last_mut() {
+                    last.suffix = &token[word.text.trim().len()..];
+                }
+            }
         }
         if words.len() == before {
             spread(
@@ -684,26 +855,33 @@ fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
     // Retain the maximum repetition count across overlapping spans, so
     // a repeated utterance in one span survives an overlapping ASR chunk.
     let mut counts = HashMap::new();
-    words.retain(|word| {
+    let mut positions = HashMap::new();
+    let mut retained = 0;
+    for i in 0..words.len() {
+        let word = words[i];
         let times = (word.start, word.end);
         if previous != Some(times) {
             counts.clear();
+            positions.clear();
             previous = Some(times);
         }
-        let (span, count, kept) = counts
-            .entry(word.text)
-            .or_insert((word.span, 0usize, 0usize));
+        let (span, count) = counts.entry(word.text).or_insert((word.span, 0usize));
         if *span != word.span {
             *span = word.span;
             *count = 0;
         }
         *count += 1;
-        if *count <= *kept {
-            return false;
+        // Identity uses the model token and occurrence within this span.
+        // Preserve passage punctuation even if only a later chunk has it.
+        let index = *positions.entry((word.text, *count)).or_insert(retained);
+        if index == retained {
+            words[retained] = word;
+            retained += 1;
+        } else if word.suffix.len() > words[index].suffix.len() {
+            words[index].suffix = word.suffix;
         }
-        *kept = *count;
-        true
-    });
+    }
+    words.truncate(retained);
     words
 }
 
@@ -717,6 +895,7 @@ fn spread<'a>(
     let end = end.max(start);
     for ((start, end), text) in weights(tokens, start, end).zip(tokens) {
         out.push(SourceWord {
+            suffix: "",
             text,
             start,
             end,
@@ -841,21 +1020,33 @@ fn join(words: &[CaptionWord]) -> String {
 /// Byte offset after each word, if all words appear in order in the text.
 fn locate(text: &str, words: &[CaptionWord]) -> Option<Vec<usize>> {
     let mut cursor = 0;
-    words
-        .iter()
-        .map(|word| {
-            cursor += text[cursor..].find(word.text.as_str())? + word.text.len();
-            Some(cursor)
-        })
-        .collect()
+    let mut offsets = Vec::with_capacity(words.len());
+    for word in words {
+        let start = cursor + text[cursor..].find(word.text.as_str())?;
+        if let Some(last) = offsets.last_mut() {
+            *last += text[cursor..start]
+                .bytes()
+                .take_while(|b| matches!(b, b',' | b'.'))
+                .count();
+        }
+        cursor = start + word.text.len();
+        offsets.push(cursor);
+    }
+    if let Some(last) = offsets.last_mut() {
+        *last += text[cursor..]
+            .bytes()
+            .take_while(|b| matches!(b, b',' | b'.'))
+            .count();
+    }
+    Some(offsets)
 }
 
+const CLOSERS: [char; 9] = [
+    '"', '\'', ')', ']', '\u{201d}', '\u{2019}', '\u{300d}', '\u{300f}', '\u{bb}',
+];
+
 fn trailing(text: &str) -> Option<char> {
-    text.trim_end_matches([
-        '"', '\'', ')', ']', '\u{201d}', '\u{2019}', '\u{300d}', '\u{300f}', '\u{bb}',
-    ])
-    .chars()
-    .next_back()
+    text.trim_end_matches(CLOSERS).chars().next_back()
 }
 
 fn ends_sentence(text: &str) -> bool {
@@ -951,6 +1142,7 @@ mod tests {
             track: 0,
             max_words,
             pause_ms,
+            keep_punctuation: true,
         }
     }
 
@@ -995,7 +1187,152 @@ mod tests {
         let track = generated(&sequence, &sample(), 10);
         assert_eq!(
             texts(&track),
-            ["Hello there, my friend.", "How are you", "today"]
+            ["Hello there,", "my friend.", "How are you", "today"]
+        );
+    }
+
+    #[test]
+    fn retained_punctuation_counts_toward_the_cue_limit() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let stops = ".".repeat(MAX_SUBTITLE_TEXT_BYTES - 1);
+        let source = [span(vec![
+            word("intro", 0, 200),
+            word("x", 200, 400),
+            word(&stops, 400, 500),
+        ])];
+        let kept = generated(&seq, &source, 7);
+        assert_eq!(kept.cues.len(), 2);
+        assert_eq!(kept.cues[0].text, "intro");
+        assert_eq!(kept.cues[1].text, format!("x{stops}"));
+        assert_eq!(kept.cues[1].start_ms, 200);
+        let clean = generate(&seq, &source, 0, 7, 700, false).unwrap();
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].text, "intro x");
+    }
+
+    #[test]
+    fn punctuation_keeps_max_length_words_valid() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let long = "x".repeat(MAX_SUBTITLE_WORD_BYTES);
+        let source = [span(vec![word(&long, 0, 200), word(",", 200, 201)])];
+        let track = generated(&seq, &source, 1);
+        assert_eq!(track.cues[0].text, format!("{long},"));
+        assert_eq!(track.cues[0].words.len(), 1);
+        assert_eq!(track.cues[0].words[0].end_ms, 200);
+        let mut cue = track.cues[0].clone();
+        let mut next = cue.clone();
+        next.update("next", 600, 800).unwrap();
+        cue.append(next);
+        let tail = cue.split(1, "tail".into()).unwrap();
+        assert_eq!(cue.text, format!("{long},"));
+        assert_eq!(tail.text, "next");
+    }
+
+    #[test]
+    fn punctuation_keeps_each_standalone_mark() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let source = [span(vec![
+            word("Wait", 0, 200),
+            word(".", 200, 201),
+            word(".", 201, 202),
+            word(".", 202, 203),
+            word("what?", 300, 500),
+        ])];
+        assert_eq!(texts(&generated(&seq, &source, 1)), ["Wait...", "what?"]);
+    }
+
+    #[test]
+    fn punctuation_in_passage_does_not_duplicate_timed_words() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let raw = span(vec![word("hello", 0, 200)]);
+        let mut punctuated = raw.clone();
+        punctuated.text.push(',');
+        for spans in [[punctuated.clone(), raw.clone()], [raw, punctuated]] {
+            assert_eq!(texts(&generated(&seq, &spans, 1)), ["hello,"]);
+            let clean = generate(&seq, &spans, 0, 1, 0, false).unwrap();
+            assert_eq!(clean[0].text, "hello");
+        }
+    }
+
+    #[test]
+    fn punctuation_breaks_before_cleanup_and_never_changes_model_times() {
+        let seq = Sequence::new(0, 5000).unwrap();
+        let mut passage = span(vec![
+            word("Chat", 0, 300),
+            word("we", 310, 450),
+            word("won", 460, 650),
+        ]);
+        passage.text = "Chat, we won.".into();
+        let spans = vec![
+            passage,
+            span(vec![
+                word("1,000.50", 700, 800),
+                word(",", 800, 810),
+                word("really?", 820, 950),
+                word("\"Yes.\"", 950, 1000),
+            ]),
+        ];
+        let clean = generate(&seq, &spans, 0, 10, 0, false).unwrap();
+        let kept = generate(&seq, &spans, 0, 10, 0, true).unwrap();
+        let lines = |cues: &[SubtitleCue]| cues.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            lines(&clean),
+            ["Chat", "we won", "1,000.50", "really?", "\"Yes\""]
+        );
+        assert_eq!(
+            lines(&kept),
+            ["Chat,", "we won.", "1,000.50,", "really?", "\"Yes.\""]
+        );
+        for (a, b) in clean.iter().zip(&kept) {
+            assert_eq!((a.start_ms, a.end_ms), (b.start_ms, b.end_ms));
+            assert_eq!(a.words.len(), b.words.len());
+        }
+        assert_eq!(clean[2].words[0].end_ms, 800);
+        assert_eq!(clean[1].words[1].text, "won");
+    }
+
+    #[test]
+    fn moving_a_boundary_keeps_both_ids_all_words_and_outer_bounds() {
+        let seq = Sequence::new(0, 5000).unwrap();
+        let initial = generated(&seq, &sample(), 10);
+        let action = |n| SubtitleAction::MoveBoundary {
+            id: initial.cues[0].id.clone(),
+            next_id: initial.cues[1].id.clone(),
+            after_word: n,
+        };
+        let mut track = initial.clone();
+        for (n, at, expected) in [
+            (1, 1300, ["Hello", "there, my friend."]),
+            (3, 1800, ["Hello there, my", "friend."]),
+        ] {
+            track = track.edited(action(n), &seq, &[]).unwrap();
+            assert_eq!(&texts(&track)[..2], &expected);
+            let [a, b] = &track.cues[..2] else {
+                unreachable!()
+            };
+            assert_eq!(a.id, initial.cues[0].id);
+            assert_eq!(b.id, initial.cues[1].id);
+            assert_eq!(
+                (a.start_ms, a.end_ms, b.start_ms, b.end_ms),
+                (1000, at, at, 2200)
+            );
+            assert!(
+                track
+                    .cues
+                    .iter()
+                    .flat_map(|c| &c.words)
+                    .eq(initial.cues.iter().flat_map(|c| &c.words))
+            );
+        }
+        for n in [0, 4, usize::MAX] {
+            assert!(track.edited(action(n), &seq, &[]).is_err());
+        }
+        track.cues[0].words[0].end_ms = 1650;
+        assert!(track.edited(action(1), &seq, &[]).is_err());
+        track.cues.swap(1, 2);
+        assert_eq!(
+            track.edited(action(1), &seq, &[]).unwrap_err().code,
+            ErrorCode::Conflict
         );
     }
 
@@ -1037,15 +1374,15 @@ mod tests {
         let track = generated(&sequence, &transcript, 10);
         assert_eq!(
             texts(&track),
-            ["Hello there, my", "Hello there, my", "today"]
+            ["Hello there,", "my", "Hello there,", "my", "today"]
         );
         assert_eq!(track.cues[0].start_ms, 0);
-        assert_eq!(track.cues[1].start_ms, 760);
+        assert_eq!(track.cues[2].start_ms, 760);
         // The word at source 1_700..1_800 is clipped at the cut.
-        assert_eq!(track.cues[0].words[2].end_ms, 760);
-        assert_eq!(track.cues[0].end_ms, 760);
+        assert_eq!(track.cues[1].words[0].end_ms, 760);
+        assert_eq!(track.cues[1].end_ms, 760);
         assert_eq!(
-            (track.cues[2].start_ms, track.cues[2].words[0].end_ms),
+            (track.cues[4].start_ms, track.cues[4].words[0].end_ms),
             (1_520, 1_920)
         );
         // The transcript is not changed.
@@ -1083,6 +1420,7 @@ mod tests {
                     track: 1,
                     max_words: 5,
                     pause_ms: 0,
+                    keep_punctuation: true,
                 },
                 &sequence,
                 &sample(),
@@ -1329,6 +1667,7 @@ mod tests {
                     track: TRACKS,
                     max_words: 3,
                     pause_ms: 0,
+                    keep_punctuation: true,
                 },
                 &sequence,
                 &sample(),
@@ -1347,7 +1686,7 @@ mod tests {
             .edited(generate_action(10, 700), &sequence, &sample())
             .unwrap();
         assert_eq!(again.style, track.style);
-        assert_eq!(again.cues.len(), 3);
+        assert_eq!(again.cues.len(), 4);
     }
 
     #[test]

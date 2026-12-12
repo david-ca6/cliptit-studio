@@ -3,6 +3,16 @@ use crate::ui::timeline::perf::{
     project_waveform_columns, select_waveform_peaks, visible_waveform_slice,
 };
 
+mod words;
+pub(super) use words::BoundaryDrag;
+
+fn show_words(s: &State) -> bool {
+    s.edit.captions.open && !sequence(s).subtitles.cues.is_empty()
+}
+pub(super) fn height(s: &State) -> f32 {
+    HEIGHT + if show_words(s) { words::HEIGHT } else { 0. }
+}
+
 const GUTTER: f32 = 142.0;
 const LANE: f32 = 64.0;
 const RULER: f32 = 26.0;
@@ -599,7 +609,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
         .set([w.x(status(s).position_ms).min(w.width - 1.), 0.]);
     col()
         .w_full()
-        .h(HEIGHT)
+        .h(height(s))
         .fill(c(BG))
         .child(tools(s, w))
         .child(
@@ -608,6 +618,25 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 .child(mono("LINKED A/V", 9.0, MUTED).w(GUTTER).pl(12.0).pt(6.0))
                 .child(ruler),
         )
+        .child(rune::memo(
+            "cc-words-row",
+            (
+                e.version,
+                s.edit.captions.open,
+                s.edit.captions.selected,
+                s.edit.captions.boundary,
+                w.start,
+                w.span,
+                w.width.to_bits(),
+            ),
+            || {
+                if show_words(s) {
+                    words::view(s, w)
+                } else {
+                    el().h(0.)
+                }
+            },
+        ))
         .child(rune::memo(
             "cc-timeline",
             (
@@ -646,7 +675,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
                 .live_offset(&s.edit.live.head)
                 .key("edit-playhead")
                 .w(1.0)
-                .h(HEIGHT - TOOLS)
+                .h(height(s) - TOOLS)
                 .fill(c(CYAN))
                 .frame_motion(rune::Anim::INSTANT),
         )
