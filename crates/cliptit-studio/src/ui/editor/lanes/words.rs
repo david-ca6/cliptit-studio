@@ -10,6 +10,7 @@ pub(in crate::ui::editor) struct BoundaryDrag {
     left: usize,
     version: u64,
     moved: bool,
+    original_count: usize,
     count: usize,
     at: u64,
 }
@@ -35,20 +36,31 @@ fn divider(w: Window, i: usize, right: &SubtitleCue, version: u64) -> El {
         .hover(c(CYAN).alpha(0.24))
         .child(el().w(4.).h(HEIGHT - 4.).radius(2.).fill(c(CYAN)))
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
-            if d.cancelled() || status(s).version != version {
+            if d.cancelled() || s.snapshot.editor.is_none() {
                 s.edit.captions.boundary = None;
                 return;
             }
+            // Only the input blur may advance the rendered version. Any
+            // other edit invalidates the rendered pair of neighbors.
+            let stale =
+                status(s).version != version && s.edit.captions.inline_from != Some(version);
+            if d.phase == Phase::Down && (stale || !captions::finish_inline(s)) {
+                return;
+            }
+            let current = status(s).version;
             let cues = &s.snapshot.sequence.as_ref().unwrap().subtitles.cues;
             let Some([left, right]) = cues.get(i..i + 2) else {
                 return;
             };
+            let left = left.timed();
+            let right = right.timed();
             let n = left.words.len();
             if d.phase == Phase::Down {
                 tx.focus(FOCUS, false);
                 s.edit.captions.boundary = Some(BoundaryDrag {
                     left: i,
-                    version,
+                    version: current,
+                    original_count: n,
                     moved: false,
                     count: n,
                     at: right.start_ms,
@@ -60,10 +72,10 @@ fn divider(w: Window, i: usize, right: &SubtitleCue, version: u64) -> El {
                 .edit
                 .captions
                 .boundary
-                .filter(|b| b.left == i && b.version == version)
+                .filter(|b| b.left == i && b.version == current)
             {
                 drag.moved |= d.dx.abs() > 3. || d.dy.abs() > 3.;
-                (drag.count, drag.at) = nearest(left, right, w.at(x + d.dx));
+                (drag.count, drag.at) = nearest(&left, &right, w.at(x + d.dx));
                 if d.phase == Phase::Up {
                     s.edit.captions.boundary = None;
                     let id = left.id.clone();
@@ -111,6 +123,7 @@ pub(super) fn view(s: &State, w: Window) -> El {
             handles.push(divider(w, i - 1, cue, version));
             last_handle = x;
         }
+        let cue = cue.timed();
         let mut points = cue.split_points().peekable();
         for (j, word) in cue.words.iter().enumerate() {
             let cut = points.next_if(|&(n, _)| n == j).is_some();
@@ -127,11 +140,7 @@ pub(super) fn view(s: &State, w: Window) -> El {
             }
             let selected =
                 if let Some(b) = panel.boundary.filter(|b| b.left == i || b.left + 1 == i) {
-                    let index = if i == b.left {
-                        j
-                    } else {
-                        cues[b.left].words.len() + j
-                    };
+                    let index = if i == b.left { j } else { b.original_count + j };
                     index < b.count
                 } else {
                     panel.selected == Some(i)

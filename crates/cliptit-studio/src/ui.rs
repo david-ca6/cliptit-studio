@@ -2497,6 +2497,59 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_drag_counts_the_untimed_left_cue_before_the_right_word() {
+        let mut project = subtitle_runtime().state.snapshot.project.clone();
+        let cues = &mut project
+            .sequences
+            .get_mut("demo-marker-duck")
+            .unwrap()
+            .subtitles
+            .cues;
+        cues[1].text = "one two three".into();
+        cues[1].words.clear();
+        let right = cues[2].id.clone();
+        let mut rt = runtime_with(Engine::new(project), 1480., 940.);
+        settle(&mut rt);
+        click(&mut rt, "open-clip-demo-marker-duck");
+        click(&mut rt, "edit-subtitles");
+        click(&mut rt, "cc-word-zoom");
+        settle(&mut rt);
+        let (x, y) = rt.find(&format!("cc-divider-{right}")).unwrap();
+        let target = rect(&rt, &format!("cc-token-{right}-1"))[0];
+        rt.pointer_down(x, y);
+        rt.pointer_move(target, y);
+        rt.frame(0.016);
+        rt.pointer_up(target, y);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[1].text, "one two three the");
+        assert_eq!(subtitle_track(&rt).cues[2].text, "duck has a health bar!");
+    }
+
+    #[test]
+    fn subtitle_inline_blur_preserves_the_first_divider_drag() {
+        let mut rt = subtitle_runtime();
+        let id = subtitle_track(&rt).cues[0].id.clone();
+        click(&mut rt, "cc-word-zoom");
+        settle(&mut rt);
+        click(&mut rt, &format!("cc-token-{id}-2"));
+        settle(&mut rt);
+        type_subtitle(&mut rt, "try this");
+        let right = &subtitle_track(&rt).cues[1].id;
+        let (x, y) = rt.find(&format!("cc-divider-{right}")).unwrap();
+        let target = rect(&rt, &format!("cc-token-{right}-1"))[0];
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_move(target, y);
+        rt.frame(0.016);
+        rt.pointer_up(target, y);
+        settle(&mut rt);
+        assert_eq!(subtitle_track(&rt).cues[0].text, "I can try");
+        assert_eq!(subtitle_track(&rt).cues[1].text, "this");
+        click(&mut rt, "edit-undo");
+        assert_eq!(subtitle_track(&rt).cues[1].text, "try this");
+    }
+
+    #[test]
     fn subtitle_inline_owns_keys_applies_on_enter_or_blur_and_cancels_on_escape() {
         let mut rt = subtitle_runtime();
         let original = subtitle_track(&rt).clone();

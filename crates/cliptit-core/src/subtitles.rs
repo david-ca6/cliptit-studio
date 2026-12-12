@@ -12,6 +12,7 @@ use crate::edit::{Sequence, TRACKS};
 use crate::error::{CoreError, ErrorCode};
 use crate::model::{TranscriptSpan, random_id};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Maximum number of cues in one subtitle track.
@@ -428,6 +429,17 @@ impl SubtitleCue {
         self.words.extend(other.words);
     }
 
+    /// Use the same timing estimates for timeline hit testing and editing.
+    pub fn timed(&self) -> Cow<'_, Self> {
+        if self.words.is_empty() {
+            let mut cue = self.clone();
+            cue.ensure_words();
+            Cow::Owned(cue)
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
+
     fn ensure_words(&mut self) {
         if self.words.is_empty() {
             self.words = synthesize(&tokens(&self.text), self.start_ms, self.end_ms);
@@ -539,6 +551,7 @@ impl SubtitleCue {
 /// One transcript word on the source timeline, borrowed from the transcript.
 #[derive(Clone, Copy)]
 struct SourceWord<'a> {
+    suffix: &'a str,
     span: usize,
     ordinal: usize,
     text: &'a str,
@@ -553,7 +566,7 @@ impl SourceWord<'_> {
 }
 
 /// One word mapped onto the sequence timeline.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Mapped<'a> {
     ordinal: usize,
     text: &'a str,
@@ -561,7 +574,7 @@ struct Mapped<'a> {
     end: u64,
     /// Index into the sorted lane segments.
     segment: usize,
-    suffix: &'a str,
+    suffix: Cow<'a, str>,
 }
 
 fn generate(
@@ -632,26 +645,39 @@ fn generate(
             start: at + (word.start.max(source_in) - source_in),
             end: at + (word.end.min(source_out) - source_in),
             segment: index,
-            suffix: "",
+            suffix: Cow::Borrowed(word.suffix),
         }));
         mapped.sort_unstable_by_key(|word| (word.start, word.ordinal));
         // Some recognizers emit punctuation as its own timed token. Attach it
         // before counting words, so even One word never creates a comma cue.
-        let mut kept = 0;
-        for i in 0..mapped.len() {
-            let word = mapped[i];
-            if word.text.trim_matches([',', '.']).is_empty() {
-                if kept > 0 {
-                    mapped[kept - 1].suffix = word.text;
-                }
-            } else {
-                mapped[kept] = word;
-                kept += 1;
+        let punctuation = |word: &Mapped<'_>| word.text.trim_matches([',', '.']).is_empty();
+        mapped.dedup_by(|word, prior| {
+            if !punctuation(word) {
+                return false;
             }
+            if !keep_punctuation {
+                prior.suffix = Cow::Borrowed(word.text);
+                return true;
+            }
+            let suffix = prior.suffix.to_mut();
+            suffix.push_str(word.text);
+            suffix.push_str(&word.suffix);
+            true
+        });
+        if mapped.first().is_some_and(punctuation) {
+            mapped.remove(0);
         }
-        mapped.truncate(kept);
         if mapped.is_empty() {
             continue;
+        }
+        if keep_punctuation
+            && mapped
+                .iter()
+                .any(|w| w.text.len() + w.suffix.len() > MAX_SUBTITLE_TEXT_BYTES)
+        {
+            return Err(CoreError::validation(
+                "A word with punctuation exceeds the subtitle text limit",
+            ));
         }
         let mut current: Vec<Mapped> = Vec::new();
         let mut chars = 0;
@@ -715,7 +741,7 @@ fn generate(
     for (index, group) in groups.iter().enumerate() {
         let start = group[0].start;
         let next_start = groups.get(index + 1).map_or(u64::MAX, |next| next[0].start);
-        let last = group[group.len() - 1];
+        let last = &group[group.len() - 1];
         let (at, source_in, source_out) = runs[last.segment];
         let segment_end = at + (source_out - source_in);
         let spoken_end = group.iter().map(|word| word.end).max().unwrap_or(start);
@@ -729,19 +755,28 @@ fn generate(
         // the cue non-empty and inside the sequence.
         let end = end.max(start + 1);
         debug_assert!(end <= next_start);
-        let words: Vec<CaptionWord> = group
-            .iter()
-            .map(|word| CaptionWord {
-                text: display_word(word, keep_punctuation),
+        let mut words = Vec::with_capacity(group.len());
+        let mut text = String::new();
+        for word in group {
+            let mut token = display_word(word, keep_punctuation);
+            text.push_str(separator(&text, &token));
+            text.push_str(&token);
+            // The cue can hold punctuation beyond the timed token's byte
+            // limit. Keep that suffix in the display text only.
+            if token.len() > MAX_SUBTITLE_WORD_BYTES && keep_punctuation {
+                token.truncate(word.text.len());
+            }
+            words.push(CaptionWord {
+                text: token,
                 start_ms: word.start,
                 end_ms: word.end,
-            })
-            .collect();
+            });
+        }
         cues.push(SubtitleCue {
             id: random_id()?,
             start_ms: start,
             end_ms: end,
-            text: join(&words),
+            text,
             words,
         });
     }
@@ -780,18 +815,20 @@ fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
                 });
         let mut passage = span.text.split_whitespace();
         for word in &span.words {
-            let text = if aligned {
-                passage.next().unwrap()
-            } else {
-                &word.text
-            };
+            let from = words.len();
             spread(
-                &tokens(text),
+                &tokens(&word.text),
                 word.start_ms,
                 word.end_ms,
                 span_idx,
                 &mut words,
             );
+            if aligned {
+                let token = passage.next().unwrap();
+                if let Some(last) = words[from..].last_mut() {
+                    last.suffix = &token[word.text.trim().len()..];
+                }
+            }
         }
         if words.len() == before {
             spread(
@@ -809,26 +846,33 @@ fn source_words(transcript: &[TranscriptSpan]) -> Vec<SourceWord<'_>> {
     // Retain the maximum repetition count across overlapping spans, so
     // a repeated utterance in one span survives an overlapping ASR chunk.
     let mut counts = HashMap::new();
-    words.retain(|word| {
+    let mut positions = HashMap::new();
+    let mut retained = 0;
+    for i in 0..words.len() {
+        let word = words[i];
         let times = (word.start, word.end);
         if previous != Some(times) {
             counts.clear();
+            positions.clear();
             previous = Some(times);
         }
-        let (span, count, kept) = counts
-            .entry(word.text)
-            .or_insert((word.span, 0usize, 0usize));
+        let (span, count) = counts.entry(word.text).or_insert((word.span, 0usize));
         if *span != word.span {
             *span = word.span;
             *count = 0;
         }
         *count += 1;
-        if *count <= *kept {
-            return false;
+        // Identity uses the model token and occurrence within this span.
+        // Preserve passage punctuation even if only a later chunk has it.
+        let index = *positions.entry((word.text, *count)).or_insert(retained);
+        if index == retained {
+            words[retained] = word;
+            retained += 1;
+        } else if word.suffix.len() > words[index].suffix.len() {
+            words[index].suffix = word.suffix;
         }
-        *kept = *count;
-        true
-    });
+    }
+    words.truncate(retained);
     words
 }
 
@@ -842,6 +886,7 @@ fn spread<'a>(
     let end = end.max(start);
     for ((start, end), text) in weights(tokens, start, end).zip(tokens) {
         out.push(SourceWord {
+            suffix: "",
             text,
             start,
             end,
@@ -966,13 +1011,25 @@ fn join(words: &[CaptionWord]) -> String {
 /// Byte offset after each word, if all words appear in order in the text.
 fn locate(text: &str, words: &[CaptionWord]) -> Option<Vec<usize>> {
     let mut cursor = 0;
-    words
-        .iter()
-        .map(|word| {
-            cursor += text[cursor..].find(word.text.as_str())? + word.text.len();
-            Some(cursor)
-        })
-        .collect()
+    let mut offsets = Vec::with_capacity(words.len());
+    for word in words {
+        let start = cursor + text[cursor..].find(word.text.as_str())?;
+        if let Some(last) = offsets.last_mut() {
+            *last += text[cursor..start]
+                .bytes()
+                .take_while(|b| matches!(b, b',' | b'.'))
+                .count();
+        }
+        cursor = start + word.text.len();
+        offsets.push(cursor);
+    }
+    if let Some(last) = offsets.last_mut() {
+        *last += text[cursor..]
+            .bytes()
+            .take_while(|b| matches!(b, b',' | b'.'))
+            .count();
+    }
+    Some(offsets)
 }
 
 const CLOSERS: [char; 9] = [
@@ -1123,6 +1180,50 @@ mod tests {
             texts(&track),
             ["Hello there,", "my friend.", "How are you", "today"]
         );
+    }
+
+    #[test]
+    fn punctuation_keeps_max_length_words_valid() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let long = "x".repeat(MAX_SUBTITLE_WORD_BYTES);
+        let source = [span(vec![word(&long, 0, 200), word(",", 200, 201)])];
+        let track = generated(&seq, &source, 1);
+        assert_eq!(track.cues[0].text, format!("{long},"));
+        assert_eq!(track.cues[0].words.len(), 1);
+        assert_eq!(track.cues[0].words[0].end_ms, 200);
+        let mut cue = track.cues[0].clone();
+        let mut next = cue.clone();
+        next.update("next", 600, 800).unwrap();
+        cue.append(next);
+        let tail = cue.split(1, "tail".into()).unwrap();
+        assert_eq!(cue.text, format!("{long},"));
+        assert_eq!(tail.text, "next");
+    }
+
+    #[test]
+    fn punctuation_keeps_each_standalone_mark() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let source = [span(vec![
+            word("Wait", 0, 200),
+            word(".", 200, 201),
+            word(".", 201, 202),
+            word(".", 202, 203),
+            word("what?", 300, 500),
+        ])];
+        assert_eq!(texts(&generated(&seq, &source, 1)), ["Wait...", "what?"]);
+    }
+
+    #[test]
+    fn punctuation_in_passage_does_not_duplicate_timed_words() {
+        let seq = Sequence::new(0, 3000).unwrap();
+        let raw = span(vec![word("hello", 0, 200)]);
+        let mut punctuated = raw.clone();
+        punctuated.text.push(',');
+        for spans in [[punctuated.clone(), raw.clone()], [raw, punctuated]] {
+            assert_eq!(texts(&generated(&seq, &spans, 1)), ["hello,"]);
+            let clean = generate(&seq, &spans, 0, 1, 0, false).unwrap();
+            assert_eq!(clean[0].text, "hello");
+        }
     }
 
     #[test]

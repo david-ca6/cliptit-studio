@@ -15,6 +15,8 @@ pub(super) struct Panel {
     pub(super) boundary: Option<lanes::BoundaryDrag>,
     inline: TextEdit,
     editing: Option<(String, u64)>,
+    // A pointer press can blur the input before its drag callback runs.
+    pub(super) inline_from: Option<u64>,
     keep_punctuation: bool,
     track: usize,
     length: usize,
@@ -30,6 +32,7 @@ impl Panel {
     pub(super) fn reconcile(&mut self, seq: &Sequence, at: u64) {
         self.drag = None;
         self.boundary = None;
+        self.inline_from = None;
         self.replace = false;
         let cues = &seq.subtitles.cues;
         if cues.is_empty() {
@@ -147,6 +150,7 @@ pub(super) fn finish_inline(s: &mut State) -> bool {
         s.error = Some("The sequence changed. Reload the subtitle before editing it.".into());
         return false;
     }
+    let from = *version;
     let cue = selected(s).unwrap();
     let text = s.edit.captions.inline.text.trim();
     if text != cue.text
@@ -161,6 +165,9 @@ pub(super) fn finish_inline(s: &mut State) -> bool {
         )
     {
         return false;
+    }
+    if status(s).version != from {
+        s.edit.captions.inline_from = Some(from);
     }
     reset_inline(s);
     true
