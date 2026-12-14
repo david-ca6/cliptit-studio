@@ -180,7 +180,7 @@ thread_local! { static BOOT: RefCell<Option<Boot>> = const { RefCell::new(None) 
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
-    Export,
+    Export(u64),
     Subtitle,
     Import,
     Settings,
@@ -377,6 +377,7 @@ struct State {
     thumbnails: timeline::ThumbnailStrip,
     dialog: Option<Dialog>,
     input: TextEdit,
+    export_path: TextEdit,
     model_path: TextEdit,
     allow_model_download: bool,
     setup_report: Option<Value>,
@@ -445,6 +446,7 @@ impl State {
             thumbnails,
             dialog: None,
             input: TextEdit::new(""),
+            export_path: TextEdit::new(""),
             model_path: TextEdit::new(""),
             allow_model_download: false,
             setup_report: None,
@@ -3096,8 +3098,11 @@ mod tests {
         );
         click(&mut rt, "edit-vertical");
         assert!(rt.state.snapshot.sequence.as_ref().unwrap().vertical);
+        rt.state.input = TextEdit::new("existing draft");
         click(&mut rt, "edit-export");
-        assert!(rt.state.dialog == Some(Dialog::Export));
+        assert!(matches!(rt.state.dialog, Some(Dialog::Export(_))));
+        rt.state.export_path = TextEdit::new("out.mp4");
+        assert_eq!(rt.state.input.text, "existing draft");
         click(&mut rt, "close-dialog");
         click(&mut rt, "key-center-x");
         click(&mut rt, "key-center-y");

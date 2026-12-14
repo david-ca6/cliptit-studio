@@ -531,8 +531,8 @@ fn export_button(s: &State) -> El {
         true,
         status(s).duration_ms > 0,
         |s| {
-            s.input = TextEdit::new("");
-            s.dialog = Some(Dialog::Export);
+            s.export_path = TextEdit::new("");
+            s.dialog = Some(Dialog::Export(status(s).version));
             s.error = None;
             s.edit.notice = None;
         },

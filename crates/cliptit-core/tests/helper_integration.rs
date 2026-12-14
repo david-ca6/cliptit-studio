@@ -73,6 +73,10 @@ fn run(engine: &Engine, request: JobRequest) {
     wait_for_job(engine, &id);
 }
 fn wait_for_job(engine: &Engine, id: &str) {
+    let job = finished_job(engine, id);
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+}
+fn finished_job(engine: &Engine, id: &str) -> cliptit_core::Job {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let job = engine
@@ -82,8 +86,7 @@ fn wait_for_job(engine: &Engine, id: &str) {
             .find(|job| job.id == id)
             .unwrap();
         if !matches!(job.status, JobStatus::Queued | JobStatus::Running) {
-            assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
-            return;
+            return job;
         }
         assert!(Instant::now() < deadline, "helper timed out");
         thread::sleep(Duration::from_millis(20));
@@ -208,6 +211,12 @@ fn export_animated_shorts_with_audio_and_captions() {
         .unwrap();
     let export = json!({"command":"export_timeline","path":dest});
     let job = engine.execute_json(export.clone()).unwrap();
+    let second = root.join("second.mp4");
+    let conflict = engine
+        .execute_json(json!({"command":"export_timeline","path":second}))
+        .unwrap_err();
+    assert_eq!(conflict.code, cliptit_core::ErrorCode::Conflict);
+    assert!(!second.exists());
     wait_for_job(&engine, job["job_id"].as_str().unwrap());
     assert!(engine.execute_json(export).is_err());
     let out = Process::new("ffprobe")
@@ -334,5 +343,86 @@ fn export_source_ratio_preserves_black_gaps_without_input_audio() {
     assert_eq!(frames.stdout.len(), 102 * pixels);
     assert!(frames.stdout[15 * pixels] < 10);
     assert!(frames.stdout[100 * pixels] > 245);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg with libx264"]
+fn export_preserves_display_ratio_frame_phase_and_delayed_audio() {
+    use serde_json::json;
+    use std::process::Command as Process;
+    let root = std::env::temp_dir().join(format!("cliptit-phase-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let src = root.join("input.mp4");
+    let dest = root.join("out.mp4");
+    assert!(Process::new("ffmpeg").args(["-v","error","-f","lavfi","-i",
+        "color=red:s=180x120:r=30:d=1,drawbox=color=blue:t=fill:enable='gte(n,1)',setsar=8/9",
+        "-itsoffset","0.4","-f","lavfi","-i","sine=duration=0.6:sample_rate=48000",
+        "-c:v","libx264","-c:a","aac"]).arg(&src).status().unwrap().success());
+    let engine = Engine::new(Project::default());
+    // Stale project metadata lets us test a range beyond the actual video.
+    engine
+        .execute_json(json!({"command":"import_media","path":src,"duration_ms":3000}))
+        .unwrap();
+    for start in [0, 2000] {
+        engine
+            .execute_json(json!({"command":"add_marker","start_ms":start,"end_ms":start+1000}))
+            .unwrap();
+    }
+    let project = engine.snapshot().project;
+    engine
+        .execute_json(json!({"command":"open_editor","marker_id":project.markers[0].id}))
+        .unwrap();
+    let id = engine.snapshot().sequence.unwrap().segments[0].id.clone();
+    engine.execute_json(json!({"command":"editor","action":{"op":"apply","action":{"op":"move","track":0,"at_ms":10,"id":id}}})).unwrap();
+    let version = engine.status().editor.unwrap().version;
+    let job = engine
+        .execute_json(json!({"command":"export_timeline","path":dest,"expected_version":version}))
+        .unwrap();
+    wait_for_job(&engine, job["job_id"].as_str().unwrap());
+    let frames = Process::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&dest)
+        .args(["-frames:v", "3", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    let stride = 160 * 120 * 3;
+    assert_eq!(frames.stdout.len(), 3 * stride);
+    assert!(frames.stdout[..3].iter().all(|&v| v < 10));
+    assert!(frames.stdout[stride] > 200);
+    assert!(frames.stdout[2 * stride + 2] > 200);
+    let audio = Process::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&dest)
+        .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    let onset = audio
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 500)
+        .unwrap()
+        / 48;
+    assert!((370..440).contains(&onset), "onset {onset} ms");
+    engine
+        .execute_json(json!({"command":"open_editor","marker_id":project.markers[1].id}))
+        .unwrap();
+    let missing = root.join("missing.mp4");
+    let stale = engine
+        .execute_json(
+            json!({"command":"export_timeline","path":missing,"expected_version":version}),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code, cliptit_core::ErrorCode::Conflict);
+    let job = engine
+        .execute_json(json!({"command":"export_timeline","path":missing}))
+        .unwrap();
+    assert_eq!(
+        finished_job(&engine, job["job_id"].as_str().unwrap()).status,
+        JobStatus::Failed
+    );
+    assert!(!missing.exists());
     fs::remove_dir_all(root).unwrap();
 }

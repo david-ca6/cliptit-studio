@@ -45,7 +45,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
     let preferred_w = if kind == Dialog::Marker { 460.0 } else { 650.0 };
     let (modal_w, modal_max_h) = modal_bounds(width, height, preferred_w);
     let (body_content, footer) = match kind {
-        Dialog::Export => export(s),
+        Dialog::Export(version) => export(s, version),
         Dialog::Import => import(s),
         Dialog::Settings => settings(s),
         Dialog::Setup => setup(s),
@@ -64,7 +64,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         .child(
             row_label(
                 match kind {
-                    Dialog::Export => "Export timeline",
+                    Dialog::Export(_) => "Export timeline",
                     Dialog::Import => "Import and analyze",
                     Dialog::Settings => "Workspace settings",
                     Dialog::Setup => "Local setup check",
@@ -101,7 +101,7 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         .role("dialog")
         .modal(false, dismiss)
         .label(match kind {
-            Dialog::Export => "Export timeline",
+            Dialog::Export(_) => "Export timeline",
             Dialog::Import => "Import and analyze source",
             Dialog::Settings => "Settings",
             Dialog::Setup => "Local setup check",
@@ -146,8 +146,8 @@ pub(super) fn view(s: &State, kind: Dialog, width: f32, height: f32) -> El {
         .child(dialog)
 }
 
-fn export(s: &State) -> (El, El) {
-    let path = text_input(&s.input, TextStyle::new(13., 450.))
+fn export(s: &State, version: u64) -> (El, El) {
+    let path = text_input(&s.export_path, TextStyle::new(13., 450.))
         .key("export-path")
         .label("Output MP4 path")
         .single_line()
@@ -156,7 +156,7 @@ fn export(s: &State) -> (El, El) {
         .h(40.)
         .px(12.)
         .fill(c(BG))
-        .on_edit(|s: &mut State| &mut s.input);
+        .on_edit(|s: &mut State| &mut s.export_path);
     let body = col().w_full().gap(12.)
         .child(wrapped_label(
             "Enter a new MP4 file path. Export uses the full timeline at 30 fps. Captions are a selectable text track.",
@@ -167,9 +167,9 @@ fn export(s: &State) -> (El, El) {
         "run-export",
         "Export MP4",
         true,
-        !s.input.text.trim().is_empty(),
-        |s| {
-            if s.try_dispatch(json!({"command":"export_timeline","path":s.input.text.trim()})) {
+        !s.export_path.text.trim().is_empty(),
+        move |s| {
+            if s.try_dispatch(json!({"command":"export_timeline","expected_version":version,"path":s.export_path.text.trim()})) {
                 s.dialog = None;
             }
         },

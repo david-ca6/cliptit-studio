@@ -16,7 +16,11 @@ use std::{
 };
 
 impl Engine {
-    pub(crate) fn export_timeline(&self, path: String) -> Result<Value, CoreError> {
+    pub(crate) fn export_timeline(
+        &self,
+        path: String,
+        expected_version: Option<u64>,
+    ) -> Result<Value, CoreError> {
         let dest = std::path::absolute(path)?;
         if !dest
             .extension()
@@ -32,6 +36,14 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         let (seq, src, dirs) = {
             let mut s = self.lock();
+            if expected_version
+                .is_some_and(|v| s.editor.as_ref().map(|e| e.status.version) != Some(v))
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Conflict,
+                    "The open clip changed. Reopen Export MP4 and try again.",
+                ));
+            }
             if s.jobs_shutdown
                 || s.install_active
                 || s.jobs.iter().any(|j| {
@@ -53,7 +65,7 @@ impl Engine {
                 .media_path
                 .as_ref()
                 .ok_or_else(|| CoreError::validation("Export requires local video"))?;
-            let src = fs::canonicalize(src)?;
+            let src = PathBuf::from(src);
             let source_id = s.project.id.clone();
             s.controls.insert(id.clone(), cancel.clone());
             s.jobs.push(Job {
@@ -78,7 +90,9 @@ impl Engine {
         if let Err(e) = std::thread::Builder::new()
             .name("timeline-export".into())
             .spawn(move || {
-                let result = render(&seq, &src, &dest, &dirs, &cancel);
+                let result = fs::canonicalize(src)
+                    .map_err(CoreError::from)
+                    .and_then(|src| render(&seq, &src, &dest, &dirs, &cancel));
                 let status = if result.is_ok() {
                     JobStatus::Succeeded
                 } else if cancel.load(Ordering::Acquire) {
@@ -205,11 +219,23 @@ fn graph(
             "-i",
         ])
         .arg(src);
-        let zoom = expr(x, Parameter::Zoom, "(on*1000/30)");
-        let mut video = format!("[{i}:v:0]fps=30,setsar=1");
+        // Select the last frame available at each output tick. A layer that
+        // starts between ticks has already advanced by phase/30 ms at tick 0.
+        let first = (x.at_ms * 30).div_ceil(1000);
+        let phase = first * 1000 - x.at_ms * 30;
+        let clock = format!("((on*1000+{phase})/30)");
+        let zoom = expr(x, Parameter::Zoom, &clock);
+        let mut video = format!(
+            "[{i}:v:0]settb=1/30000,setpts=PTS-{phase},fps=30:start_time=0:round=up,scale={w}:{h},setsar=1"
+        );
+        // Each non-gap input must contribute a picture. Report the first
+        // decoded frame on the worker's bounded stdout pipe.
+        video += &format!(
+            ",metadata=mode=add:key=cliptit:value={i}:enable='eq(n,0)',metadata=mode=print:key=cliptit:file=-:enable='eq(n,0)'"
+        );
         if zoom != "1" {
-            let cx = expr(x, Parameter::CenterX, "(on*1000/30)");
-            let cy = expr(x, Parameter::CenterY, "(on*1000/30)");
+            let cx = expr(x, Parameter::CenterX, &clock);
+            let cy = expr(x, Parameter::CenterY, &clock);
             video += &format!(
                 ",zoompan=z='{zoom}':x='(iw-iw/zoom)*{cx}':y='(ih-ih/zoom)*{cy}':d=1:s={w}x{h}:fps=30"
             );
@@ -217,13 +243,14 @@ fn graph(
         // Using the same normalized offset in both crops gives the same
         // total displacement as the single scaled rectangle in the monitor.
         if seq.vertical {
-            let xpan = expr(x, Parameter::CenterX, "(n*1000/30)");
-            let ypan = expr(x, Parameter::CenterY, "(n*1000/30)");
+            let clock = format!("((n*1000+{phase})/30)");
+            let xpan = expr(x, Parameter::CenterX, &clock);
+            let ypan = expr(x, Parameter::CenterY, &clock);
             video += &format!(
                 ",crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='(iw-ow)*{xpan}':y='(ih-oh)*{ypan}',scale=1080:1920,setsar=1"
             );
         }
-        filters.push(format!("{video},setpts=PTS-STARTPTS+{start}/TB[layer{i}]"));
+        filters.push(format!("{video},setpts=PTS-STARTPTS+{first}[layer{i}]"));
         filters.push(format!(
             "[v{i}][layer{i}]overlay=eof_action=repeat:enable='gte(t,{start})*lt(t,{end})'[v{next}]"
         ));
@@ -232,7 +259,7 @@ fn graph(
             let level = seq.levels[x.track];
             let delay = x.at_ms;
             filters.push(format!(
-                "[{i}:a:0]asetpts=PTS-STARTPTS,volume='{level}*{volume}':eval=frame,adelay={delay}:all=1[a{next}]"
+                "[{i}:a:0]aresample=48000:async=1:first_pts=0,volume='{level}*{volume}':eval=frame,adelay={delay}:all=1[a{next}]"
             ));
             mix += &format!("[a{next}]");
         }
@@ -276,7 +303,7 @@ fn render(
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height:stream_side_data=rotation:stream_tags=rotate",
+            "stream=codec_type,width,height,sample_aspect_ratio:stream_side_data=rotation:stream_tags=rotate",
             "-of",
             "json",
         ])
@@ -294,6 +321,19 @@ fn render(
     let mut h = video["height"].as_u64().unwrap_or(0) & !1;
     if w == 0 || h == 0 {
         return Err(fail("Invalid source dimensions"));
+    }
+    // Convert anamorphic video to square pixels before rotation and framing.
+    if let Some((num, den)) = video["sample_aspect_ratio"]
+        .as_str()
+        .and_then(|s| s.split_once(':'))
+        && let (Ok(n), Ok(d)) = (num.parse::<u64>(), den.parse::<u64>())
+        && n > 0
+        && d > 0
+    {
+        w = ((w as f64 * n as f64 / d as f64 / 2.).round() as u64).saturating_mul(2);
+        if w == 0 || w > 65536 {
+            return Err(fail("Invalid video display width"));
+        }
     }
     let rotation = video["side_data_list"]
         .as_array()
@@ -318,18 +358,7 @@ fn render(
         Ok(cmd)
     };
     let mut cmd = ffmpeg()?;
-    let mut starts: Vec<_> = seq.segments.iter().map(|x| x.at_ms).collect();
-    starts.sort_unstable();
-    // Bound concurrent decoders. A 100 ms boundary spans exactly three
-    // output frames and 4800 samples. Keep audio uncompressed until final mux.
-    let mut cuts = vec![0];
-    for &start in starts.iter().skip(24).step_by(24) {
-        let boundary = start / 100 * 100;
-        if boundary > *cuts.last().unwrap() {
-            cuts.push(boundary);
-        }
-    }
-    cuts.push(seq.duration_ms());
+    let cuts = batch_boundaries(seq)?;
     let mut text = String::new();
     let mut cue = 0;
     for c in &seq.subtitles.cues {
@@ -375,7 +404,7 @@ fn render(
             chunk
                 .args(["-c:a", "pcm_s16le", "-t", &seconds(duration)])
                 .arg(scratch.0.join(&name));
-            run(chunk, cancel)?;
+            verify_pictures(&part, &run(chunk, cancel)?)?;
             list += &format!("file '{name}'\nduration {}\n", seconds(duration));
         }
         let manifest = scratch.0.join("parts.txt");
@@ -397,7 +426,10 @@ fn render(
         &seconds(seq.duration_ms()),
     ])
     .arg(&temp);
-    run(cmd, cancel)?;
+    let decoded = run(cmd, cancel)?;
+    if cuts.len() == 2 {
+        verify_pictures(seq, &decoded)?;
+    }
     if cancel.load(Ordering::Acquire) {
         return Err(fail("Export cancelled"));
     }
@@ -481,4 +513,93 @@ fn publish(temp: &Path, dest: &Path, cancel: &AtomicBool) -> Result<(), CoreErro
         let _ = fs::remove_file(dest);
     }
     result
+}
+
+fn verify_pictures(seq: &Sequence, output: &[u8]) -> Result<(), CoreError> {
+    let mut layers: Vec<_> = seq.segments.iter().collect();
+    layers.sort_by_key(|x| x.track);
+    let decoded: std::collections::HashSet<usize> = String::from_utf8_lossy(output)
+        .lines()
+        .filter_map(|l| l.strip_prefix("cliptit=")?.parse().ok())
+        .collect();
+    for (i, x) in layers.iter().enumerate() {
+        if (x.at_ms * 30).div_ceil(1000) * 1000 < x.timeline_end_ms() * 30 && !decoded.contains(&i)
+        {
+            return Err(fail(format!(
+                "No video decoded for source range {} to {} ms. Check the recording.",
+                x.start_ms, x.end_ms
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Split at multiples of 100 ms (3 frames, 4800 samples), including
+// carry-over segments in each batch's decoder budget.
+fn batch_boundaries(seq: &Sequence) -> Result<Vec<u64>, CoreError> {
+    const LIMIT: usize = 24;
+    let mut spans: Vec<_> = seq
+        .segments
+        .iter()
+        .map(|x| (x.at_ms, x.timeline_end_ms()))
+        .collect();
+    spans.sort_unstable();
+    let mut cuts = vec![0];
+    let mut ends = Vec::new();
+    for (start, end) in spans {
+        if ends.len() == LIMIT {
+            let at = start / 100 * 100;
+            ends.retain(|&e| e > at);
+            if ends.len() == LIMIT {
+                return Err(fail(format!(
+                    "More than {LIMIT} segments overlap the 100 ms export window at {at} ms. Combine short cuts and retry."
+                )));
+            }
+            cuts.push(at);
+        }
+        ends.push(end);
+    }
+    cuts.push(seq.duration_ms());
+    Ok(cuts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_budget_counts_carry_over_and_rejects_dense_windows() {
+        let mut seq = Sequence::new(0, 5000).unwrap();
+        for i in 0..50 {
+            seq.apply(
+                crate::EditAction::Insert {
+                    track: 1,
+                    at_ms: i * 100,
+                    start_ms: 0,
+                    end_ms: 100,
+                },
+                5000,
+            )
+            .unwrap();
+        }
+        let cuts = batch_boundaries(&seq).unwrap();
+        for pair in cuts.windows(2) {
+            assert!(seq.extract(pair[0], pair[1]).unwrap().segments.len() <= 24);
+        }
+        let mut dense = Sequence::new(0, 1).unwrap();
+        for i in 1..100 {
+            dense
+                .apply(
+                    crate::EditAction::Insert {
+                        track: 0,
+                        at_ms: i,
+                        start_ms: 0,
+                        end_ms: 1,
+                    },
+                    1000,
+                )
+                .unwrap();
+        }
+        assert!(batch_boundaries(&dense).is_err());
+    }
 }
