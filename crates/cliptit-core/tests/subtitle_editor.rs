@@ -82,6 +82,7 @@ fn subtitle_styles_are_validated_atomically_and_survive_reload() {
 
     engine.execute_json(generate()).unwrap();
     let style = SubtitleStyle {
+        font: "Other computer font".into(),
         outer_px: 5,
         shadow_px: 11,
         ..SubtitleStyle::blue()
@@ -92,7 +93,9 @@ fn subtitle_styles_are_validated_atomically_and_survive_reload() {
     let styled = engine.snapshot();
     assert_eq!(styled.project.sequences[CLIP].subtitles.style, style);
     for (prop, value) in [
-        ("font", json!("unknown")),
+        ("font", json!(" ")),
+        ("font", json!("Bad\nFont")),
+        ("font", json!("X".repeat(129))),
         ("fill", json!("#00FFXX")),
         ("outer_px", json!(25)),
         ("shadow_px", json!(31)),
@@ -191,4 +194,61 @@ fn shortening_the_program_and_undoing_it_restores_all_cues() {
         .execute_json(json!({"command":"editor","action":{"op":"undo"}}))
         .unwrap();
     assert_eq!(engine.snapshot().sequence.unwrap(), split);
+}
+
+#[test]
+fn preset_commands_preserve_project_history_and_validate_settings_atomically() {
+    let engine = Engine::demo();
+    open(&engine);
+    let original = engine.snapshot();
+    let save = |name: &str, style: SubtitleStyle| {
+        engine.execute_json(json!({"command":"save_subtitle_preset","name":name,"style":style}))
+    };
+    let style = SubtitleStyle {
+        font: "Menlo".into(),
+        ..SubtitleStyle::blue()
+    };
+    save("Intro", style.clone()).unwrap();
+    let saved = engine.snapshot();
+    assert_eq!(saved.project, original.project);
+    assert_eq!(
+        saved.editor.unwrap().version,
+        original.editor.unwrap().version
+    );
+    assert_eq!(saved.dirty, original.dirty);
+    assert_eq!(saved.settings.subtitle_presets[0].style, style);
+    assert!(original.settings.subtitle_presets.is_empty());
+    for name in [
+        "",
+        " ",
+        "intro",
+        "Blue POP",
+        "Comic gold",
+        "Custom",
+        "One\nTwo",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            save(name, style.clone()).unwrap_err().code,
+            ErrorCode::Validation
+        );
+    }
+    let mut invalid = json!(saved.settings);
+    invalid["subtitle_presets"][0]["style"]["size"] = json!(0);
+    assert!(
+        engine
+            .execute_json(json!({"command":"update_settings","settings":invalid}))
+            .is_err()
+    );
+    let too_many: Vec<_> = (0..300)
+        .map(|i| json!({"name":format!("Style {i}"),"style":style}))
+        .collect();
+    assert!(
+        engine
+            .execute_json(
+                json!({"command":"update_settings","settings":{"subtitle_presets":too_many}})
+            )
+            .is_err()
+    );
+    assert_eq!(engine.status().settings, saved.settings);
 }

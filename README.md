@@ -85,7 +85,9 @@ The editor uses three linked audio/video tracks from the same VOD. Zoom ranges f
 2. Use **Zoom to words** beside the CC lane to see words near the playhead. Click a word to split before it. Drag a teal divider to move words between two neighboring subtitles. Click the divider to merge them. Each change takes one Undo. Words with overlapping times stay together when you drag a divider.
 3. Click the text in the right inspector to correct it. Press Enter or click away to apply, Shift+Enter for a line break, or Esc to cancel. The buttons under the text split after a word. **S** splits at the word nearest the playhead.
 4. Drag an amber block to move the whole subtitle. Drag an edge to trim it. Use **+ Add** in a gap or **Delete** to remove a selected subtitle.
-5. Choose **Comic gold** or **Blue pop**, then adjust the font, size, uppercase, fill, two outlines, shadow and bottom margin. Click a color swatch to enter a hex color. The style applies to the whole clip.
+5. Open **Preset** to choose **Comic gold**, **Blue pop** or a saved style. Open **Font** to choose a bundled or installed font family. Type in either menu to filter the list. Use the arrow keys and Enter or click a result.
+6. Adjust the size, uppercase, fill, outlines, shadow and bottom margin. Click a color swatch to enter a hex color. The style applies to the whole clip.
+7. Click **Save preset**, enter a unique name and select **Save preset**. The preset is available in all projects on this computer. Projects keep the style and font name. If the font is missing, the preview uses IBM Plex Sans.
 
 The preview and saved project include subtitles. The CC lane keeps its own timing when you rearrange video. Shortening the sequence trims or removes subtitles past the new end. Undo restores them. Generate after the main cuts. Regenerating replaces manual text and timing edits after confirmation. It keeps the style. Saving an In/Out range as a Moment copies its subtitles.
 

@@ -1,5 +1,4 @@
 use super::*;
-use cliptit_core::SUBTITLE_FONTS;
 
 fn change(s: &mut State, update: impl FnOnce(&mut SubtitleStyle)) {
     let mut style = sequence(s).subtitles.style.clone();
@@ -173,44 +172,7 @@ pub(in crate::ui::editor) fn inspector(s: &State, width: f32, height: f32) -> El
     }
     body = body
         .child(mono("STYLE   /   ALL SUBTITLES", 10., MUTED))
-        .child(
-            row()
-                .w_full()
-                .gap(6.)
-                .child(
-                    button(
-                        "cc-comic",
-                        "Comic gold",
-                        style == &SubtitleStyle::comic(),
-                        |s| change(s, |v| *v = SubtitleStyle::comic()),
-                    )
-                    .grow(1.)
-                    .center(),
-                )
-                .child(
-                    button(
-                        "cc-blue",
-                        "Blue pop",
-                        style == &SubtitleStyle::blue(),
-                        |s| change(s, |v| *v = SubtitleStyle::blue()),
-                    )
-                    .grow(1.)
-                    .center(),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(4.)
-                .children(SUBTITLE_FONTS.iter().enumerate().map(|(i, &font)| {
-                    button(format!("cc-font-{i}"), font, style.font == font, move |s| {
-                        change(s, |v| v.font = font.into())
-                    })
-                    .px(6.)
-                    .grow(1.)
-                    .center()
-                })),
-        )
+        .child(picker::controls(s))
         .child(
             row()
                 .w_full()

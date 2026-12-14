@@ -63,7 +63,7 @@ Request bodies are limited to 1048576 bytes. Reading a body has a two-second dea
 | Clip editor | `open_editor`, `editor`, `delete_edited_clip` |
 | Markers | `add_marker`, `update_marker`, `delete_marker` |
 | Search | `search`, `chat_analytics` |
-| Settings | `set_chat_delay`, `set_follow`, `update_settings`, `load_settings`, `save_settings` |
+| Settings | `set_chat_delay`, `set_follow`, `save_subtitle_preset`, `update_settings`, `load_settings`, `save_settings` |
 | Recovery | `list_recovery`, `recover_project`, `discard_recovery`, `checkpoint_recovery` |
 
 Status and snapshots report `dirty` and `recovery`. Commands that replace the project refuse unsaved changes or running jobs with a `conflict` error whose `details.reason` is `unsaved_work`. Save first, or repeat the command with `"discard_unsaved": true` (inside `request` for `start_job`). See [project safety and crash recovery](recovery.md).
@@ -176,7 +176,7 @@ Use `move_boundary` with the IDs of two consecutive cues in timeline order. Coun
 
 Each cue has an ID, text, timed words and a half-open sequence range in integer ms. Cues cannot overlap. Use `next: false` to merge with the previous cue. The merged cue keeps the requested ID. Split after a count of words starting at 1. A timing or text edit can redistribute the cue's word times if the old times no longer fit. A shorter program clips the subtitle lane at the new end. Saving a Moment copies the intersecting cues into its time range.
 
-The style applies to the entire lane. Fonts are `Bangers`, `Lilita One` and `IBM Plex Sans`. Use #RRGGBB colors. Sizes use pixels at 1080p. Font size is 24 to 180, each outline is 0 to 24 and shadow offset is 0 to 30. Zero turns off that effect. Bottom margin is 0 to 80 percent of picture height.
+The style applies to the entire lane. Use a font family name of 1 to 128 characters. The preview supports the bundled fonts (`Bangers`, `Lilita One` and `IBM Plex Sans`) and installed families. If the family is unavailable, the preview uses IBM Plex Sans and keeps the original name in the project. Use #RRGGBB colors. Sizes use pixels at 1080p. Font size is 24 to 180, each outline is 0 to 24 and shadow offset is 0 to 30. Zero turns off that effect. Bottom margin is 0 to 80 percent of picture height.
 
 ### Search and chat analytics
 
@@ -260,6 +260,10 @@ Version 1 project files contain the source ID, title, integer `duration_ms`, opt
 ```json
 {"scripting_api_enabled":false,"scripting_api_port":0,"follow_playhead":true,"chat_delay_ms":0}
 ```
+
+Use `save_subtitle_preset` with a `name` and the same `style` object as `set_style` to add a preset without editing a clip. Names must be unique regardless of case and contain 1 to 64 characters. The names `Comic gold`, `Blue pop` and `Custom` are reserved. Use trimmed names without control characters for both presets and fonts.
+
+Read saved presets from `get_status` under `settings.subtitle_presets`. This array of `{name, style}` objects is omitted when empty. Apply a preset with `set_style`. The `update_settings` command replaces all preferences, so include existing presets to keep them.
 
 Settings changes affect the shared preferences. The application owns listener startup and shutdown. Saving API enablement does not itself start a listener inside the core.
 

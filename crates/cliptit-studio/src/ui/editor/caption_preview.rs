@@ -4,6 +4,7 @@
 //! into bounded, cached `rune::Pixels` bitmaps. Falls back to Rune native text
 //! when glyphs require system font fallback or complex-script shaping.
 
+use super::caption_fonts;
 use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, PxScale, ScaleFont, point};
 use cliptit_core::SubtitleStyle;
 use rune::{Align, Color, El, ImageFilter, Pixels, TextStyle, col, el, text};
@@ -67,23 +68,16 @@ enum FontChoice {
     LilitaOne,
     Bangers,
     IbmPlexSans,
+    System(&'static str),
 }
 
 impl FontChoice {
     fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "Lilita One" => Self::LilitaOne,
-            "Bangers" => Self::Bangers,
-            "IBM Plex Sans" => Self::IbmPlexSans,
-            _ => Self::IbmPlexSans,
-        }
-    }
-
-    fn font_ref(self, set: &'static FontSet) -> &'static FontRef<'static> {
-        match self {
-            Self::LilitaOne => &set.lilita_one,
-            Self::Bangers => &set.bangers,
-            Self::IbmPlexSans => &set.ibm_plex_sans,
+        match caption_fonts::canonical_name(name.trim()) {
+            Some("Lilita One") => Self::LilitaOne,
+            Some("Bangers") => Self::Bangers,
+            Some("IBM Plex Sans") | None => Self::IbmPlexSans,
+            Some(name) => Self::System(name),
         }
     }
 
@@ -91,6 +85,7 @@ impl FontChoice {
         match self {
             Self::LilitaOne | Self::Bangers => 800.0,
             Self::IbmPlexSans => 700.0,
+            Self::System(_) => 400.0,
         }
     }
 
@@ -366,11 +361,27 @@ fn build_caption(raw_text: &str, key: RasterKey) -> CachedRender {
     }
 
     let font_set = fonts();
-    let primary = key.font.font_ref(font_set);
     let fallback = &font_set.ibm_plex_sans;
     let joined = paragraphs.join("\n");
+    let data;
+    let system_font;
+    let primary = match key.font {
+        FontChoice::LilitaOne => &font_set.lilita_one,
+        FontChoice::Bangers => &font_set.bangers,
+        FontChoice::IbmPlexSans => fallback,
+        FontChoice::System(name) => {
+            data = caption_fonts::find(name).and_then(|f| f.load());
+            let Some(font) = data.as_ref().and_then(|(bytes, index)| {
+                FontRef::try_from_slice_and_index(bytes.as_ref(), *index).ok()
+            }) else {
+                return CachedRender::Fallback(build_fallback_plan(joined, key));
+            };
+            system_font = font;
+            &system_font
+        }
+    };
 
-    if !can_rasterize_with_embedded(&joined, primary, fallback) {
+    if !can_rasterize(&joined, primary, fallback) {
         return CachedRender::Fallback(build_fallback_plan(joined, key));
     }
 
@@ -439,6 +450,9 @@ fn build_fallback_overlay(
     let scale = ((h - bottom_margin) / plan.estimated_h.max(1.)).min(1.);
     let font_pt = plan.font_pt * scale;
     let mut ts = TextStyle::new(font_pt, key.font.fallback_weight()).lh(font_pt * 1.18);
+    if let FontChoice::System(name) = key.font {
+        ts = ts.family(rune::Family::Named(name));
+    }
     if key.font.fallback_italic() {
         ts = ts.italic();
     }
@@ -597,11 +611,7 @@ fn needs_system_shaping(ch: char) -> bool {
     )
 }
 
-fn can_rasterize_with_embedded(
-    text_value: &str,
-    primary: &FontRef<'_>,
-    fallback: &FontRef<'_>,
-) -> bool {
+fn can_rasterize(text_value: &str, primary: &FontRef<'_>, fallback: &FontRef<'_>) -> bool {
     for ch in text_value.chars() {
         if needs_system_shaping(ch) {
             return false;
@@ -1668,6 +1678,7 @@ mod tests {
     fn font_selection_maps_exact_names_and_defaults_safely() {
         assert_eq!(FontChoice::from_name("Lilita One"), FontChoice::LilitaOne);
         assert_eq!(FontChoice::from_name("Bangers"), FontChoice::Bangers);
+        assert_eq!(FontChoice::from_name("lilita one"), FontChoice::LilitaOne);
         assert_eq!(
             FontChoice::from_name("IBM Plex Sans"),
             FontChoice::IbmPlexSans
@@ -1676,6 +1687,24 @@ mod tests {
             FontChoice::from_name("Unknown Font"),
             FontChoice::IbmPlexSans
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_family_changes_the_caption_bitmap() {
+        let render = |font: &str| {
+            let mut style = blue_rounded_style();
+            style.font = font.into();
+            let key = key_for(&style, 960, 540);
+            let CachedRender::Bitmap(bitmap) = build_caption("Wide Wi", key) else {
+                panic!("Expected bitmap for {font}");
+            };
+            bitmap
+                .pixels
+                .with_rgba(|_, _, pixels| pixels.to_vec())
+                .unwrap()
+        };
+        assert_ne!(render("Menlo"), render("IBM Plex Sans"));
     }
 
     #[test]

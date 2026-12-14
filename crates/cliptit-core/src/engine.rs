@@ -197,6 +197,10 @@ pub enum Command {
     SetFollow {
         enabled: bool,
     },
+    SaveSubtitlePreset {
+        name: String,
+        style: crate::SubtitleStyle,
+    },
     UpdateSettings {
         settings: Settings,
     },
@@ -1493,7 +1497,17 @@ impl Engine {
             }
             Command::SetChatDelay { delay_ms } => state.settings.chat_delay_ms = delay_ms,
             Command::SetFollow { enabled } => state.settings.follow_playhead = enabled,
-            Command::UpdateSettings { settings } => state.settings = settings,
+            Command::SaveSubtitlePreset { name, style } => {
+                let mut settings = state.settings.clone();
+                Arc::make_mut(&mut settings.subtitle_presets)
+                    .push(crate::SubtitlePreset { name, style });
+                settings.validate()?;
+                state.settings = settings;
+            }
+            Command::UpdateSettings { settings } => {
+                settings.validate()?;
+                state.settings = settings;
+            }
             _ => {
                 return Err(CoreError::new(
                     ErrorCode::InvalidCommand,
@@ -1767,6 +1781,11 @@ impl Engine {
                 "set_follow",
                 "Enable or pause follow mode",
                 json!({"command":"set_follow","enabled":true}),
+            ),
+            (
+                "save_subtitle_preset",
+                "Add a named subtitle style to preferences",
+                json!({"command":"save_subtitle_preset","name":"My captions","style":crate::SubtitleStyle::default()}),
             ),
             (
                 "update_settings",

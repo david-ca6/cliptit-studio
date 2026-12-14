@@ -634,6 +634,7 @@ dependencies = [
  "anyhow",
  "cliptit-core",
  "ctrlc",
+ "fontique",
  "rune",
  "serde",
  "serde_json",
