@@ -180,6 +180,7 @@ thread_local! { static BOOT: RefCell<Option<Boot>> = const { RefCell::new(None) 
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
+    Export,
     Subtitle,
     Import,
     Settings,
@@ -3093,13 +3094,24 @@ mod tests {
             rt.state.snapshot.sequence.as_ref().unwrap().segments.len(),
             2
         );
+        click(&mut rt, "edit-vertical");
+        assert!(rt.state.snapshot.sequence.as_ref().unwrap().vertical);
+        click(&mut rt, "edit-export");
+        assert!(rt.state.dialog == Some(Dialog::Export));
+        click(&mut rt, "close-dialog");
+        click(&mut rt, "key-center-x");
+        click(&mut rt, "key-center-y");
         click(&mut rt, "key-zoom");
         click(&mut rt, "key-volume");
         click(&mut rt, "segment-end");
+        click(&mut rt, "center-x-plus");
+        click(&mut rt, "center-y-minus");
         click(&mut rt, "zoom-plus");
         click(&mut rt, "volume-minus");
         click(&mut rt, "track-minus");
         let seq = rt.state.snapshot.sequence.as_ref().unwrap();
+        assert_eq!(seq.segments[1].center_x_keys.len(), 2);
+        assert_eq!(seq.segments[1].center_y_keys.len(), 2);
         assert_eq!(seq.segments[1].zoom_keys.len(), 2);
         assert_eq!(seq.segments[1].volume_keys.len(), 2);
         assert_eq!(seq.levels[0], 0.95);

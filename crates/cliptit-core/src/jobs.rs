@@ -69,6 +69,7 @@ impl Default for HelperConfig {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HelperOperation {
+    ExportTimeline,
     ProbeMedia,
     DownloadVod,
     DownloadChat,
@@ -80,6 +81,7 @@ pub enum HelperOperation {
 impl HelperOperation {
     fn cli_name(self) -> &'static str {
         match self {
+            Self::ExportTimeline => "export-timeline",
             Self::ProbeMedia => "probe-media",
             Self::DownloadVod => "download-vod",
             Self::DownloadChat => "download-chat",
@@ -91,6 +93,7 @@ impl HelperOperation {
 
     fn artifact_kind(self) -> &'static str {
         match self {
+            Self::ExportTimeline => "mp4",
             Self::ProbeMedia | Self::DownloadVod => "media",
             Self::DownloadChat => "chat",
             Self::Waveform => "waveform",
@@ -168,6 +171,11 @@ impl JobRequest {
     }
 
     pub(crate) fn validate(&self) -> Result<(), CoreError> {
+        if self.operation == HelperOperation::ExportTimeline {
+            return Err(CoreError::validation(
+                "Use export_timeline to render a sequence",
+            ));
+        }
         if matches!(
             self.operation,
             HelperOperation::DownloadVod | HelperOperation::DownloadChat
@@ -443,7 +451,7 @@ struct JobCompletion<'a> {
     artifact_path: &'a Path,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1313,7 +1321,7 @@ impl Engine {
         }
     }
 
-    fn finish_job(
+    pub(crate) fn finish_job(
         &self,
         id: &str,
         status: JobStatus,
@@ -1458,7 +1466,9 @@ fn parse_progress(
         Some("finalize") => JobPhase::Finalize,
         Some(_) => return None,
         None => match operation {
-            HelperOperation::ProbeMedia | HelperOperation::Waveform => JobPhase::Decode,
+            HelperOperation::ExportTimeline
+            | HelperOperation::ProbeMedia
+            | HelperOperation::Waveform => JobPhase::Decode,
             HelperOperation::DownloadVod => JobPhase::Download,
             HelperOperation::DownloadChat => JobPhase::Chat,
             HelperOperation::Transcribe => JobPhase::Transcribe,

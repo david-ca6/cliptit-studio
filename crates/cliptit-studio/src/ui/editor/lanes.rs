@@ -188,7 +188,12 @@ fn waveform(s: &State, x: &Segment, from: u64, to: u64, width: f32) -> Shape {
             .rect([px, 0., 1., 55.], accent)
             .rect([px, 0., 5., 5.], accent);
     }
-    for (keys, y, accent) in [(&x.zoom_keys, 18.0, AMBER), (&x.volume_keys, 51.0, CYAN)] {
+    for (keys, y, accent) in [
+        (&x.zoom_keys, 18.0, AMBER),
+        (&x.center_x_keys, 25., AMBER),
+        (&x.center_y_keys, 32., AMBER),
+        (&x.volume_keys, 51.0, CYAN),
+    ] {
         for key in keys {
             let point = x.at_ms + key.offset_ms;
             if (from..=to).contains(&point) {
