@@ -97,10 +97,11 @@ pub(super) fn tick_display(s: &mut State, previous: Option<(u64, bool)>) -> bool
     }
     let local = at - x.at_ms;
     let last = old.saturating_sub(x.at_ms);
-    [&x.zoom_keys, &x.volume_keys].into_iter().any(|keys| {
+    Parameter::ALL.into_iter().any(|p| {
+        let keys = x.keys(p);
         let index = |ms| keys.binary_search_by_key(&ms, |k| k.offset_ms);
         index(last) != index(local)
-    }) || [Parameter::Zoom, Parameter::Volume]
+    }) || Parameter::ALL
         .into_iter()
         .any(|p| x.value(p, last) != x.value(p, local))
 }
@@ -509,6 +510,34 @@ fn bin(s: &State, width: f32, height: f32) -> El {
         .child(divider())
         .child(list)
 }
+fn latest_export(s: &State) -> Option<&cliptit_core::Job> {
+    s.snapshot.jobs.iter().rev().find(|j| {
+        j.operation == cliptit_core::HelperOperation::ExportTimeline
+            && j.source_id == s.snapshot.project.id
+    })
+}
+fn export_button(s: &State) -> El {
+    if let Some(job) = latest_export(s)
+        && job.status == cliptit_core::JobStatus::Running
+    {
+        let id = job.id.clone();
+        return button("cancel-export", "Cancel export", false, move |s| {
+            s.try_dispatch(json!({"command":"cancel_job","id":id}));
+        });
+    }
+    action_button(
+        "edit-export",
+        "Export MP4",
+        true,
+        status(s).duration_ms > 0,
+        |s| {
+            s.export_path = TextEdit::new("");
+            s.dialog = Some(Dialog::Export(status(s).version));
+            s.error = None;
+            s.edit.notice = None;
+        },
+    )
+}
 fn monitor(s: &State, width: f32, height: f32) -> El {
     let e = status(s);
     let name = s
@@ -534,7 +563,27 @@ fn monitor(s: &State, width: f32, height: f32) -> El {
                 .child(el().size(5.0, 5.0).fill(c(CYAN)))
                 .child(label("PROGRAM", 10.0, INK).font(TextStyle::new(10.0, 650.0).tracking(1.2)))
                 .child(label(name, 12.0, MUTED).min_w(0.0).grow(1.0).truncate())
-                .child(mono("SEQUENCE TIME", 9.0, MUTED)),
+                .child(
+                    button(
+                        "edit-vertical",
+                        if sequence(s).vertical {
+                            "Shorts 9:16"
+                        } else {
+                            "Source ratio"
+                        },
+                        sequence(s).vertical,
+                        |s| {
+                            apply(
+                                s,
+                                Edit::SetVertical {
+                                    vertical: !sequence(s).vertical,
+                                },
+                            );
+                        },
+                    )
+                    .help("Toggle between source framing and 9:16 Shorts"),
+                )
+                .child(export_button(s)),
         )
         .child(captions::program(s, width, height - 84.0))
         .child(
@@ -578,6 +627,18 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
     let right = (width * 0.20).clamp(288.0, 342.0);
     let e = status(s);
     let error = s.error.as_ref().or(s.snapshot.recovery.error.as_ref());
+    let export = latest_export(s).map(|j| match j.status {
+        cliptit_core::JobStatus::Succeeded => {
+            format!("Exported {}", j.artifact_path.as_deref().unwrap_or("MP4"))
+        }
+        cliptit_core::JobStatus::Running | cliptit_core::JobStatus::Queued => {
+            "Exporting MP4...".to_string()
+        }
+        _ => j
+            .error
+            .as_ref()
+            .map_or("Export cancelled".to_string(), |e| e.to_string()),
+    });
     let selection_hint = if let Some(range) = e.selection {
         Some(format!(
             "In {}   Out {}   Enter adds a Moment. Esc clears.",
@@ -592,6 +653,7 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
         .map(String::as_str)
         .or(selection_hint.as_deref())
         .or(s.edit.notice)
+        .or(export.as_deref())
         .unwrap_or(if s.edit.captions.open {
             "Click a word to cut before it. Drag a divider to move the split or click it to merge."
         } else {

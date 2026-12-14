@@ -282,3 +282,58 @@ fn late_source_positions_and_full_envelopes_can_be_split() {
         );
     }
 }
+
+#[test]
+fn shorts_and_pan_survive_cuts_and_undo() {
+    use cliptit_core::Parameter;
+    let engine = Engine::demo();
+    let id = open(&engine);
+    action(
+        &engine,
+        json!({"op":"apply","action":{"op":"set_vertical","vertical":true}}),
+    );
+    for parameter in ["center_x", "center_y"] {
+        for (ms, value) in [(0, 0.), (4000, 1.)] {
+            action(
+                &engine,
+                json!({"op":"apply","action":{"op":"set_key","id":id,"parameter":parameter,"offset_ms":ms,"value":value}}),
+            );
+        }
+    }
+    let original = engine.snapshot().sequence.unwrap();
+    assert!(original.vertical);
+    action(
+        &engine,
+        json!({"op":"apply","action":{"op":"split","id":id,"at_ms":1000}}),
+    );
+    let split = engine.snapshot().sequence.unwrap();
+    for p in [Parameter::CenterX, Parameter::CenterY] {
+        assert_eq!(split.segments[0].value(p, 1000), 0.25);
+        assert_eq!(split.segments[1].value(p, 0), 0.25);
+        assert_eq!(split.segments[1].value(p, 1000), 0.5);
+    }
+    action(&engine, json!({"op":"undo"}));
+    assert_eq!(engine.snapshot().sequence.unwrap(), original);
+    action(
+        &engine,
+        json!({"op":"save_moment","start_ms":1000,"end_ms":3000,"label":"Short"}),
+    );
+    let project = engine.snapshot().project;
+    let cut = &project.sequences[&project.markers.last().unwrap().id];
+    assert!(cut.vertical);
+    assert_eq!(cut.segments[0].value(Parameter::CenterX, 0), 0.25);
+    assert_eq!(cut.segments[0].value(Parameter::CenterY, 2000), 0.75);
+}
+
+#[test]
+fn legacy_sequences_default_to_source_ratio_and_centered_crop() {
+    use cliptit_core::{Parameter, Sequence};
+    let seq:Sequence=serde_json::from_value(json!({"levels":[1,1,1],"segments":[{"id":"a","at_ms":0,"track":0,"start_ms":0,"end_ms":1000,"zoom":2,"volume":1}]})).unwrap();
+    assert!(!seq.vertical);
+    for p in [Parameter::CenterX, Parameter::CenterY] {
+        assert_eq!(seq.segments[0].value(p, 0), 0.5);
+    }
+    let mut bad = seq;
+    bad.segments[0].center_x = 1.1;
+    assert!(bad.validate(1000).is_err());
+}

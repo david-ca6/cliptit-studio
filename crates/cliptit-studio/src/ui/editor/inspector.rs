@@ -12,6 +12,8 @@ impl Control {
             Self::Track(_) => "track",
             Self::Effect(Parameter::Volume) => "volume",
             Self::Effect(Parameter::Zoom) => "zoom",
+            Self::Effect(Parameter::CenterX) => "center-x",
+            Self::Effect(Parameter::CenterY) => "center-y",
         }
     }
     fn range(self) -> (f32, f32) {
@@ -35,7 +37,7 @@ impl Control {
             Self::Effect(parameter) => {
                 let Some(x) = selected(s) else { return };
                 let id = x.id.clone();
-                if keys(x, parameter).is_empty() {
+                if x.keys(parameter).is_empty() {
                     Edit::SetValue {
                         id,
                         parameter,
@@ -58,12 +60,6 @@ impl Control {
             }
         };
         apply(s, action);
-    }
-}
-fn keys(x: &Segment, p: Parameter) -> &[cliptit_core::Keyframe] {
-    match p {
-        Parameter::Zoom => &x.zoom_keys,
-        Parameter::Volume => &x.volume_keys,
     }
 }
 fn offset(s: &State, x: &Segment) -> Option<u64> {
@@ -203,7 +199,7 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
         .saturating_sub(x.at_ms)
         .min(x.duration_ms());
     let value = x.value(p, local);
-    let envelope = keys(x, p);
+    let envelope = x.keys(p);
     let keyed = at.is_some() && envelope.iter().any(|k| k.offset_ms == local);
     let previous = envelope
         .iter()
@@ -226,10 +222,11 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
                 .center_y()
                 .justify_between()
                 .child(label(
-                    if p == Parameter::Zoom {
-                        "Center zoom"
-                    } else {
-                        "Segment volume"
+                    match p {
+                        Parameter::Zoom => "Zoom",
+                        Parameter::CenterX => "Center X",
+                        Parameter::CenterY => "Center Y",
+                        Parameter::Volume => "Segment volume",
                     },
                     12.0,
                     INK,
@@ -276,7 +273,7 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
                                 return;
                             };
                             let value = segment.value(p, local);
-                            let keyed = keys(segment, p).iter().any(|k| k.offset_ms == local);
+                            let keyed = segment.keys(p).iter().any(|k| k.offset_ms == local);
                             let id = id.clone();
                             let action = if keyed {
                                 Edit::RemoveKey {
@@ -318,13 +315,17 @@ fn effect(s: &State, x: &Segment, p: Parameter, width: f32) -> El {
                             Edit::SetValue {
                                 id: reset_id.clone(),
                                 parameter: p,
-                                value: 1.0,
+                                value: if matches!(p, Parameter::CenterX | Parameter::CenterY) {
+                                    0.5
+                                } else {
+                                    1.0
+                                },
                             },
                         );
                     })
                     .px(8.0)
                     .h(23.0)
-                    .help("Clear all keys for this control and restore 100%"),
+                    .help("Clear all keys for this control and restore the default"),
                 ),
         )
 }
@@ -379,6 +380,10 @@ pub(super) fn view(s: &State, width: f32, height: f32) -> El {
             )
             .child(divider())
             .child(effect(s, x, Parameter::Zoom, width))
+            .child(divider())
+            .child(effect(s, x, Parameter::CenterX, width))
+            .child(divider())
+            .child(effect(s, x, Parameter::CenterY, width))
             .child(divider())
             .child(effect(s, x, Parameter::Volume, width))
             .child(wrapped_label(

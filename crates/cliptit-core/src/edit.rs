@@ -23,7 +23,7 @@ pub const MAX_KEYFRAMES: usize = 1_000;
 pub const MAX_TIMELINE_MS: u64 = 3_600_000_000;
 /// Maximum segment ID length in bytes.
 pub const MAX_SEGMENT_ID_LEN: usize = 64;
-/// Minimum and maximum zoom factor (center crop).
+/// Minimum and maximum zoom factor.
 pub const MIN_ZOOM: f32 = 1.0;
 pub const MAX_ZOOM: f32 = 4.0;
 /// Minimum and maximum linear gain for segment volume and track levels.
@@ -34,12 +34,16 @@ pub const MAX_VOLUME: f32 = 1.0;
 #[serde(rename_all = "snake_case")]
 pub enum Parameter {
     Zoom,
+    CenterX,
+    CenterY,
     Volume,
 }
 
 impl Parameter {
+    pub const ALL: [Self; 4] = [Self::Zoom, Self::CenterX, Self::CenterY, Self::Volume];
     fn range(self) -> (f32, f32) {
         match self {
+            Self::CenterX | Self::CenterY => (0., 1.),
             Self::Zoom => (MIN_ZOOM, MAX_ZOOM),
             Self::Volume => (MIN_VOLUME, MAX_VOLUME),
         }
@@ -48,6 +52,8 @@ impl Parameter {
     fn name(self) -> &'static str {
         match self {
             Self::Zoom => "zoom",
+            Self::CenterX => "center_x",
+            Self::CenterY => "center_y",
             Self::Volume => "volume",
         }
     }
@@ -84,8 +90,18 @@ pub struct Segment {
     pub start_ms: u64,
     /// Source range end (exclusive).
     pub end_ms: u64,
-    /// Center crop zoom, 1 to 4. Used when `zoom_keys` is empty.
+    /// Crop zoom, 1 to 4. Used when `zoom_keys` is empty.
     pub zoom: f32,
+    /// Horizontal crop position from the left edge (0) to the right edge (1).
+    #[serde(default = "midpoint")]
+    pub center_x: f32,
+    /// Vertical crop position from the top edge (0) to the bottom edge (1).
+    #[serde(default = "midpoint")]
+    pub center_y: f32,
+    #[serde(default)]
+    pub center_x_keys: Vec<Keyframe>,
+    #[serde(default)]
+    pub center_y_keys: Vec<Keyframe>,
     /// Linear gain, 0 to 1. Used when `volume_keys` is empty.
     pub volume: f32,
     #[serde(default)]
@@ -94,6 +110,9 @@ pub struct Segment {
     pub volume_keys: Vec<Keyframe>,
 }
 
+fn midpoint() -> f32 {
+    0.5
+}
 impl Segment {
     fn create(track: usize, at_ms: u64, start_ms: u64, end_ms: u64) -> Result<Self, CoreError> {
         Ok(Self {
@@ -103,6 +122,10 @@ impl Segment {
             start_ms,
             end_ms,
             zoom: 1.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            center_x_keys: vec![],
+            center_y_keys: vec![],
             volume: 1.0,
             zoom_keys: Vec::new(),
             volume_keys: Vec::new(),
@@ -114,7 +137,7 @@ impl Segment {
     }
 
     /// Edit timeline end. Saturates; validation rejects overflow.
-    fn timeline_end_ms(&self) -> u64 {
+    pub fn timeline_end_ms(&self) -> u64 {
         self.at_ms.saturating_add(self.duration_ms())
     }
 
@@ -148,6 +171,8 @@ impl Segment {
     fn base(&self, parameter: Parameter) -> f32 {
         match parameter {
             Parameter::Zoom => self.zoom,
+            Parameter::CenterX => self.center_x,
+            Parameter::CenterY => self.center_y,
             Parameter::Volume => self.volume,
         }
     }
@@ -155,13 +180,17 @@ impl Segment {
     fn base_mut(&mut self, parameter: Parameter) -> &mut f32 {
         match parameter {
             Parameter::Zoom => &mut self.zoom,
+            Parameter::CenterX => &mut self.center_x,
+            Parameter::CenterY => &mut self.center_y,
             Parameter::Volume => &mut self.volume,
         }
     }
 
-    fn keys(&self, parameter: Parameter) -> &Vec<Keyframe> {
+    pub fn keys(&self, parameter: Parameter) -> &[Keyframe] {
         match parameter {
             Parameter::Zoom => &self.zoom_keys,
+            Parameter::CenterX => &self.center_x_keys,
+            Parameter::CenterY => &self.center_y_keys,
             Parameter::Volume => &self.volume_keys,
         }
     }
@@ -169,6 +198,8 @@ impl Segment {
     fn keys_mut(&mut self, parameter: Parameter) -> &mut Vec<Keyframe> {
         match parameter {
             Parameter::Zoom => &mut self.zoom_keys,
+            Parameter::CenterX => &mut self.center_x_keys,
+            Parameter::CenterY => &mut self.center_y_keys,
             Parameter::Volume => &mut self.volume_keys,
         }
     }
@@ -190,7 +221,7 @@ impl Segment {
                 "Segment timeline end exceeds the maximum timeline length",
             ));
         }
-        for parameter in [Parameter::Zoom, Parameter::Volume] {
+        for parameter in Parameter::ALL {
             parameter.check(self.base(parameter))?;
             let keys = self.keys(parameter);
             if keys.len() > MAX_KEYFRAMES {
@@ -227,7 +258,7 @@ impl Segment {
         right.at_ms = self.at_ms + local_ms;
         right.start_ms = self.start_ms + local_ms;
         self.end_ms = right.start_ms;
-        for parameter in [Parameter::Zoom, Parameter::Volume] {
+        for parameter in Parameter::ALL {
             if self.keys(parameter).is_empty() {
                 continue;
             }
@@ -270,6 +301,9 @@ impl Segment {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditAction {
+    SetVertical {
+        vertical: bool,
+    },
     Split {
         id: String,
         at_ms: u64,
@@ -318,6 +352,9 @@ pub enum EditAction {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sequence {
+    /// Fill a 9:16 canvas instead of using the source aspect ratio.
+    #[serde(default)]
+    pub vertical: bool,
     #[serde(default, skip_serializing_if = "crate::SubtitleTrack::is_default")]
     pub subtitles: crate::SubtitleTrack,
     pub segments: Vec<Segment>,
@@ -335,6 +372,7 @@ impl Sequence {
             ));
         }
         Ok(Self {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![Segment::create(0, 0, start_ms, end_ms)?],
             levels: [1.0; TRACKS],
@@ -405,7 +443,7 @@ impl Sequence {
     }
 
     /// Copy a selection into its own sequence, retaining all overlapping
-    /// lanes and interpolating both parameter curves at the cut points.
+    /// lanes and interpolating parameter curves at the cut points.
     pub(crate) fn extract(&self, start: u64, end: u64) -> Result<Self, CoreError> {
         let mut segments = Vec::new();
         for x in &self.segments {
@@ -424,6 +462,7 @@ impl Sequence {
             segments.push(part);
         }
         let mut result = Self {
+            vertical: self.vertical,
             subtitles: Default::default(),
             segments,
             levels: self.levels,
@@ -458,6 +497,7 @@ impl Sequence {
 
     fn apply_inner(&mut self, action: EditAction, duration_ms: u64) -> Result<(), CoreError> {
         match action {
+            EditAction::SetVertical { vertical } => self.vertical = vertical,
             EditAction::Split { id, at_ms } => {
                 let index = self.index(&id)?;
                 let segment = &mut self.segments[index];
@@ -696,6 +736,7 @@ mod tests {
         assert!(sequence.validate(5_000).is_err());
         assert!(Sequence::new(5, 5).is_err());
         let empty = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: Vec::new(),
             levels: [1.0; TRACKS],

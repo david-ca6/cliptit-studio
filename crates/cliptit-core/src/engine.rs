@@ -210,6 +210,11 @@ pub enum Command {
     LoadSettings {
         path: String,
     },
+    ExportTimeline {
+        path: String,
+        #[serde(default)]
+        expected_version: Option<u64>,
+    },
     StartJob {
         request: JobRequest,
     },
@@ -1005,6 +1010,10 @@ impl Engine {
                 let settings = Settings::load(path)?;
                 self.execute(Command::UpdateSettings { settings })
             }
+            Command::ExportTimeline {
+                path,
+                expected_version,
+            } => self.export_timeline(path, expected_version),
             Command::StartJob { request } => self.start_job(self.resolve_job_model(request)?),
             Command::ListModels => {
                 let config = self.lock().model_config.clone();
@@ -1801,6 +1810,11 @@ impl Engine {
                 "load_settings",
                 "Load saved preferences",
                 json!({"command":"load_settings","path":"/path/settings.json"}),
+            ),
+            (
+                "export_timeline",
+                "Render the open sequence to a new MP4 file",
+                json!({"command":"export_timeline","path":"/path/clip.mp4"}),
             ),
             (
                 "start_job",

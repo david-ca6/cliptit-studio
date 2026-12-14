@@ -409,7 +409,10 @@ impl State {
                         .map(|segment| {
                             size_of::<crate::Segment>()
                                 + segment.id.len()
-                                + (segment.zoom_keys.len() + segment.volume_keys.len())
+                                + (crate::Parameter::ALL
+                                    .iter()
+                                    .map(|p| segment.keys(*p).len())
+                                    .sum::<usize>())
                                     * size_of::<crate::Keyframe>()
                         })
                         .sum::<usize>()

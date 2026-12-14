@@ -6,6 +6,7 @@ mod edit;
 mod editor;
 mod engine;
 mod error;
+mod export;
 mod frame_timing;
 mod install;
 mod jobs;

@@ -69,13 +69,21 @@ Double-click a clip in **Moments**, or select **Open**. The clip editor starts a
 1. Click a segment, then scrub the ruler. Press **S** to split. Split at both ends of an unwanted part, then select it.
 2. Press **Delete** to leave a gap. **Shift+Delete** closes the gap on that track only. Drag a segment to move it or use **Earlier** and **Later** to exchange neighbors.
 3. Select **T1**, **T2**, or **T3**. **Append** adds a source clip to the end of that track. **At playhead** places it at the current sequence time. Segments on the same track cannot overlap. Each segment keeps its video and audio together. The highest active track supplies the picture. All active tracks contribute sound.
-4. Use **Inspector** to set track volume, segment volume, and center zoom. For a fade or zoom, set a starting value and click **+ Keyframe**. Move the playhead within the segment and adjust the slider. Each adjustment creates or updates a key at that time. Use **<** and **>** to visit keys. **Reset** removes all keys for that control.
+4. Use **Inspector** to set track volume, segment volume, zoom, **Center X**, and **Center Y**. For a fade, zoom, or pan, set a starting value and click **+ Keyframe**. Move the playhead within the segment and adjust the slider. Each adjustment creates or updates a key at that time. Use **<** and **>** to visit keys. **Reset** removes all keys for that control.
 5. Use the timeline keys above. **Space/K** toggles playback. **J/L** shuttles up to 8x. Reverse playback is silent. Tap an arrow to step one frame, hold to play at half speed, or use **Shift+Left/Right** to jump 5 seconds. Use **Cmd/Ctrl+Z** to undo and **Cmd/Ctrl+Shift+Z** to redo while the clip is open.
 6. **Save project** stores all sequences and original source ranges. Closing the editor clears its undo history. The recording and transcript times stay unchanged.
 
 In the editor, **M** bookmarks the original VOD time of the visible picture. **I**, **O**, then **Enter** saves a new Moment with the selected tracks, cuts and keyframes. Use **I**, then **M** to name a range before saving it. **Resume** opens the saved edit. Its source range spans the earliest and latest source times used in the selection. **Esc** clears In/Out first, then returns to the VOD. **Cmd/Ctrl+F** returns to source search. **Cmd/Ctrl+O** returns to source import.
 
 The editor uses three linked audio/video tracks from the same VOD. Zoom ranges from 1x to 4x. Track and segment volumes range from 0% to 100% and multiply together. Preview uses independent native decoders. Slow media seeks can delay a cut or the start of a layer.
+
+### Frame and export a clip
+
+Click **Source ratio** in the program monitor to switch to **Shorts 9:16**. Click again to restore the source ratio. The setting applies to the whole sequence. The preview fills the frame and crops the excess. Each segment has its own framing. **Center X** moves the crop from left to right and **Center Y** moves it from top to bottom. At 50% the crop is centered. An axis only moves when the picture extends beyond that edge. Add keys on either axis to follow a subject.
+
+Click **Export MP4** and enter a new local file path. Keep the app open until the job finishes. Export renders the full sequence with cuts, black gaps, the top picture, mixed audio and keyframes. To export a range, save it as a Moment and open it first. Output uses H.264 at 30 fps and AAC audio. Video keeps the source display ratio with square pixels. Shorts use 1080 x 1920. Captions are selectable MP4 text. The player controls their appearance. Preview fonts and styles do not export. Some platforms hide text tracks. Export requires local video, ffprobe and FFmpeg with libx264. Existing files are never replaced. Export uses batches of up to 24 video inputs. For dense cuts, the exporter mixes the audio in separate passes and samples the picture at each output frame.
+
+Scripts can use the editor's `apply` action with `{"op":"set_vertical","vertical":true}` and use `center_x` or `center_y` with `set_value` and `set_key` (0 to 1). Send `{"command":"export_timeline","path":"/path/clip.mp4"}` with the editor open. Include `expected_version` from the editor status to reject a changed clip. Use the returned job ID with status or `cancel_job`.
 
 ### Subtitle a clip
 
@@ -199,7 +207,7 @@ Tests cover timing, source offsets and gaps, project rollback, word seeking, ana
 
 [Validation results](docs/validation.md) record the checks, review corrections, and remaining test limits. [Timeline measurements](docs/performance.md) cover a synthetic four-hour source.
 
-Final clip export, diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
+Diarization, resumable model jobs, bundled model provisioning, and signed cross-platform packages are later work. Project storage is versioned JSON; large imported artifacts are limited to 256 MiB.
 
 The native UI was built and checked on Apple silicon. Other platform runtimes need their own validation. See [third-party notices](THIRD_PARTY_NOTICES.md) before distributing the application or model weights.
 

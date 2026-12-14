@@ -55,6 +55,8 @@ const VOLUME_EPSILON: f32 = 0.002;
 const END_EPSILON_MS: u64 = 50;
 /// Maximum simultaneously active, pre-rolling, and standby video players.
 const MAX_CONCURRENT_PLAYERS: usize = TRACKS + 1;
+/// Default normalized framing center (centered crop).
+const DEFAULT_CENTER: [f32; 2] = [0.5; 2];
 
 const ERROR_COLOR: &str = "#f09b95";
 
@@ -94,7 +96,6 @@ struct TrackTarget {
     /// changes across non-contiguous cuts, moves, swaps, and edits.
     mapping_offset: i128,
     source_ms: u64,
-    zoom: f32,
     gain: f32,
     /// True when this segment is audible now or fades above `MUTE_EPSILON` within lookahead.
     audible_soon: bool,
@@ -119,6 +120,7 @@ struct FramePlan {
     upcoming_cut: [Option<UpcomingSegment>; TRACKS],
     visible_track: Option<usize>,
     visible_zoom: f32,
+    visible_center: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -344,10 +346,14 @@ pub(super) struct Presentation {
     mounted: [Option<usize>; TRACKS],
     standby: Option<usize>,
     zoom: f32,
+    center: [f32; 2],
+    vertical: bool,
     forward: bool,
 }
 
 pub(super) struct EditPlayer {
+    center: [f32; 2],
+    vertical: bool,
     source_generation: Option<u64>,
     path: Option<Arc<str>>,
     tracks: [TrackSlot; TRACKS],
@@ -373,6 +379,8 @@ impl Default for EditPlayer {
             warmup: Duration::ZERO,
             visible_track: None,
             visible_zoom: MIN_ZOOM,
+            center: DEFAULT_CENTER,
+            vertical: false,
             playing: false,
             rate: 1.0,
             intrinsic_size: None,
@@ -443,6 +451,8 @@ impl EditPlayer {
         let plan = evaluate_sequence_with_lookahead(sequence, position_ms, lookahead_ms);
         self.visible_track = plan.visible_track;
         self.visible_zoom = plan.visible_zoom;
+        self.center = plan.visible_center;
+        self.vertical = sequence.vertical;
         self.playing = playing;
 
         let Some(media_path) = self.path.clone() else {
@@ -585,7 +595,6 @@ impl EditPlayer {
                         source_end_ms: up.source_end_ms,
                         mapping_offset: up.mapping_offset,
                         source_ms: preroll_src,
-                        zoom: MIN_ZOOM,
                         gain: 0.0,
                         audible_soon: false,
                     };
@@ -740,7 +749,6 @@ impl EditPlayer {
             source_end_ms: cand.source_end_ms,
             mapping_offset: cand.mapping_offset,
             source_ms: preroll_src,
-            zoom: MIN_ZOOM,
             gain: 0.0,
             audible_soon: false,
         };
@@ -824,6 +832,8 @@ impl EditPlayer {
                 .filter(|_| self.standby.target.is_some())
                 .map(|p| p.surface().key()),
             zoom: self.visible_zoom,
+            center: self.center,
+            vertical: self.vertical,
             forward: self.playing && self.rate > 0.,
             size: self.intrinsic_size,
             error: self.error.clone(),
@@ -840,12 +850,22 @@ impl EditPlayer {
         self.path = None;
         self.visible_track = None;
         self.visible_zoom = MIN_ZOOM;
+        self.center = DEFAULT_CENTER;
+        self.vertical = false;
         self.playing = false;
         self.rate = 1.0;
     }
 
     pub(super) fn picture_bounds(&self, width: f32, height: f32) -> [f32; 4] {
-        let frame = compute_zoom_layout(width, height, self.intrinsic_size, 1.).frame;
+        let frame = framing(
+            width,
+            height,
+            self.intrinsic_size,
+            1.,
+            self.vertical,
+            self.center,
+        )
+        .frame;
         [frame.x, frame.y, frame.w, frame.h]
     }
     pub(super) fn view(&self, width: f32, height: f32) -> El {
@@ -928,7 +948,14 @@ impl EditPlayer {
                 .natural_size()
                 .filter(|&(w, h)| w > 0 && h > 0)
                 .or(self.intrinsic_size);
-            let layout = compute_zoom_layout(width, height, intrinsic, self.visible_zoom);
+            let layout = framing(
+                width,
+                height,
+                intrinsic,
+                self.visible_zoom,
+                self.vertical,
+                self.center,
+            );
             if layout.frame.w > 0.0 && layout.frame.h > 0.0 {
                 let frame = el()
                     .key("edit-program-frame")
@@ -1452,6 +1479,14 @@ fn sanitize_zoom(value: f32) -> f32 {
     }
 }
 
+fn sanitize_center(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 fn sanitize_gain(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -1592,8 +1627,8 @@ fn clamp_to_media_duration(target_ms: u64, media_duration_ms: Option<u64>) -> u6
 /// Resolve active segments on all linked lanes at `position_ms`.
 ///
 /// Segments are half-open `[at_ms, at_ms + duration_ms)`. The highest active
-/// lane index supplies the visible picture and zoom; all active lanes supply
-/// audio at `levels[track] * segment.value(Parameter::Volume, offset_ms)`.
+/// lane index supplies the visible picture, zoom, and framing center; all active
+/// lanes supply audio at `levels[track] * segment.value(Parameter::Volume, offset_ms)`.
 #[cfg(test)]
 fn evaluate_sequence(sequence: &Sequence, position_ms: u64) -> FramePlan {
     evaluate_sequence_with_lookahead(sequence, position_ms, 0)
@@ -1606,7 +1641,7 @@ fn evaluate_sequence_with_lookahead(
     lookahead_ms: u64,
 ) -> FramePlan {
     let mut tracks: [Option<TrackTarget>; TRACKS] = std::array::from_fn(|_| None);
-    let mut track_at: [u64; TRACKS] = [0; TRACKS];
+    let mut active_segments: [Option<(&Segment, u64)>; TRACKS] = [None; TRACKS];
     let mut upcoming_first: [Option<UpcomingSegment>; TRACKS] = [None; TRACKS];
     let mut upcoming_alt: [Option<UpcomingSegment>; TRACKS] = [None; TRACKS];
     let lookahead_end = position_ms.saturating_add(lookahead_ms);
@@ -1623,7 +1658,9 @@ fn evaluate_sequence_with_lookahead(
         if position_ms >= segment.at_ms && position_ms < seg_end {
             // Validated sequences never overlap on one lane. If an unvalidated
             // sequence overlaps, deterministically pick the segment starting latest.
-            if tracks[segment.track].is_some() && segment.at_ms < track_at[segment.track] {
+            if let Some((prev, _)) = active_segments[segment.track]
+                && segment.at_ms < prev.at_ms
+            {
                 continue;
             }
             let offset_ms = position_ms - segment.at_ms;
@@ -1634,13 +1671,12 @@ fn evaluate_sequence_with_lookahead(
                 || (lookahead_ms > 0
                     && track_level > MUTE_EPSILON
                     && segment_audible_within(segment, offset_ms, lookahead_ms));
-            track_at[segment.track] = segment.at_ms;
+            active_segments[segment.track] = Some((segment, offset_ms));
             tracks[segment.track] = Some(TrackTarget {
                 timeline_end_ms: seg_end,
                 source_end_ms: segment.end_ms,
                 mapping_offset: i128::from(segment.start_ms) - i128::from(segment.at_ms),
                 source_ms,
-                zoom: sanitize_zoom(segment.value(Parameter::Zoom, offset_ms)),
                 gain,
                 audible_soon,
             });
@@ -1695,9 +1731,17 @@ fn evaluate_sequence_with_lookahead(
     }
 
     let visible_track = (0..TRACKS).rev().find(|&track| tracks[track].is_some());
-    let visible_zoom = visible_track
-        .and_then(|track| tracks[track].as_ref())
-        .map_or(MIN_ZOOM, |target| target.zoom);
+    let (visible_zoom, visible_center) = visible_track
+        .and_then(|track| active_segments[track])
+        .map_or((MIN_ZOOM, DEFAULT_CENTER), |(segment, offset_ms)| {
+            (
+                sanitize_zoom(segment.value(Parameter::Zoom, offset_ms)),
+                [
+                    sanitize_center(segment.value(Parameter::CenterX, offset_ms)),
+                    sanitize_center(segment.value(Parameter::CenterY, offset_ms)),
+                ],
+            )
+        });
 
     FramePlan {
         tracks,
@@ -1705,20 +1749,28 @@ fn evaluate_sequence_with_lookahead(
         upcoming_cut,
         visible_track,
         visible_zoom,
+        visible_center,
     }
 }
 
 /// Compute the aspect-preserving letterboxed frame and centered zoomed video
 /// rectangle inside a `(view_w, view_h)` monitor.
-fn compute_zoom_layout(
+#[cfg(test)]
+fn compute_zoom_layout(w: f32, h: f32, size: Option<(u32, u32)>, z: f32) -> ZoomLayout {
+    framing(w, h, size, z, false, DEFAULT_CENTER)
+}
+fn framing(
     view_w: f32,
     view_h: f32,
     intrinsic: Option<(u32, u32)>,
     zoom: f32,
+    vertical: bool,
+    center: [f32; 2],
 ) -> ZoomLayout {
     let view_w = sanitize_extent(view_w);
     let view_h = sanitize_extent(view_h);
     let zoom = sanitize_zoom(zoom);
+    let center = [sanitize_center(center[0]), sanitize_center(center[1])];
 
     if view_w <= 0.0 || view_h <= 0.0 {
         let zero = Rect {
@@ -1733,7 +1785,9 @@ fn compute_zoom_layout(
         };
     }
 
-    let frame = match intrinsic.filter(|&(w, h)| w > 0 && h > 0) {
+    let intrinsic = intrinsic.filter(|&(w, h)| w > 0 && h > 0);
+    let canvas = if vertical { Some((9, 16)) } else { intrinsic };
+    let frame = match canvas {
         Some((iw, ih)) => {
             let iw = iw as f32;
             let ih = ih as f32;
@@ -1755,11 +1809,15 @@ fn compute_zoom_layout(
         },
     };
 
-    let vw = frame.w * zoom;
-    let vh = frame.h * zoom;
+    let (vw, vh) = if vertical && let Some((w, h)) = intrinsic {
+        let scale = (frame.w / w as f32).max(frame.h / h as f32) * zoom;
+        (scale * w as f32, scale * h as f32)
+    } else {
+        (frame.w * zoom, frame.h * zoom)
+    };
     let video = Rect {
-        x: (frame.w - vw) * 0.5,
-        y: (frame.h - vh) * 0.5,
+        x: (frame.w - vw) * center[0],
+        y: (frame.h - vh) * center[1],
         w: vw,
         h: vh,
     };
@@ -2034,6 +2092,10 @@ mod tests {
             zoom: 1.0,
             volume: 1.0,
             zoom_keys: Vec::new(),
+            center_x: 0.5,
+            center_y: 0.5,
+            center_x_keys: vec![],
+            center_y_keys: vec![],
             volume_keys: Vec::new(),
         }
     }
@@ -2054,6 +2116,7 @@ mod tests {
         let mut overlay = make_segment("overlay", 1, 0, 5000, 7000);
         overlay.volume = 0.5;
         let seq = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![base, overlay],
             levels: [0.5, 0.25, 1.0],
@@ -2104,6 +2167,7 @@ mod tests {
         top.volume = 0.8;
 
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![bottom, middle, top],
             levels: [0.5, 0.8, 0.25],
@@ -2209,7 +2273,6 @@ mod tests {
             source_end_ms,
             mapping_offset,
             source_ms,
-            zoom: 1.0,
             gain: 1.0,
             audible_soon: true,
         }
@@ -2435,6 +2498,7 @@ mod tests {
     #[test]
     fn clear_and_generation_change_release_track_players() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 1_000, 5_000),
@@ -2467,6 +2531,7 @@ mod tests {
     #[test]
     fn view_renders_offline_error_gap_and_playing_multitrack_elements() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 1_000, 5_000),
@@ -2615,6 +2680,7 @@ mod tests {
         nan_seg.volume = f32::INFINITY;
 
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![bad_track, zero_dur, nan_seg],
             levels: [1.0, f32::NAN, 1.0],
@@ -2633,6 +2699,7 @@ mod tests {
     #[test]
     fn shuttle_forward_rates_reach_rune_without_sync_storms_or_false_jumps() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![make_segment("a", 0, 0, 10_000, 90_000)],
             levels: [1.0, 1.0, 1.0],
@@ -2821,6 +2888,7 @@ mod tests {
     #[test]
     fn reverse_shuttle_mutes_coalesces_seeks_parks_hidden_tracks_and_resumes_cleanly() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("base", 0, 0, 10_000, 30_000),
@@ -2921,6 +2989,7 @@ mod tests {
         base.volume = 0.0;
         let overlay = make_segment("overlay", 1, 0, 30_000, 35_000);
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![base, overlay],
             levels: [1.0, 1.0, 1.0],
@@ -2966,6 +3035,7 @@ mod tests {
     #[test]
     fn upcoming_inactive_track_prerolls_muted_before_entry() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("base", 0, 0, 10_000, 20_000),
@@ -3004,6 +3074,7 @@ mod tests {
         // Segment A (0..3000, offset +10_000) -> contiguous split A2 (2000..3000, offset +10_000)
         // -> jump cut B (3000..4000, offset +42_000) -> jump cut C (4000..7000, offset +76_000).
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("a1", 0, 0, 10_000, 12_000),
@@ -3086,6 +3157,7 @@ mod tests {
     #[test]
     fn reverse_from_exclusive_end_keeps_last_frame_visible_and_primes_muted() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![make_segment("clip", 0, 0, 10_000, 15_000)],
             levels: [1.0, 1.0, 1.0],
@@ -3104,6 +3176,7 @@ mod tests {
     #[test]
     fn standby_bridges_short_gap_into_track_preroll_and_entry() {
         let sequence = Sequence {
+            vertical: false,
             subtitles: Default::default(),
             segments: vec![
                 make_segment("a", 0, 0, 10_000, 13_000),
@@ -3139,5 +3212,213 @@ mod tests {
         assert!(monitor.tracks[0].active);
         assert!(!monitor.tracks[0].prerolling);
         assert!(!player_b.muted());
+    }
+
+    #[test]
+    fn evaluate_sequence_carries_visible_center_across_tracks_keyframes_overlaps_and_gaps() {
+        let mut base = make_segment("base", 0, 0, 0, 5_000);
+        base.center_x = 0.25;
+        base.center_y = 0.75;
+
+        let mut overlay = make_segment("overlay", 1, 1_000, 10_000, 12_000);
+        overlay.center_x_keys = vec![
+            Keyframe {
+                offset_ms: 0,
+                value: 0.0,
+            },
+            Keyframe {
+                offset_ms: 2_000,
+                value: 1.0,
+            },
+        ];
+        overlay.center_y_keys = vec![
+            Keyframe {
+                offset_ms: 0,
+                value: 1.0,
+            },
+            Keyframe {
+                offset_ms: 2_000,
+                value: 0.0,
+            },
+        ];
+
+        let sequence = Sequence {
+            vertical: true,
+            subtitles: Default::default(),
+            segments: vec![base, overlay],
+            levels: [1.0, 1.0, 1.0],
+        };
+
+        let at_base = evaluate_sequence(&sequence, 500);
+        assert_eq!(at_base.visible_track, Some(0));
+        assert_eq!(at_base.visible_center, [0.25, 0.75]);
+
+        let at_overlay_quarter = evaluate_sequence(&sequence, 1_500);
+        assert_eq!(at_overlay_quarter.visible_track, Some(1));
+        assert!((at_overlay_quarter.visible_center[0] - 0.25).abs() < 1e-6);
+        assert!((at_overlay_quarter.visible_center[1] - 0.75).abs() < 1e-6);
+
+        let at_overlay_mid = evaluate_sequence(&sequence, 2_000);
+        assert_eq!(at_overlay_mid.visible_track, Some(1));
+        assert!((at_overlay_mid.visible_center[0] - 0.5).abs() < 1e-6);
+        assert!((at_overlay_mid.visible_center[1] - 0.5).abs() < 1e-6);
+
+        let after_overlay = evaluate_sequence(&sequence, 3_500);
+        assert_eq!(after_overlay.visible_track, Some(0));
+        assert_eq!(after_overlay.visible_center, [0.25, 0.75]);
+
+        let in_gap = evaluate_sequence(&sequence, 6_000);
+        assert_eq!(in_gap.visible_track, None);
+        assert_eq!(in_gap.visible_center, DEFAULT_CENTER);
+
+        // Unvalidated overlapping segments on one track must source zoom and center
+        // from the same latest-starting winning segment.
+        let mut earlier = make_segment("earlier", 0, 0, 0, 4_000);
+        earlier.zoom = 1.5;
+        earlier.center_x = 0.1;
+        earlier.center_y = 0.2;
+        let mut later = make_segment("later", 0, 1_000, 20_000, 23_000);
+        later.zoom = 2.5;
+        later.center_x = 0.8;
+        later.center_y = 0.9;
+        let overlapping = Sequence {
+            vertical: false,
+            subtitles: Default::default(),
+            segments: vec![earlier, later],
+            levels: [1.0, 1.0, 1.0],
+        };
+        let overlap_plan = evaluate_sequence(&overlapping, 1_500);
+        assert_eq!(overlap_plan.visible_track, Some(0));
+        assert_eq!(overlap_plan.tracks[0].as_ref().unwrap().source_ms, 20_500);
+        assert!((overlap_plan.visible_zoom - 2.5).abs() < 1e-6);
+        assert_eq!(overlap_plan.visible_center, [0.8, 0.9]);
+
+        // Non-finite and out-of-range centers sanitize to valid normalized bounds.
+        let mut invalid = make_segment("invalid", 0, 0, 0, 1_000);
+        invalid.center_x = f32::NAN;
+        invalid.center_y = 2.5;
+        let invalid_seq = Sequence {
+            vertical: false,
+            subtitles: Default::default(),
+            segments: vec![invalid],
+            levels: [1.0, 1.0, 1.0],
+        };
+        assert_eq!(
+            evaluate_sequence(&invalid_seq, 200).visible_center,
+            [0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn framing_supports_horizontal_pan_and_vertical_shorts_crop() {
+        // Horizontal 16:9 zoomed 2x inside 800x600 pans across the full excess crop.
+        let top_left = framing(800.0, 600.0, Some((1920, 1080)), 2.0, false, [0.0, 0.0]);
+        assert!((top_left.frame.w - 800.0).abs() < 1e-3);
+        assert!((top_left.frame.h - 450.0).abs() < 1e-3);
+        assert!((top_left.video.x - 0.0).abs() < 1e-3);
+        assert!((top_left.video.y - 0.0).abs() < 1e-3);
+
+        let bottom_right = framing(800.0, 600.0, Some((1920, 1080)), 2.0, false, [1.0, 1.0]);
+        assert!((bottom_right.video.x - (-800.0)).abs() < 1e-3);
+        assert!((bottom_right.video.y - (-450.0)).abs() < 1e-3);
+
+        let offset = framing(800.0, 600.0, Some((1920, 1080)), 2.0, false, [0.25, 0.75]);
+        assert!((offset.video.x - (-200.0)).abs() < 1e-3);
+        assert!((offset.video.y - (-337.5)).abs() < 1e-3);
+
+        // Vertical 9:16 Shorts canvas with landscape 16:9 source fills height and pans X at 1x.
+        let v_left = framing(800.0, 600.0, Some((1920, 1080)), 1.0, true, [0.0, 0.5]);
+        let expected_w = 600.0 * (1920.0 / 1080.0);
+        assert!((v_left.frame.x - 231.25).abs() < 1e-3);
+        assert!((v_left.frame.y - 0.0).abs() < 1e-3);
+        assert!((v_left.frame.w - 337.5).abs() < 1e-3);
+        assert!((v_left.frame.h - 600.0).abs() < 1e-3);
+        assert!((v_left.video.w - expected_w).abs() < 1e-2);
+        assert!((v_left.video.h - 600.0).abs() < 1e-3);
+        assert!((v_left.video.x - 0.0).abs() < 1e-3);
+        assert!((v_left.video.y - 0.0).abs() < 1e-3);
+
+        let v_right = framing(800.0, 600.0, Some((1920, 1080)), 1.0, true, [1.0, 0.5]);
+        assert!((v_right.video.x - (337.5 - expected_w)).abs() < 1e-2);
+        assert!((v_right.video.y - 0.0).abs() < 1e-3);
+
+        // At 2x zoom in vertical mode, both axes expand and pan by center.
+        let v_zoom = framing(800.0, 600.0, Some((1920, 1080)), 2.0, true, [0.25, 0.75]);
+        assert!((v_zoom.video.w - expected_w * 2.0).abs() < 1e-2);
+        assert!((v_zoom.video.h - 1200.0).abs() < 1e-3);
+        assert!((v_zoom.video.x - (337.5 - expected_w * 2.0) * 0.25).abs() < 1e-2);
+        assert!((v_zoom.video.y - (-450.0)).abs() < 1e-3);
+
+        // Source taller than 9:16 fills width and pans vertically at 1x.
+        let v_tall = framing(800.0, 600.0, Some((900, 2000)), 1.0, true, [0.5, 1.0]);
+        assert!((v_tall.video.w - 337.5).abs() < 1e-3);
+        assert!((v_tall.video.h - 750.0).abs() < 1e-3);
+        assert!((v_tall.video.x - 0.0).abs() < 1e-3);
+        assert!((v_tall.video.y - (-150.0)).abs() < 1e-3);
+
+        // Vertical mode with unknown intrinsic size still reserves the 9:16 canvas and sanitizes center.
+        let v_unknown = framing(800.0, 600.0, None, 2.0, true, [f32::NAN, -1.0]);
+        assert!((v_unknown.frame.w - 337.5).abs() < 1e-3);
+        assert!((v_unknown.frame.h - 600.0).abs() < 1e-3);
+        assert!((v_unknown.video.x - (-168.75)).abs() < 1e-3);
+        assert!((v_unknown.video.y - 0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn edit_player_sync_updates_framing_presentation_bounds_and_resets_on_clear() {
+        let mut seg = make_segment("clip", 0, 0, 1_000, 5_000);
+        seg.zoom = 2.0;
+        seg.center_x_keys = vec![
+            Keyframe {
+                offset_ms: 0,
+                value: 0.2,
+            },
+            Keyframe {
+                offset_ms: 4_000,
+                value: 0.8,
+            },
+        ];
+        seg.center_y = 0.3;
+
+        let mut sequence = Sequence {
+            vertical: false,
+            subtitles: Default::default(),
+            segments: vec![seg],
+            levels: [1.0, 1.0, 1.0],
+        };
+
+        let mut monitor = EditPlayer::default();
+        monitor.sync(&sequence, 1_000, false, None, 1, None);
+        monitor.intrinsic_size = Some((1920, 1080));
+        assert!((monitor.center[0] - 0.35).abs() < 1e-6);
+        assert!((monitor.center[1] - 0.3).abs() < 1e-6);
+        assert!(!monitor.vertical);
+        let horiz_pres = monitor.presentation();
+        let horiz_bounds = monitor.picture_bounds(800.0, 600.0);
+        assert!((horiz_bounds[0] - 0.0).abs() < 1e-3);
+        assert!((horiz_bounds[1] - 75.0).abs() < 1e-3);
+        assert!((horiz_bounds[2] - 800.0).abs() < 1e-3);
+        assert!((horiz_bounds[3] - 450.0).abs() < 1e-3);
+
+        // Scrubbing changes animated center and invalidates presentation equality.
+        monitor.sync(&sequence, 3_000, false, None, 1, None);
+        assert!((monitor.center[0] - 0.65).abs() < 1e-6);
+        assert!(monitor.presentation() != horiz_pres);
+
+        // Switching to vertical Shorts mode updates presentation and 9:16 picture bounds.
+        let before_vertical = monitor.presentation();
+        sequence.vertical = true;
+        monitor.sync(&sequence, 3_000, false, None, 1, None);
+        assert!(monitor.vertical);
+        assert!(monitor.presentation() != before_vertical);
+        let vert_bounds = monitor.picture_bounds(800.0, 600.0);
+        assert!((vert_bounds[0] - 231.25).abs() < 1e-3);
+        assert!((vert_bounds[1] - 0.0).abs() < 1e-3);
+        assert!((vert_bounds[2] - 337.5).abs() < 1e-3);
+        assert!((vert_bounds[3] - 600.0).abs() < 1e-3);
+
+        monitor.clear();
+        assert_eq!(monitor.center, DEFAULT_CENTER);
+        assert!(!monitor.vertical);
     }
 }
