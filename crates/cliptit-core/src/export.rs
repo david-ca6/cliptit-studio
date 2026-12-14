@@ -187,13 +187,32 @@ fn expr(x: &Segment, p: Parameter, time: &str) -> String {
 fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
+const LIMIT: usize = 24;
+
+enum Audio<'a> {
+    Silent,
+    Source,
+    Mixed(&'a [PathBuf]),
+}
+
+fn gain_filter(i: usize, x: &Segment, level: f32, preroll: u64) -> String {
+    let volume = expr(x, Parameter::Volume, "(t*1000)");
+    let delay = x.at_ms;
+    let next = i + 1;
+    let skip = preroll * 48;
+    let end = skip + x.duration_ms() * 48;
+    format!(
+        "[{i}:a:0]aresample=48000:async=1:first_pts=0,atrim=start_sample={skip}:end_sample={end},asetpts=PTS-{skip},volume='{level}*{volume}':eval=frame,adelay={delay}:all=1[a{next}]"
+    )
+}
+
 fn graph(
     seq: &Sequence,
     cmd: &mut Command,
     src: &Path,
     w: u64,
     h: u64,
-    audio: bool,
+    audio: Audio,
     duration_ms: u64,
 ) -> String {
     let (ow, oh) = if seq.vertical { (1080, 1920) } else { (w, h) };
@@ -209,13 +228,20 @@ fn graph(
         let next = i + 1;
         let start = seconds(x.at_ms);
         let end = seconds(x.timeline_end_ms());
+        // Very short edits can lie entirely between two source frames.
+        // Decode the preceding picture so the sampler can hold it at the tick.
+        let preroll = if x.duration_ms() < 100 {
+            x.start_ms.min(1000)
+        } else {
+            0
+        };
         cmd.args([
             "-threads",
             "1",
             "-ss",
-            &seconds(x.start_ms),
+            &seconds(x.start_ms - preroll),
             "-t",
-            &seconds(x.duration_ms()),
+            &seconds(x.duration_ms() + preroll),
             "-i",
         ])
         .arg(src);
@@ -225,8 +251,9 @@ fn graph(
         let phase = first * 1000 - x.at_ms * 30;
         let clock = format!("((on*1000+{phase})/30)");
         let zoom = expr(x, Parameter::Zoom, &clock);
+        let shift = phase + preroll * 30;
         let mut video = format!(
-            "[{i}:v:0]settb=1/30000,setpts=PTS-{phase},fps=30:start_time=0:round=up,scale={w}:{h},setsar=1"
+            "[{i}:v:0]settb=1/30000,setpts=PTS-{shift},fps=30:start_time=0:round=up,scale={w}:{h},setsar=1"
         );
         // Each non-gap input must contribute a picture. Report the first
         // decoded frame on the worker's bounded stdout pipe.
@@ -254,17 +281,22 @@ fn graph(
         filters.push(format!(
             "[v{i}][layer{i}]overlay=eof_action=repeat:enable='gte(t,{start})*lt(t,{end})'[v{next}]"
         ));
-        if audio {
-            let volume = expr(x, Parameter::Volume, "(t*1000)");
-            let level = seq.levels[x.track];
-            let delay = x.at_ms;
-            filters.push(format!(
-                "[{i}:a:0]aresample=48000:async=1:first_pts=0,volume='{level}*{volume}':eval=frame,adelay={delay}:all=1[a{next}]"
-            ));
+        if matches!(audio, Audio::Source) {
+            filters.push(gain_filter(i, x, seq.levels[x.track], preroll));
             mix += &format!("[a{next}]");
         }
     }
-    let count = if audio { seq.segments.len() + 1 } else { 1 };
+    let count = match audio {
+        Audio::Source => seq.segments.len() + 1,
+        Audio::Silent => 1,
+        Audio::Mixed(files) => {
+            for (i, path) in files.iter().enumerate() {
+                cmd.arg("-i").arg(path);
+                mix += &format!("[{}:a:0]", seq.segments.len() + i);
+            }
+            files.len() + 1
+        }
+    };
     filters.push(format!(
         "{mix}amix=inputs={count}:duration=first:normalize=0[audio]"
     ));
@@ -358,7 +390,9 @@ fn render(
         Ok(cmd)
     };
     let mut cmd = ffmpeg()?;
-    let cuts = batch_boundaries(seq)?;
+    let cuts = batch_boundaries(seq);
+    let direct = seq.segments.len() <= LIMIT;
+    let source_audio = || if audio { Audio::Source } else { Audio::Silent };
     let mut text = String::new();
     let mut cue = 0;
     for c in &seq.subtitles.cues {
@@ -387,8 +421,8 @@ fn render(
         }
         Ok(())
     };
-    let subtitle_input = if cuts.len() == 2 {
-        let filters = graph(seq, &mut cmd, src, w, h, audio, seq.duration_ms());
+    let subtitle_input = if direct {
+        let filters = graph(seq, &mut cmd, src, w, h, source_audio(), seq.duration_ms());
         add_captions(&mut cmd)?;
         configure_graph(&mut cmd, &scratch.0, filters, seq.segments.len(), cancel)?;
         seq.segments.len()
@@ -396,15 +430,38 @@ fn render(
         let mut list = String::new();
         for (index, window) in cuts.windows(2).enumerate() {
             let duration = window[1] - window[0];
-            let part = seq.extract(window[0], window[1])?;
+            let mut part = seq.extract(window[0], window[1])?;
             let mut chunk = ffmpeg()?;
-            let filters = graph(&part, &mut chunk, src, w, h, audio, duration);
+            let mut stems = Vec::new();
+            let sound = if part.segments.len() > LIMIT {
+                // In 100 ms, three tracks contain at most 300 nonempty
+                // segments but only nine pictures can cover a 30 fps tick.
+                // Mix all audio in groups of 24, leaving at most 13 stems
+                // plus nine video inputs for the final pass.
+                debug_assert!(duration <= 100);
+                if audio {
+                    for (i, group) in part.segments.chunks(LIMIT).enumerate() {
+                        let file = scratch.0.join(format!("mix{i}.wav"));
+                        mix_group(ffmpeg()?, src, &part, group, duration, cancel, &file)?;
+                        stems.push(file);
+                    }
+                }
+                part.segments.retain(covers_tick);
+                debug_assert!(part.segments.len() + stems.len() <= LIMIT);
+                Audio::Mixed(&stems)
+            } else {
+                source_audio()
+            };
+            let filters = graph(&part, &mut chunk, src, w, h, sound, duration);
             configure_graph(&mut chunk, &scratch.0, filters, part.segments.len(), cancel)?;
             let name = format!("part{index}.mkv");
             chunk
                 .args(["-c:a", "pcm_s16le", "-t", &seconds(duration)])
                 .arg(scratch.0.join(&name));
             verify_pictures(&part, &run(chunk, cancel)?)?;
+            for file in stems {
+                fs::remove_file(file)?;
+            }
             list += &format!("file '{name}'\nduration {}\n", seconds(duration));
         }
         let manifest = scratch.0.join("parts.txt");
@@ -427,7 +484,7 @@ fn render(
     ])
     .arg(&temp);
     let decoded = run(cmd, cancel)?;
-    if cuts.len() == 2 {
+    if direct {
         verify_pictures(seq, &decoded)?;
     }
     if cancel.load(Ordering::Acquire) {
@@ -436,11 +493,72 @@ fn render(
     publish(&temp, dest, cancel)
 }
 
+// Mix one group as floating-point PCM so the next pass can combine
+// groups without clipping intermediate sums or adding codec delay.
+fn mix_group(
+    mut pass: Command,
+    src: &Path,
+    seq: &Sequence,
+    group: &[Segment],
+    duration: u64,
+    cancel: &AtomicBool,
+    file: &Path,
+) -> Result<(), CoreError> {
+    let dir = file.parent().expect("scratch file has a parent");
+    let mut filters = vec![format!(
+        "anullsrc=r=48000:cl=stereo:d={}[a0]",
+        seconds(duration)
+    )];
+    let mut mix = String::from("[a0]");
+    for (j, x) in group.iter().enumerate() {
+        pass.args([
+            "-vn",
+            "-ss",
+            &seconds(x.start_ms),
+            "-t",
+            &seconds(x.duration_ms()),
+            "-i",
+        ])
+        .arg(src);
+        filters.push(gain_filter(j, x, seq.levels[x.track], 0));
+        mix += &format!("[a{}]", j + 1);
+    }
+    filters.push(format!(
+        "{mix}amix=inputs={}:duration=first:normalize=0[audio]",
+        group.len() + 1
+    ));
+    set_filters(&mut pass, dir, filters.join(";"), cancel)?;
+    pass.args(["-map", "[audio]", "-c:a", "pcm_f32le"])
+        .arg(file);
+    run(pass, cancel)?;
+    Ok(())
+}
+
 fn configure_graph(
     cmd: &mut Command,
     dir: &Path,
     filters: String,
     inputs: usize,
+    cancel: &AtomicBool,
+) -> Result<(), CoreError> {
+    set_filters(cmd, dir, filters, cancel)?;
+    cmd.args([
+        "-map",
+        &format!("[v{inputs}]"),
+        "-map",
+        "[audio]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    Ok(())
+}
+
+fn set_filters(
+    cmd: &mut Command,
+    dir: &Path,
+    filters: String,
     cancel: &AtomicBool,
 ) -> Result<(), CoreError> {
     if filters.len() < 24000 {
@@ -471,16 +589,6 @@ fn configure_graph(
         })
         .arg(file);
     }
-    cmd.args([
-        "-map",
-        &format!("[v{inputs}]"),
-        "-map",
-        "[audio]",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-    ]);
     Ok(())
 }
 
@@ -515,6 +623,10 @@ fn publish(temp: &Path, dest: &Path, cancel: &AtomicBool) -> Result<(), CoreErro
     result
 }
 
+fn covers_tick(x: &Segment) -> bool {
+    (x.at_ms * 30).div_ceil(1000) * 1000 < x.timeline_end_ms() * 30
+}
+
 fn verify_pictures(seq: &Sequence, output: &[u8]) -> Result<(), CoreError> {
     let mut layers: Vec<_> = seq.segments.iter().collect();
     layers.sort_by_key(|x| x.track);
@@ -523,8 +635,7 @@ fn verify_pictures(seq: &Sequence, output: &[u8]) -> Result<(), CoreError> {
         .filter_map(|l| l.strip_prefix("cliptit=")?.parse().ok())
         .collect();
     for (i, x) in layers.iter().enumerate() {
-        if (x.at_ms * 30).div_ceil(1000) * 1000 < x.timeline_end_ms() * 30 && !decoded.contains(&i)
-        {
+        if covers_tick(x) && !decoded.contains(&i) {
             return Err(fail(format!(
                 "No video decoded for source range {} to {} ms. Check the recording.",
                 x.start_ms, x.end_ms
@@ -536,8 +647,7 @@ fn verify_pictures(seq: &Sequence, output: &[u8]) -> Result<(), CoreError> {
 
 // Split at multiples of 100 ms (3 frames, 4800 samples), including
 // carry-over segments in each batch's decoder budget.
-fn batch_boundaries(seq: &Sequence) -> Result<Vec<u64>, CoreError> {
-    const LIMIT: usize = 24;
+fn batch_boundaries(seq: &Sequence) -> Vec<u64> {
     let mut spans: Vec<_> = seq
         .segments
         .iter()
@@ -546,21 +656,31 @@ fn batch_boundaries(seq: &Sequence) -> Result<Vec<u64>, CoreError> {
     spans.sort_unstable();
     let mut cuts = vec![0];
     let mut ends = Vec::new();
+    let mut boundary = 0;
     for (start, end) in spans {
-        if ends.len() == LIMIT {
+        if start >= boundary && ends.len() >= LIMIT {
             let at = start / 100 * 100;
             ends.retain(|&e| e > at);
-            if ends.len() == LIMIT {
-                return Err(fail(format!(
-                    "More than {LIMIT} segments overlap the 100 ms export window at {at} ms. Combine short cuts and retry."
-                )));
+            if at > boundary {
+                cuts.push(at);
             }
-            cuts.push(at);
+            boundary = at;
+            if ends.len() >= LIMIT {
+                // No room for another input even in one 100 ms window.
+                // Isolate that window for the audio and video passes.
+                boundary = (at + 100).min(seq.duration_ms());
+                cuts.push(boundary);
+                ends.retain(|&e| e > boundary);
+            }
         }
-        ends.push(end);
+        if end > boundary {
+            ends.push(end);
+        }
     }
-    cuts.push(seq.duration_ms());
-    Ok(cuts)
+    if boundary < seq.duration_ms() {
+        cuts.push(seq.duration_ms());
+    }
+    cuts
 }
 
 #[cfg(test)]
@@ -568,7 +688,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoder_budget_counts_carry_over_and_rejects_dense_windows() {
+    fn decoder_budget_counts_carry_over_and_isolates_dense_windows() {
         let mut seq = Sequence::new(0, 5000).unwrap();
         for i in 0..50 {
             seq.apply(
@@ -582,7 +702,7 @@ mod tests {
             )
             .unwrap();
         }
-        let cuts = batch_boundaries(&seq).unwrap();
+        let cuts = batch_boundaries(&seq);
         for pair in cuts.windows(2) {
             assert!(seq.extract(pair[0], pair[1]).unwrap().segments.len() <= 24);
         }
@@ -600,6 +720,6 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(batch_boundaries(&dense).is_err());
+        assert_eq!(batch_boundaries(&dense), vec![0, 100]);
     }
 }

@@ -426,3 +426,105 @@ fn export_preserves_display_ratio_frame_phase_and_delayed_audio() {
     assert!(!missing.exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires ffprobe and ffmpeg with libx264"]
+fn export_one_hundred_millisecond_cuts_preserves_picture_and_audio() {
+    use serde_json::json;
+    use std::process::Command as Process;
+    let root = std::env::temp_dir().join(format!("cliptit-dense-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let src = root.join("input.mov");
+    let dest = root.join("out.mp4");
+    assert!(
+        Process::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x90:r=30:d=1,drawbox=color=blue:t=fill:enable='gte(n,1)'",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1:sample_rate=48000:frequency=1000",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "pcm_s16le"
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let engine = Engine::new(Project::default());
+    engine
+        .execute_json(json!({"command":"import_media","path":src,"duration_ms":1000}))
+        .unwrap();
+    engine
+        .execute_json(json!({"command":"add_marker","start_ms":0,"end_ms":100}))
+        .unwrap();
+    let mut project = engine.snapshot().project;
+    let id = project.markers[0].id.clone();
+    let mut seq = cliptit_core::Sequence::new(0, 1).unwrap();
+    for i in 1..100 {
+        seq.apply(
+            cliptit_core::EditAction::Insert {
+                track: 0,
+                at_ms: i,
+                start_ms: i,
+                end_ms: i + 1,
+            },
+            1000,
+        )
+        .unwrap();
+    }
+    project.sequences.insert(id.clone(), seq);
+    let engine = Engine::new(project);
+    engine
+        .execute_json(json!({"command":"open_editor","marker_id":id}))
+        .unwrap();
+    let job = engine
+        .execute_json(json!({"command":"export_timeline","path":dest}))
+        .unwrap();
+    wait_for_job(&engine, job["job_id"].as_str().unwrap());
+    let frames = Process::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&dest)
+        .args([
+            "-vf",
+            "scale=1:1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(frames.stdout.len(), 9);
+    assert!(
+        frames.stdout[0] > 200 && frames.stdout[5] > 200 && frames.stdout[8] > 200,
+        "{:?}",
+        frames.stdout
+    );
+    let audio = Process::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&dest)
+        .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    let samples = audio.stdout.as_chunks::<2>().0;
+    // Most of these cuts have no video tick. Their audio must still play.
+    for ms in 1..99 {
+        assert!(
+            samples[ms * 48..(ms + 1) * 48]
+                .iter()
+                .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 500),
+            "silent at {ms} ms"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
